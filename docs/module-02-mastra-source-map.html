@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mastra 异步 Run、流缓存与取消核心源码流程图</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --red: #e11d48;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 18px 20px 24px;
+  }
+  .shell {
+    max-width: 1320px;
+    margin: 0 auto;
+    background: var(--card);
+    border: 1px solid #e2e8f0;
+    border-radius: 18px;
+    padding: 16px 18px 14px;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+  }
+  svg#flow {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: none;
+  }
+
+  /* SVG node & path interactive styles */
+  .node-g { cursor: pointer; transition: filter 0.2s ease; }
+  .node-g:hover { filter: drop-shadow(0 5px 10px rgba(15, 23, 42, 0.12)); }
+  .node-bg { transition: stroke 0.22s ease, stroke-width 0.22s ease, fill 0.22s ease; }
+  .node-g.active .node-bg {
+    stroke: #e11d48 !important;
+    stroke-width: 2.8 !important;
+    fill: #fff8fa !important;
+    filter: drop-shadow(0 0 8px rgba(225, 29, 72, 0.28));
+  }
+
+  .edge {
+    fill: none;
+    stroke: #94a3b8;
+    stroke-width: 2;
+    stroke-dasharray: 6 5;
+    transition: stroke 0.22s ease, stroke-width 0.22s ease;
+  }
+  .edge.blue { stroke: #3b82f6; }
+  .edge.teal { stroke: #0d9488; }
+  .edge.amber { stroke: #d97706; }
+  .edge.purple { stroke: #7c3aed; }
+  .edge.green { stroke: #10b981; }
+  .edge.red { stroke: #e11d48; }
+
+  .edge.active {
+    stroke: #e11d48 !important;
+    stroke-width: 3 !important;
+    stroke-dasharray: 8 5;
+    animation: flowDash 0.85s linear infinite;
+  }
+  @keyframes flowDash {
+    to { stroke-dashoffset: -26; }
+  }
+
+  .pill-bg { transition: all 0.22s ease; }
+  .pill-g.active .pill-bg {
+    stroke: #e11d48 !important;
+    fill: #fff1f2 !important;
+    stroke-width: 1.8 !important;
+  }
+  .pill-g.active text { fill: #be123c !important; font-weight: 700; }
+
+  /* Detail bar below SVG */
+  .inspector {
+    margin-top: 10px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #e11d48;
+    border-radius: 10px;
+    padding: 11px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .ins-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ins-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ins-title { font-size: 14px; font-weight: 700; color: #0f172a; }
+  .ins-file {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: #1d4ed8;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    padding: 2px 9px;
+    border-radius: 6px;
+  }
+  .ins-nav {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .nav-btn {
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #334155;
+    font-size: 11.5px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: all 0.15s ease;
+  }
+  .nav-btn:hover { background: #f1f5f9; border-color: #94a3b8; }
+  .nav-btn.primary { background: #e11d48; color: #ffffff; border-color: #e11d48; }
+  .nav-btn.primary:hover { background: #be123c; }
+  .ins-body { font-size: 12.5px; color: #334155; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <svg id="flow" viewBox="0 0 1280 740" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94a3b8" />
+      </marker>
+      <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#3b82f6" />
+      </marker>
+      <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#0d9488" />
+      </marker>
+      <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706" />
+      </marker>
+      <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7c3aed" />
+      </marker>
+      <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
+      </marker>
+      <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e11d48" />
+      </marker>
+      <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="130%">
+        <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+      </filter>
+    </defs>
+
+    <!-- Title -->
+    <text x="640" y="30" text-anchor="middle" font-size="22" font-weight="800" fill="#0f172a">Mastra 异步 Run、流缓存与取消核心源码流程图（start → tee → observe → cancel）</text>
+    <text x="640" y="51" text-anchor="middle" font-size="12.5" fill="#64748b">从 create-run / fire-and-forget 异步启动、source.tee() 后台独立录制、/observe 断线重连拼接，到跨进程取消与模块 2 自建升级边界</text>
+
+    <!-- Top-right live status banner -->
+    <rect x="826" y="84" width="430" height="32" rx="16" fill="#fff1f2" stroke="#fda4af" stroke-width="1.4" />
+    <circle cx="844" cy="100" r="4.5" fill="#e11d48" />
+    <text id="svgBanner" x="857" y="104" font-size="11" font-weight="600" fill="#be123c">Step 1 / 11 · 建单入口：分配 runId 并校验归属权</text>
+
+    <!-- ================= ZONE 1 ================= -->
+    <rect x="24" y="76" width="780" height="114" rx="14" fill="#eff6ff" fill-opacity="0.45" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="40" y="65" width="248" height="22" rx="11" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+    <text x="164" y="80" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1d4ed8">ZONE 1 · 入口建单、异步启动与终态防重入</text>
+
+    <!-- ================= ZONE 2 ================= -->
+    <rect x="24" y="232" width="920" height="444" rx="14" fill="#f8fafc" fill-opacity="0.88" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="40" y="221" width="292" height="22" rx="11" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" />
+    <text x="186" y="236" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">ZONE 2 · 后台独立录制（tee）与断线重连回放</text>
+
+    <!-- ================= ZONE 3 ================= -->
+    <rect x="966" y="232" width="290" height="444" rx="14" fill="#f0fdf4" fill-opacity="0.6" stroke="#86efac" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="982" y="221" width="236" height="22" rx="11" fill="#dcfce7" stroke="#86efac" stroke-width="1" />
+    <text x="1100" y="236" text-anchor="middle" font-size="11.5" font-weight="700" fill="#15803d">ZONE 3 · 取消护栏与模块 2 升级边界</text>
+
+    <!-- ================= EDGES (drawn before nodes) ================= -->
+    <!-- E0: N0 -> N1 -->
+    <path id="e0" class="edge blue" d="M 248 139 L 296 139" marker-end="url(#arr-blue)" />
+    <!-- E1: N1 -> N2 -->
+    <path id="e1" class="edge blue" d="M 512 139 L 560 139" marker-end="url(#arr-blue)" />
+    <!-- E2: N2 -> N3 (enters ZONE 2) -->
+    <path id="e2" class="edge blue" d="M 674 176 L 674 208 L 137 208 L 137 266" marker-end="url(#arr-blue)" />
+    <g id="p2" class="pill-g">
+      <rect class="pill-bg" x="292" y="196" width="256" height="24" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" />
+      <text x="420" y="212" text-anchor="middle" font-size="11" font-weight="600" fill="#1d4ed8">serverCache 存在 ──▶ cacheRunStream()</text>
+    </g>
+
+    <!-- E3: N3 -> D1 -->
+    <path id="e3" class="edge teal" d="M 230 308 L 268 308" marker-end="url(#arr-teal)" />
+    <!-- E4: D1 -> N4 (No: not cached yet) -->
+    <path id="e4" class="edge green" d="M 368 308 L 418 308" marker-end="url(#arr-green)" />
+    <rect x="377" y="287" width="30" height="17" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+    <text x="392" y="299" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">否</text>
+
+    <!-- E5: D1 -> downward dedup note (Yes: already has active cacher) -->
+    <path id="e5" class="edge amber" d="M 320 350 L 320 382" marker-end="url(#arr-amber)" />
+    <g id="p5" class="pill-g">
+      <rect class="pill-bg" x="206" y="384" width="228" height="24" rx="12" fill="#fffbeb" stroke="#fcd34d" stroke-width="1.2" />
+      <text x="320" y="400" text-anchor="middle" font-size="10.5" font-weight="600" fill="#b45309">是 → 直接返回 source（防并发双写）</text>
+    </g>
+
+    <!-- E6: N4 -> N5 (toCache background reader) -->
+    <path id="e6" class="edge teal" d="M 608 308 L 674 308" marker-end="url(#arr-teal)" />
+    <rect x="615" y="286" width="52" height="18" rx="9" fill="#f0fdfa" stroke="#5eead4" stroke-width="1" />
+    <text x="641" y="298.5" text-anchor="middle" font-size="10" font-weight="700" fill="#0f766e">toCache</text>
+
+    <!-- E7: N5 -> N6 (Client disconnects and reconnects via /observe) -->
+    <path id="e7" class="edge blue" d="M 797 346 L 797 428 L 152 428 L 152 464" marker-end="url(#arr-blue)" />
+    <g id="p7" class="pill-g">
+      <rect class="pill-bg" x="454" y="416" width="286" height="24" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" />
+      <text x="597" y="432" text-anchor="middle" font-size="11" font-weight="600" fill="#1d4ed8">⚡ 客户端断网重连：POST /observe?offset=N</text>
+    </g>
+
+    <!-- E8: N6 -> N7 (await gap!) -->
+    <path id="e8" class="edge amber" d="M 260 507 L 338 507" marker-end="url(#arr-amber)" />
+    <g id="p8" class="pill-g">
+      <rect class="pill-bg" x="265" y="484" width="68" height="19" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.1" />
+      <text x="299" y="497" text-anchor="middle" font-size="10" font-weight="700" fill="#b45309">await 缝隙</text>
+    </g>
+
+    <!-- E9: N7 -> N8 (createReplayStream) -->
+    <path id="e9" class="edge purple" d="M 552 507 L 640 507" marker-end="url(#arr-purple)" />
+    <rect x="568" y="485" width="56" height="18" rx="9" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1" />
+    <text x="596" y="497.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#6d28d9">拼接流</text>
+
+    <!-- E10: N9 -> N10 (Cancel not terminal -> abort + storage) -->
+    <path id="e10" class="edge red" d="M 1111 334 L 1111 384" marker-end="url(#arr-red)" />
+    <rect x="1077" y="349" width="68" height="18" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-width="1" />
+    <text x="1111" y="361.5" text-anchor="middle" font-size="10" font-weight="700" fill="#be123c">未到终态</text>
+
+    <!-- E11: N8 -> N11 (Cross-zone gap highlight to Module 2 upgrade) -->
+    <path id="e11" class="edge red" d="M 916 507 L 955 507 L 955 599 L 986 599" marker-end="url(#arr-red)" />
+    <!-- E12: N10 -> N11 (Cancel state machine upgrade) -->
+    <path id="e12" class="edge red" d="M 1111 474 L 1111 540" marker-end="url(#arr-red)" />
+    <g id="p11" class="pill-g">
+      <rect class="pill-bg" x="1028" y="496" width="166" height="22" rx="11" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2" />
+      <text x="1111" y="510.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#be123c">框架短板 → 模块 2 升级</text>
+    </g>
+
+    <!-- ================= NODES ================= -->
+    <!-- N0 -->
+    <g class="node-g" data-step="0" filter="url(#cardShadow)">
+      <rect class="node-bg" x="44" y="102" width="204" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 54 102 L 238 102 Q 248 102 248 107 L 44 107 Q 44 102 54 102 Z" fill="#2563eb" />
+      <text x="58" y="125" font-size="13" font-weight="700" fill="#0f172a">0. /create-run 建单</text>
+      <text x="58" y="143" font-size="11.5" font-weight="600" fill="#2563eb" font-family="ui-monospace, Menlo, monospace">workflows.ts:560-607</text>
+      <text x="58" y="161" font-size="11" fill="#64748b">校验归属权 · 分配返回 runId</text>
+    </g>
+
+    <!-- N1 -->
+    <g class="node-g" data-step="1" filter="url(#cardShadow)">
+      <rect class="node-bg" x="302" y="102" width="210" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 312 102 L 502 102 Q 512 102 512 107 L 302 107 Q 302 102 312 102 Z" fill="#7c3aed" />
+      <text x="316" y="125" font-size="13" font-weight="700" fill="#0f172a">1. /start 后台异步触发</text>
+      <text x="316" y="143" font-size="11.5" font-weight="600" fill="#7c3aed" font-family="ui-monospace, Menlo, monospace">void _run.start().catch()</text>
+      <text x="316" y="161" font-size="11" fill="#64748b">不 await 立刻返回 · 挂 catch 防崩</text>
+    </g>
+
+    <!-- N2 -->
+    <g class="node-g" data-step="2" filter="url(#cardShadow)">
+      <rect class="node-bg" x="566" y="102" width="216" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 576 102 L 772 102 Q 782 102 782 107 L 566 107 Q 566 102 576 102 Z" fill="#e11d48" />
+      <text x="580" y="125" font-size="13" font-weight="700" fill="#0f172a">2. /stream 终态防重入</text>
+      <text x="580" y="143" font-size="11.5" font-weight="600" fill="#e11d48" font-family="ui-monospace, Menlo, monospace">TERMINAL_RUN_STATUSES</text>
+      <text x="580" y="161" font-size="11" fill="#64748b">已完结 runId 直抛 409 Conflict</text>
+    </g>
+
+    <!-- N3 -->
+    <g class="node-g" data-step="3" filter="url(#cardShadow)">
+      <rect class="node-bg" x="44" y="270" width="186" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 54 270 L 220 270 Q 230 270 230 275 L 44 275 Q 44 270 54 270 Z" fill="#0d9488" />
+      <text x="57" y="294" font-size="13" font-weight="700" fill="#0f172a">3. 单写者去重检查</text>
+      <text x="57" y="312" font-size="11" font-weight="600" fill="#0d9488" font-family="ui-monospace, Menlo, monospace">activeRunStreamCachers</text>
+      <text x="57" y="330" font-size="11" fill="#64748b">Set&lt;runId&gt; 保证仅 1 个写者</text>
+    </g>
+
+    <!-- D1 Diamond: already caching? -->
+    <g class="node-g" data-step="3" filter="url(#cardShadow)">
+      <polygon class="node-bg" points="320,266 368,308 320,350 272,308" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+      <text x="320" y="305" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">已有</text>
+      <text x="320" y="320" text-anchor="middle" font-size="11" font-weight="600" fill="#b45309">写者 ?</text>
+    </g>
+
+    <!-- N4 -->
+    <g class="node-g" data-step="4" filter="url(#cardShadow)">
+      <rect class="node-bg" x="422" y="270" width="186" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 432 270 L 598 270 Q 608 270 608 275 L 422 275 Q 422 270 432 270 Z" fill="#0891b2" />
+      <text x="435" y="294" font-size="13" font-weight="700" fill="#0f172a">4. 双流分叉 tee()</text>
+      <text x="435" y="312" font-size="11" font-weight="600" fill="#0891b2" font-family="ui-monospace, Menlo, monospace">[toCache, toClient]</text>
+      <text x="435" y="330" font-size="11" fill="#64748b">客户端流与录制流生命周期解耦</text>
+    </g>
+
+    <!-- N5 -->
+    <g class="node-g" data-step="5" filter="url(#cardShadow)">
+      <rect class="node-bg" x="678" y="270" width="238" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 688 270 L 906 270 Q 916 270 916 275 L 678 275 Q 678 270 688 270 Z" fill="#0d9488" />
+      <text x="692" y="294" font-size="13" font-weight="700" fill="#0f172a">5. 独立后台 reader 录制</text>
+      <text x="692" y="312" font-size="11" font-weight="600" fill="#0d9488" font-family="ui-monospace, Menlo, monospace">cache.listPush(runId, value)</text>
+      <text x="692" y="330" font-size="11" fill="#64748b">断网 cancel(toClient) 仍录至 finish</text>
+    </g>
+
+    <!-- N6 -->
+    <g class="node-g" data-step="6" filter="url(#cardShadow)">
+      <rect class="node-bg" x="44" y="468" width="216" height="78" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 54 468 L 250 468 Q 260 468 260 473 L 44 473 Q 44 468 54 468 Z" fill="#2563eb" />
+      <text x="58" y="492" font-size="13" font-weight="700" fill="#0f172a">6. /observe 查历史缓存</text>
+      <text x="58" y="510" font-size="11" font-weight="600" fill="#2563eb" font-family="ui-monospace, Menlo, monospace">listFromTo(runId, offset)</text>
+      <text x="58" y="529" font-size="11" fill="#64748b">按数组下标 offset 拉历史 chunk</text>
+    </g>
+
+    <!-- N7 -->
+    <g class="node-g" data-step="7" filter="url(#cardShadow)">
+      <rect class="node-bg" x="342" y="468" width="210" height="78" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 352 468 L 542 468 Q 552 468 552 473 L 342 473 Q 342 468 352 468 Z" fill="#d97706" />
+      <text x="356" y="492" font-size="13" font-weight="700" fill="#0f172a">7. 获取实时流观察句柄</text>
+      <text x="356" y="510" font-size="11" font-weight="600" fill="#b45309" font-family="ui-monospace, Menlo, monospace">_run.observeStream()</text>
+      <text x="356" y="529" font-size="11" fill="#64748b">已完结返回即刻 close() 的空流</text>
+    </g>
+
+    <!-- N8 -->
+    <g class="node-g" data-step="8" filter="url(#cardShadow)">
+      <rect class="node-bg" x="644" y="468" width="272" height="78" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 654 468 L 906 468 Q 916 468 916 473 L 644 473 Q 644 468 654 468 Z" fill="#7c3aed" />
+      <text x="658" y="492" font-size="13" font-weight="700" fill="#0f172a">8. 拼接历史 + 实时流</text>
+      <text x="658" y="510" font-size="11" font-weight="600" fill="#7c3aed" font-family="ui-monospace, Menlo, monospace">createReplayStream(L116-192)</text>
+      <text x="658" y="529" font-size="11" fill="#64748b">先吐 history[] 再切 liveReader（无 seq 去重）</text>
+    </g>
+
+    <!-- Info box inside ZONE 2 bottom -->
+    <rect x="44" y="596" width="872" height="58" rx="8" fill="#fffdf5" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4 3" />
+    <text x="58" y="616" font-size="11.5" font-weight="700" fill="#92400e">Mastra 实战防坑 &amp; 已知短板：</text>
+    <text x="226" y="616" font-size="11" fill="#475569">① /start 挂 .catch() 防 unhandledRejection 崩进程 · ② source.tee() 保断网录完整历史 (#20188)</text>
+    <text x="58" y="637" font-size="11" fill="#be123c" font-weight="600">③ ⚠️ 短板：/observe 先 await listFromTo 再拿 liveStream，且无单调 seq 与 liveBuffer 去重，高并发下存在接缝漏/重风险！</text>
+
+    <!-- ZONE 3 Nodes -->
+    <!-- N9: Cancel entry + Terminal Guard -->
+    <g class="node-g" data-step="9" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="258" width="242" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 1000 258 L 1222 258 Q 1232 258 1232 263 L 990 263 Q 990 258 1000 258 Z" fill="#059669" />
+      <text x="1004" y="282" font-size="13" font-weight="700" fill="#0f172a">9. /cancel + 终态不可变锁</text>
+      <text x="1004" y="300" font-size="11" font-weight="600" fill="#059669" font-family="ui-monospace, Menlo, monospace">hasReachedTerminalStatus()</text>
+      <text x="1004" y="319" font-size="11" fill="#64748b">已 success/failed/canceled 直接放行</text>
+    </g>
+
+    <!-- N10: Run.cancel() -->
+    <g class="node-g" data-step="9" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="388" width="242" height="86" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 1000 388 L 1222 388 Q 1232 388 1232 393 L 990 393 Q 990 388 1000 388 Z" fill="#e11d48" />
+      <text x="1004" y="412" font-size="13" font-weight="700" fill="#0f172a">10. Run.cancel() 双落盘</text>
+      <text x="1004" y="430" font-size="11" font-weight="600" fill="#e11d48" font-family="ui-monospace, Menlo, monospace">workflow.ts:4428-4461</text>
+      <text x="1004" y="448" font-size="11" fill="#64748b">① abortController.abort() + endTree</text>
+      <text x="1004" y="464" font-size="11" fill="#64748b">② updateHeader({ status:'canceled' })</text>
+    </g>
+
+    <!-- N11: Module 2 Custom Upgrade -->
+    <g class="node-g" data-step="10" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="544" width="242" height="110" rx="10" fill="#fff8f9" stroke="#fda4af" stroke-width="1.6" />
+      <path d="M 1000 544 L 1222 544 Q 1232 544 1232 549 L 990 549 Q 990 544 1000 544 Z" fill="#e11d48" />
+      <text x="1004" y="568" font-size="13" font-weight="700" fill="#be123c">11. 模块 2 亲手升级补齐</text>
+      <text x="1004" y="588" font-size="11" fill="#334155">① POST /runs 返 202 + 单调 seq 日志</text>
+      <text x="1004" y="606" font-size="11" fill="#334155">② SSE Last-Event-ID + 先订阅 liveBuffer</text>
+      <text x="1004" y="624" font-size="11" fill="#334155">③ 按 seq 严去重，彻底堵死 await 缝隙</text>
+      <text x="1004" y="642" font-size="11" fill="#334155">④ running → cancelling → cancelled</text>
+    </g>
+
+    <!-- Footnote -->
+    <line x1="24" y1="696" x2="1256" y2="696" stroke="#e2e8f0" stroke-width="1" />
+    <text x="24" y="718" font-size="11.5" fill="#64748b">源码锚点：handlers/workflows.ts · stream/caching-transform-stream.ts · workflows/workflow.ts · workflow-stream-cache.test.ts · cancel-remote-run.test.ts</text>
+    <text x="1256" y="718" text-anchor="end" font-size="11.5" fill="#64748b">点击任意节点或按键盘 ← / → 查看高亮流动路径</text>
+  </svg>
+
+  <div class="inspector">
+    <div class="ins-top">
+      <div class="ins-left">
+        <div class="ins-title" id="insTitle"></div>
+        <div class="ins-file" id="insFile"></div>
+      </div>
+      <div class="ins-nav">
+        <button class="nav-btn" id="btnPrev">← 上一步</button>
+        <button class="nav-btn primary" id="btnNext">下一步 →</button>
+      </div>
+    </div>
+    <div class="ins-body" id="insBody"></div>
+  </div>
+</div>
+
+<script>
+const steps = [
+  {
+    banner: "Step 1 / 11 · 建单入口：分配 runId 并校验归属权",
+    title: "0. CREATE_WORKFLOW_RUN_ROUTE（建单不阻塞）",
+    file: "packages/server/src/server/handlers/workflows.ts:560-607",
+    edges: [],
+    pills: [],
+    body: "客户端先调 POST /workflows/:workflowId/create-run，服务端校验 workflow 存在性与资源归属权后调用 workflow.createRun()，立刻返回 { runId }，此时后台尚未开始执行。"
+  },
+  {
+    banner: "Step 2 / 11 · 后台异步触发：Fire-and-Forget + .catch() 防进程崩溃",
+    title: "1. START_WORKFLOW_RUN_ROUTE（不 await 的异步启动）",
+    file: "packages/server/src/server/handlers/workflows.ts:776-831",
+    edges: ["e0"],
+    pills: [],
+    body: "核心代码：void _run.start({ ...params, requestContext }).catch(err => logger.error(...))。外层不 await，HTTP 立刻返回 'Workflow run started'；源码注释特别强调必须挂 .catch()，防止后台 reject 成为 unhandledRejection 拖垮整个 Node 进程。"
+  },
+  {
+    banner: "Step 3 / 11 · 终态防重入护栏：已完结 runId 禁止再次 /stream",
+    title: "2. STREAM_WORKFLOW_ROUTE 终态拦截（409 Conflict）",
+    file: "packages/server/src/server/handlers/workflows.ts:52, 647-662",
+    edges: ["e1", "e2"],
+    pills: ["p2"],
+    body: "若客户端用已进入 TERMINAL_RUN_STATUSES（success / failed / canceled / tripwire）的 runId 再次调 /stream，直接抛 409 Conflict，提示改用 /observe 回放历史，绝不允许覆盖已完结快照；通过检查且存在 serverCache 时进入 cacheRunStream()。"
+  },
+  {
+    banner: "Step 4 / 11 · 单写者护栏：activeRunStreamCachers 防并发双写缓存",
+    title: "3. cacheRunStream() 单写者去重检查",
+    file: "packages/server/src/server/handlers/workflows.ts:69, 91-96",
+    edges: ["e3", "e4", "e5"],
+    pills: ["p5"],
+    body: "进程内维护 activeRunStreamCachers = new Set<string>()。若两个请求同时流式监听同一个 runId，第二个请求命中判断直接返回 source，不重复挂载后台写者，确保缓存中每条事件只写一次（回归测试见 workflow-stream-cache.test.ts:79-92）。"
+  },
+  {
+    banner: "Step 5 / 11 · 双流分叉：source.tee() 解耦客户端连接与事件录制",
+    title: "4. source.tee() 拆出 [toCache, toClient]",
+    file: "packages/server/src/server/handlers/workflows.ts:95",
+    edges: ["e4", "e6"],
+    pills: [],
+    body: "如果直接把缓存逻辑挂在客户端流上，客户端中途断网就会 cancel 整条流导致录制中断。Mastra 用 Web Streams 标准 API source.tee() 将流一分为二：toClient 交给 HTTP 响应，toCache 交给后台独立协程。"
+  },
+  {
+    banner: "Step 6 / 11 · 后台独立录制：客户端断网也录完完整历史 (#20188)",
+    title: "5. 后台独立 reader 持续落盘至 workflow-finish",
+    file: "packages/server/src/server/handlers/workflows.ts:98-113",
+    edges: ["e6", "e7"],
+    pills: ["p7"],
+    body: "后台协程通过 toCache.getReader() 不断读取并 await cache.listPush(runId, value).catch(() => {})。即使前端只读 1 条就断网 cancel 了 toClient，toCache 仍会完整录到 workflow-finish；finally 中释放锁并清理 activeRunStreamCachers。"
+  },
+  {
+    banner: "Step 7 / 11 · 断线重连入口：按数组下标 offset 拉历史缓存",
+    title: "6. OBSERVE_STREAM_WORKFLOW_ROUTE 拉取历史 chunk",
+    file: "packages/server/src/server/handlers/workflows.ts:833-890",
+    edges: ["e7", "e8"],
+    pills: ["p7", "p8"],
+    body: "客户端断线重连后携带 offset 调用 POST /observe。服务端执行 await serverCache.listFromTo(runId, offset ?? 0) 捞出历史事件。注意：这里先 await 读缓存、之后才去拿实时流，在 await 窗口内存在事件接缝风险！"
+  },
+  {
+    banner: "Step 8 / 11 · 获取实时流：已完结返回空流，运行中返回 fullStream",
+    title: "7. _run.observeStream() 返回实时观察流",
+    file: "packages/core/src/workflows/workflow.ts:4965-4978",
+    edges: ["e8", "e9"],
+    pills: ["p8"],
+    body: "若任务已经结束（this.streamOutput 不存在），observeStream() 返回一个 pull 时立刻 controller.close() 的空 ReadableStream；否则返回正在运行的 this.streamOutput.fullStream。"
+  },
+  {
+    banner: "Step 9 / 11 · 历史+实时拼接：无单调 seq 与无接缝去重短板",
+    title: "8. createReplayStream() 顺序拼接 history[] 与 liveSource",
+    file: "packages/core/src/stream/caching-transform-stream.ts:116-192",
+    edges: ["e9", "e11"],
+    pills: [],
+    body: "在 pull(controller) 中先按数组索引逐条 enqueue(history[i])，吐完后再切到 liveSource.getReader().read()。由于缺少每条事件的单调 seq 和先订阅缓冲（liveBuffer），这是 Mastra 相对简化的地方，模块 2 将在此处做工程级升级。"
+  },
+  {
+    banner: "Step 10 / 11 · 取消护栏：终态不可变 + AbortController 与存储双落盘",
+    title: "9-10. CANCEL_WORKFLOW_RUN_ROUTE → Run.cancel()",
+    file: "packages/core/src/workflows/workflow.ts:4428-4461",
+    edges: ["e10", "e12"],
+    pills: ["p11"],
+    body: "先查 hasReachedTerminalStatus()：已达终态直接返回，绝不覆盖历史结果。未达终态时同步做三件事：① abortController.abort() 通知运行中步骤；② endTree 立即结束 Span 防泄漏；③ updateHeader({ status: 'canceled' }) 写存储支持跨进程取消（见 cancel-remote-run.test.ts）。"
+  },
+  {
+    banner: "Step 11 / 11 · 边界对照：我们模块 2 亲手实现的 4 项关键升级",
+    title: "11. 模块 2 从零实现的对齐与工程级升级",
+    file: "agent-infra-from-scratch (即将在阶段五从零实现)",
+    edges: ["e11", "e12"],
+    pills: ["p11"],
+    body: "对照 Mastra 源码后，模块 2 保留其终态不可变、AbortController 贯通与异常兜底，并做 4 项升级：① 标准 POST /runs 返回 202 Accepted；② 引擎直接先写单调 seq EventLog 再 bus.emit；③ 标准 SSE Last-Event-ID + 先订阅 liveBuffer 再回放去重，彻底堵死 await 缝隙；④ 明确区分 cancelling 过渡态。"
+  }
+];
+
+let current = 0;
+
+function render() {
+  const s = steps[current];
+  document.querySelectorAll(".node-g").forEach(el => {
+    el.classList.toggle("active", Number(el.dataset.step) === current);
+  });
+  document.querySelectorAll(".edge").forEach(el => {
+    el.classList.toggle("active", s.edges.includes(el.id));
+  });
+  document.querySelectorAll(".pill-g").forEach(el => {
+    el.classList.toggle("active", s.pills.includes(el.id));
+  });
+  document.getElementById("svgBanner").textContent = s.banner;
+  document.getElementById("insTitle").textContent = s.title;
+  document.getElementById("insFile").textContent = s.file;
+  document.getElementById("insBody").textContent = s.body;
+}
+
+document.querySelectorAll(".node-g").forEach(el => {
+  el.onclick = () => { current = Number(el.dataset.step); render(); };
+});
+
+document.getElementById("btnPrev").onclick = () => {
+  current = (current - 1 + steps.length) % steps.length;
+  render();
+};
+document.getElementById("btnNext").onclick = () => {
+  current = (current + 1) % steps.length;
+  render();
+};
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") { current = (current + 1) % steps.length; render(); }
+  if (e.key === "ArrowLeft") { current = (current - 1 + steps.length) % steps.length; render(); }
+});
+
+render();
+</script>
+</body>
+</html>

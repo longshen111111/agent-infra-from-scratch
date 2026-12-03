@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Mastra 执行循环与工具契约核心源码流程图</title>
+<style>
+  :root {
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #64748b;
+    --red: #e11d48;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 18px 20px 24px;
+  }
+  .shell {
+    max-width: 1320px;
+    margin: 0 auto;
+    background: var(--card);
+    border: 1px solid #e2e8f0;
+    border-radius: 18px;
+    padding: 16px 18px 14px;
+    box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+  }
+  svg#flow {
+    width: 100%;
+    height: auto;
+    display: block;
+    user-select: none;
+  }
+
+  /* SVG node & path interactive styles */
+  .node-g { cursor: pointer; transition: filter 0.2s ease; }
+  .node-g:hover { filter: drop-shadow(0 5px 10px rgba(15, 23, 42, 0.12)); }
+  .node-bg { transition: stroke 0.22s ease, stroke-width 0.22s ease, fill 0.22s ease; }
+  .node-g.active .node-bg {
+    stroke: #e11d48 !important;
+    stroke-width: 2.8 !important;
+    fill: #fff8fa !important;
+    filter: drop-shadow(0 0 8px rgba(225, 29, 72, 0.28));
+  }
+
+  .edge {
+    fill: none;
+    stroke: #94a3b8;
+    stroke-width: 2;
+    stroke-dasharray: 6 5;
+    transition: stroke 0.22s ease, stroke-width 0.22s ease;
+  }
+  .edge.blue { stroke: #3b82f6; }
+  .edge.amber { stroke: #d97706; }
+  .edge.purple { stroke: #7c3aed; }
+  .edge.green { stroke: #10b981; }
+  .edge.red { stroke: #e11d48; }
+
+  .edge.active {
+    stroke: #e11d48 !important;
+    stroke-width: 3 !important;
+    stroke-dasharray: 8 5;
+    animation: flowDash 0.85s linear infinite;
+  }
+  @keyframes flowDash {
+    to { stroke-dashoffset: -26; }
+  }
+
+  .pill-bg { transition: all 0.22s ease; }
+  .pill-g.active .pill-bg {
+    stroke: #e11d48 !important;
+    fill: #fff1f2 !important;
+    stroke-width: 1.8 !important;
+  }
+  .pill-g.active text { fill: #be123c !important; font-weight: 700; }
+
+  /* Detail bar below SVG */
+  .inspector {
+    margin-top: 10px;
+    background: #f8fafc;
+    border: 1px solid #cbd5e1;
+    border-left: 4px solid #e11d48;
+    border-radius: 10px;
+    padding: 11px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .ins-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .ins-title { font-size: 14px; font-weight: 700; color: #0f172a; }
+  .ins-file {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: #1d4ed8;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    padding: 2px 9px;
+    border-radius: 6px;
+  }
+  .ins-body { font-size: 12.5px; color: #334155; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div class="shell">
+  <svg id="flow" viewBox="0 0 1280 740" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <marker id="arr-slate" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#94a3b8" />
+      </marker>
+      <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#3b82f6" />
+      </marker>
+      <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#d97706" />
+      </marker>
+      <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#7c3aed" />
+      </marker>
+      <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#10b981" />
+      </marker>
+      <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="#e11d48" />
+      </marker>
+      <filter id="cardShadow" x="-10%" y="-10%" width="120%" height="130%">
+        <feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="#0f172a" flood-opacity="0.06"/>
+      </filter>
+    </defs>
+
+    <!-- Title -->
+    <text x="640" y="30" text-anchor="middle" font-size="22" font-weight="800" fill="#0f172a">Mastra 执行循环与工具契约源码流程图（loop → tool → continuation）</text>
+    <text x="640" y="51" text-anchor="middle" font-size="12.5" fill="#64748b">从 loop() 入口与 RunScope 隔离、外层 dowhile 单轮主环、参数校验回流，到权威终止原因与模块 1 自建补齐边界</text>
+
+    <!-- Top-right live status banner -->
+    <rect x="826" y="84" width="430" height="32" rx="16" fill="#fff1f2" stroke="#fda4af" stroke-width="1.4" />
+    <circle cx="844" cy="100" r="4.5" fill="#e11d48" />
+    <text id="svgBanner" x="857" y="104" font-size="11" font-weight="600" fill="#be123c">Step 1 / 10 · 入口装配：校验模型与超时，生成 runId</text>
+
+    <!-- ================= ZONE 1 ================= -->
+    <rect x="24" y="76" width="780" height="114" rx="14" fill="#eff6ff" fill-opacity="0.45" stroke="#93c5fd" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="40" y="65" width="234" height="22" rx="11" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+    <text x="157" y="80" text-anchor="middle" font-size="11.5" font-weight="700" fill="#1d4ed8">ZONE 1 · 入口装配与拓扑构建（未调模型）</text>
+
+    <!-- ================= ZONE 2 ================= -->
+    <rect x="24" y="232" width="920" height="444" rx="14" fill="#f8fafc" fill-opacity="0.88" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="40" y="221" width="276" height="22" rx="11" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1" />
+    <text x="178" y="236" text-anchor="middle" font-size="11.5" font-weight="700" fill="#334155">ZONE 2 · 单轮执行主环与工具防火墙（dowhile）</text>
+
+    <!-- ================= ZONE 3 ================= -->
+    <rect x="966" y="232" width="290" height="444" rx="14" fill="#f0fdf4" fill-opacity="0.6" stroke="#86efac" stroke-width="1.5" stroke-dasharray="6 5" />
+    <rect x="982" y="221" width="224" height="22" rx="11" fill="#dcfce7" stroke="#86efac" stroke-width="1" />
+    <text x="1094" y="236" text-anchor="middle" font-size="11.5" font-weight="700" fill="#15803d">ZONE 3 · 权威终态与模块 1 自建边界</text>
+
+    <!-- ================= EDGES (drawn before nodes) ================= -->
+    <!-- E0: N0 -> N1 -->
+    <path id="e0" class="edge blue" d="M 248 139 L 296 139" marker-end="url(#arr-blue)" />
+    <!-- E1: N1 -> N2 -->
+    <path id="e1" class="edge blue" d="M 512 139 L 560 139" marker-end="url(#arr-blue)" />
+    <!-- E2: N2 -> N3 (enters ZONE 2) -->
+    <path id="e2" class="edge blue" d="M 674 176 L 674 208 L 134 208 L 134 266" marker-end="url(#arr-blue)" />
+    <g id="p2" class="pill-g">
+      <rect class="pill-bg" x="304" y="196" width="236" height="24" rx="12" fill="#eff6ff" stroke="#93c5fd" stroke-width="1.2" />
+      <text x="422" y="212" text-anchor="middle" font-size="11" font-weight="600" fill="#1d4ed8">workflowLoopStream() ──▶ 进入主环</text>
+    </g>
+
+    <!-- E3: N3 -> D1 -->
+    <path id="e3" class="edge blue" d="M 224 308 L 270 308" marker-end="url(#arr-blue)" />
+    <!-- E4: D1 -> N4 (Yes: has tool_calls) -->
+    <path id="e4" class="edge amber" d="M 362 308 L 412 308" marker-end="url(#arr-amber)" />
+    <rect x="372" y="287" width="28" height="17" rx="8" fill="#fffbeb" stroke="#fcd34d" stroke-width="1" />
+    <text x="386" y="299" text-anchor="middle" font-size="10.5" font-weight="700" fill="#b45309">是</text>
+
+    <!-- E5: N4 -> D2 -->
+    <path id="e5" class="edge amber" d="M 596 308 L 642 308" marker-end="url(#arr-amber)" />
+    <!-- E6: D2 -> N5 (Valid args) -->
+    <path id="e6" class="edge green" d="M 730 308 L 772 308" marker-end="url(#arr-green)" />
+    <rect x="735" y="287" width="32" height="17" rx="8" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1" />
+    <text x="751" y="299" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">合法</text>
+
+    <!-- E7: D2 -> N6 (Invalid args routed to N6 write-back & D3 continuation check!) -->
+    <path id="e7" class="edge red" d="M 686 350 L 686 426 L 766 426 L 766 466" marker-end="url(#arr-red)" />
+    <g id="p7" class="pill-g">
+      <rect class="pill-bg" x="424" y="382" width="250" height="24" rx="12" fill="#fff1f2" stroke="#fda4af" stroke-width="1.2" />
+      <text x="549" y="398" text-anchor="middle" font-size="11" font-weight="600" fill="#be123c">❌ 参数非法 → 写回 ValidationError</text>
+    </g>
+
+    <!-- E8: N5 -> N8 (Abort / FGA Denial hard exit to ZONE 3) -->
+    <path id="e8" class="edge red" d="M 922 308 L 986 308" marker-end="url(#arr-red)" />
+    <rect x="927" y="284" width="54" height="18" rx="9" fill="#fff1f2" stroke="#fda4af" stroke-width="1" />
+    <text x="954" y="296.5" text-anchor="middle" font-size="10" font-weight="700" fill="#be123c">硬中断</text>
+
+    <!-- E9: N5 -> N6 (Normal / Recoverable error) -->
+    <path id="e9" class="edge blue" d="M 848 346 L 848 466" marker-end="url(#arr-blue)" />
+    <rect x="794" y="394" width="108" height="20" rx="10" fill="#eff6ff" stroke="#93c5fd" stroke-width="1" />
+    <text x="848" y="407.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#1d4ed8">成功 / 可恢复错</text>
+
+    <!-- E10: N6 -> D3 -->
+    <path id="e10" class="edge purple" d="M 736 508 L 604 508" marker-end="url(#arr-purple)" />
+
+    <!-- E11: D1 -> D3 (No tool_calls: direct settle) -->
+    <path id="e11" class="edge green" d="M 316 352 L 316 588 L 548 588 L 548 560" marker-end="url(#arr-green)" />
+    <g id="p11" class="pill-g">
+      <rect class="pill-bg" x="348" y="576" width="166" height="22" rx="11" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.1" />
+      <text x="431" y="590.5" text-anchor="middle" font-size="10.5" font-weight="600" fill="#047857">无 tool_calls → 直接结算</text>
+    </g>
+
+    <!-- E12: D3 -> N3 (dowhile continue loopback!) -->
+    <path id="e12" class="edge purple" d="M 492 508 L 92 508 L 92 352" marker-end="url(#arr-purple)" />
+    <g id="p12" class="pill-g">
+      <rect class="pill-bg" x="128" y="496" width="272" height="24" rx="12" fill="#f5f3ff" stroke="#c4b5fd" stroke-width="1.2" />
+      <text x="264" y="512" text-anchor="middle" font-size="11" font-weight="600" fill="#6d28d9">🔁 underMaxSteps &amp;&amp; 继续 → dowhile 下轮</text>
+    </g>
+
+    <!-- E13: D3 -> N7 (Final stop to ZONE 3) -->
+    <path id="e13" class="edge green" d="M 548 558 L 548 632 L 952 632 L 952 454 L 986 454" marker-end="url(#arr-green)" />
+    <g id="p13" class="pill-g">
+      <rect class="pill-bg" x="676" y="620" width="186" height="22" rx="11" fill="#ecfdf5" stroke="#6ee7b7" stroke-width="1.2" />
+      <text x="769" y="634.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#047857">isFinal = true ──▶ 产出终态</text>
+    </g>
+
+    <!-- E14: N7 -> N9 (Gap to Module 1 custom build) -->
+    <path id="e14" class="edge red" d="M 1110 498 L 1110 554" marker-end="url(#arr-red)" />
+    <rect x="1032" y="514" width="156" height="22" rx="11" fill="#fff1f2" stroke="#fda4af" stroke-width="1.1" />
+    <text x="1110" y="528.5" text-anchor="middle" font-size="10.5" font-weight="700" fill="#be123c">框架未覆盖 → 自建补齐</text>
+
+    <!-- ================= NODES ================= -->
+    <!-- N0 -->
+    <g class="node-g" data-step="0" filter="url(#cardShadow)">
+      <rect class="node-bg" x="44" y="102" width="204" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 54 102 L 238 102 Q 248 102 248 107 L 44 107 Q 44 102 54 102 Z" fill="#2563eb" />
+      <text x="58" y="125" font-size="13" font-weight="700" fill="#0f172a">0. loop() 入口装配</text>
+      <text x="58" y="143" font-size="11.5" font-weight="600" fill="#2563eb" font-family="ui-monospace, Menlo, monospace">loop/loop.ts</text>
+      <text x="58" y="161" font-size="11" fill="#64748b">校验 models/timeout · 生成 runId</text>
+    </g>
+
+    <!-- N1 -->
+    <g class="node-g" data-step="1" filter="url(#cardShadow)">
+      <rect class="node-bg" x="302" y="102" width="210" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 312 102 L 502 102 Q 512 102 512 107 L 302 107 Q 302 102 312 102 Z" fill="#7c3aed" />
+      <text x="316" y="125" font-size="13" font-weight="700" fill="#0f172a">1. 数据面 vs 控制面</text>
+      <text x="316" y="143" font-size="11.5" font-weight="600" fill="#7c3aed" font-family="ui-monospace, Menlo, monospace">messageList vs RunScope</text>
+      <text x="316" y="161" font-size="11" fill="#64748b">不可信历史与可信运行态彻底隔离</text>
+    </g>
+
+    <!-- N2 -->
+    <g class="node-g" data-step="2" filter="url(#cardShadow)">
+      <rect class="node-bg" x="566" y="102" width="216" height="74" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 576 102 L 772 102 Q 782 102 782 107 L 566 107 Q 566 102 576 102 Z" fill="#0891b2" />
+      <text x="580" y="125" font-size="13" font-weight="700" fill="#0f172a">2. AgenticLoopBuilder</text>
+      <text x="580" y="143" font-size="11.5" font-weight="600" fill="#0891b2" font-family="ui-monospace, Menlo, monospace">loop/loop-builder.ts</text>
+      <text x="580" y="161" font-size="11" fill="#64748b">外层 dowhile 包裹单轮子工作流</text>
+    </g>
+
+    <!-- N3 -->
+    <g class="node-g" data-step="3" filter="url(#cardShadow)">
+      <rect class="node-bg" x="44" y="270" width="180" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 54 270 L 214 270 Q 224 270 224 275 L 44 275 Q 44 270 54 270 Z" fill="#2563eb" />
+      <text x="57" y="294" font-size="13" font-weight="700" fill="#0f172a">3. 模型推理步</text>
+      <text x="57" y="312" font-size="11" font-weight="600" fill="#2563eb" font-family="ui-monospace, Menlo, monospace">llm-execution-step</text>
+      <text x="57" y="330" font-size="11" fill="#64748b">产 tool_calls / text + usage</text>
+    </g>
+
+    <!-- D1 Diamond: has tool_calls? -->
+    <g class="node-g" data-step="3" filter="url(#cardShadow)">
+      <polygon class="node-bg" points="316,266 362,308 316,350 270,308" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+      <text x="316" y="305" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">有 tool</text>
+      <text x="316" y="320" text-anchor="middle" font-size="11" font-weight="600" fill="#b45309">_calls ?</text>
+    </g>
+
+    <!-- N4 -->
+    <g class="node-g" data-step="4" filter="url(#cardShadow)">
+      <rect class="node-bg" x="416" y="270" width="180" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 426 270 L 586 270 Q 596 270 596 275 L 416 275 Q 416 270 426 270 Z" fill="#d97706" />
+      <text x="429" y="294" font-size="13" font-weight="700" fill="#0f172a">4. 参数防火墙</text>
+      <text x="429" y="312" font-size="11" font-weight="600" fill="#b45309" font-family="ui-monospace, Menlo, monospace">tools/validation.ts</text>
+      <text x="429" y="330" font-size="11" fill="#64748b">nullish归一化 → safeValidate</text>
+    </g>
+
+    <!-- D2 Diamond: valid args? -->
+    <g class="node-g" data-step="5" filter="url(#cardShadow)">
+      <polygon class="node-bg" points="686,266 730,308 686,350 642,308" fill="#fffbeb" stroke="#f59e0b" stroke-width="2" />
+      <text x="686" y="305" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">参数</text>
+      <text x="686" y="320" text-anchor="middle" font-size="11" font-weight="600" fill="#b45309">合法 ?</text>
+    </g>
+
+    <!-- N5 -->
+    <g class="node-g" data-step="6" filter="url(#cardShadow)">
+      <rect class="node-bg" x="776" y="270" width="146" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 786 270 L 912 270 Q 922 270 922 275 L 776 275 Q 776 270 786 270 Z" fill="#0891b2" />
+      <text x="789" y="294" font-size="13" font-weight="700" fill="#0f172a">5. 安全执行</text>
+      <text x="789" y="312" font-size="10.5" font-weight="600" fill="#0891b2" font-family="ui-monospace, Menlo, monospace">execute-tool-core</text>
+      <text x="789" y="330" font-size="10.5" fill="#64748b">ExecuteToolOutcome</text>
+    </g>
+
+    <!-- N6 -->
+    <g class="node-g" data-step="7" filter="url(#cardShadow)">
+      <rect class="node-bg" x="736" y="470" width="190" height="76" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 746 470 L 916 470 Q 926 470 926 475 L 736 475 Q 736 470 746 470 Z" fill="#7c3aed" />
+      <text x="749" y="494" font-size="13" font-weight="700" fill="#0f172a">6. 结果写回与结算</text>
+      <text x="749" y="512" font-size="11" font-weight="600" fill="#7c3aed" font-family="ui-monospace, Menlo, monospace">tool_call_id + usage</text>
+      <text x="749" y="530" font-size="11" fill="#64748b">ensureSerializable 防爆</text>
+    </g>
+
+    <!-- D3 Diamond: decideContinuation -->
+    <g class="node-g" data-step="8" filter="url(#cardShadow)">
+      <polygon class="node-bg" points="548,458 604,508 548,558 492,508" fill="#f5f3ff" stroke="#7c3aed" stroke-width="2" />
+      <text x="548" y="502" text-anchor="middle" font-size="11.5" font-weight="700" fill="#0f172a">decide</text>
+      <text x="548" y="516" text-anchor="middle" font-size="11" font-weight="700" fill="#6d28d9">Continuation</text>
+      <text x="548" y="531" text-anchor="middle" font-size="9.5" fill="#64748b">maxSteps/stopWhen</text>
+    </g>
+
+    <!-- Info box inside ZONE 2 bottom-left -->
+    <rect x="44" y="616" width="448" height="44" rx="8" fill="#fffdf5" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4 3" />
+    <text x="58" y="634" font-size="11" font-weight="700" fill="#92400e">Mastra 实战防坑铁律：</text>
+    <text x="176" y="634" font-size="11" fill="#475569">① 日志仅记 getValidationIssuePaths() 脱敏路径</text>
+    <text x="58" y="651" font-size="11" fill="#475569">② 取消期间抛错不记为 error（防恢复误判完成） · ③ FGA 授权拒绝直接 re-throw</text>
+
+    <!-- ZONE 3 Nodes -->
+    <!-- N8: Hard Interrupt -->
+    <g class="node-g" data-step="6" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="268" width="242" height="80" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 1000 268 L 1222 268 Q 1232 268 1232 273 L 990 273 Q 990 268 1000 268 Z" fill="#e11d48" />
+      <text x="1004" y="292" font-size="13" font-weight="700" fill="#0f172a">硬中断出口（不回喂模型）</text>
+      <text x="1004" y="310" font-size="11" font-weight="600" fill="#e11d48" font-family="ui-monospace, Menlo, monospace">status:'aborted' | FGA throw</text>
+      <text x="1004" y="329" font-size="11" fill="#64748b">取消信号或权限拒绝直接跳出主环</text>
+    </g>
+
+    <!-- N7: Authoritative Stop -->
+    <g class="node-g" data-step="8" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="410" width="242" height="88" rx="10" fill="#ffffff" stroke="#e2e8f0" stroke-width="1.5" />
+      <path d="M 1000 410 L 1222 410 Q 1232 410 1232 415 L 990 415 Q 990 410 1000 410 Z" fill="#059669" />
+      <text x="1004" y="434" font-size="13" font-weight="700" fill="#0f172a">7. 权威终止原因</text>
+      <text x="1004" y="452" font-size="11" font-weight="600" fill="#059669" font-family="ui-monospace, Menlo, monospace">ContinuationStopCause</text>
+      <text x="1004" y="470" font-size="11" fill="#64748b">model_finished / max_steps</text>
+      <text x="1004" y="486" font-size="11" fill="#64748b">stop_condition / delegation</text>
+    </g>
+
+    <!-- N9: Module 1 Custom Build -->
+    <g class="node-g" data-step="9" filter="url(#cardShadow)">
+      <rect class="node-bg" x="990" y="558" width="242" height="98" rx="10" fill="#fff8f9" stroke="#fda4af" stroke-width="1.6" />
+      <path d="M 1000 558 L 1222 558 Q 1232 558 1232 563 L 990 563 Q 990 558 1000 558 Z" fill="#e11d48" />
+      <text x="1004" y="582" font-size="13" font-weight="700" fill="#be123c">8. 模块 1 必须亲手补齐</text>
+      <text x="1004" y="601" font-size="11" fill="#334155">① maxTotalTokens 真实账单硬停</text>
+      <text x="1004" y="619" font-size="11" fill="#334155">② stableJSON 重复调用上限熔断</text>
+      <text x="1004" y="637" font-size="11" fill="#334155">③ observedLogLines 真实行号门禁</text>
+    </g>
+
+    <!-- Footnote -->
+    <line x1="24" y1="696" x2="1256" y2="696" stroke="#e2e8f0" stroke-width="1" />
+    <text x="24" y="718" font-size="11.5" fill="#64748b">源码锚点：loop/loop.ts · loop/loop-builder.ts · tools/validation.ts · loop/shared/steps/execute-tool-core.ts · loop/shared/continuation-core.ts</text>
+    <text x="1256" y="718" text-anchor="end" font-size="11.5" fill="#64748b">点击任意节点或按键盘 ← / → 查看高亮流动路径</text>
+  </svg>
+
+  <div class="inspector">
+    <div class="ins-top">
+      <div class="ins-title" id="insTitle"></div>
+      <div class="ins-file" id="insFile"></div>
+    </div>
+    <div class="ins-body" id="insBody"></div>
+  </div>
+</div>
+
+<script>
+const steps = [
+  {
+    banner: "Step 1 / 10 · 入口装配：校验模型与超时，生成 runId",
+    title: "0. loop() 入口装配（Fail-Fast）",
+    file: "packages/core/src/loop/loop.ts:16-99",
+    edges: [],
+    pills: [],
+    body: "进入循环前先做快速失败检查：models 为空直接抛 MastraError('LOOP_MODELS_EMPTY')；校验 timeout 配置；确定全局唯一的 runId，组装内部依赖包 internalToUse。"
+  },
+  {
+    banner: "Step 2 / 10 · 上下文隔离：messageList 与 RunScope 分家",
+    title: "1. 数据面（messageList）与控制面（RunScope）彻底隔离",
+    file: "packages/core/src/loop/loop.ts:116-145",
+    edges: ["e0"],
+    pills: [],
+    body: "给模型看的对话与工具结果放进 messageList；STEP_USAGE_KEY、processorStates、审批结果等运行态控制变量全部放进引擎私有的 createRunScope()，模型不可见也无法篡改。"
+  },
+  {
+    banner: "Step 3 / 10 · 拓扑构建：外层 dowhile 包裹单轮子工作流",
+    title: "2. AgenticLoopBuilder 构建可复用循环拓扑",
+    file: "packages/core/src/loop/loop-builder.ts:87-132",
+    edges: ["e1", "e2"],
+    pills: ["p2"],
+    body: "把单轮迭代封装成子工作流，外层套 dowhile(decideContinuation)。默认模式用 createWorkflow，持久分布式模式只需子类覆写为 createEventedWorkflow，共享同一主环骨架。"
+  },
+  {
+    banner: "Step 4 / 10 · 模型推理：产出 tool_calls 或最终文本",
+    title: "3. llm-execution-step 推理与 tool_calls 分支判断",
+    file: "packages/core/src/loop/workflows/agentic-execution/llm-execution-step.ts",
+    edges: ["e3", "e4", "e11"],
+    pills: ["p11"],
+    body: "携当前 messageList 与 activeTools 调模型，得到 tool_calls 或纯文本以及真实 usage。若有 tool_calls 进入参数防火墙；若无 tool_calls 则直接走向 decideContinuation 结算。"
+  },
+  {
+    banner: "Step 5 / 10 · 参数防火墙：Nullish 归一化 + 同步校验",
+    title: "4. tools/validation.ts 同步校验模型参数",
+    file: "packages/core/src/tools/validation.ts:43-160, 298-310",
+    edges: ["e4", "e5"],
+    pills: [],
+    body: "先用 normalizeNullishInput() 把模型常传的 null/undefined 归一化为 {} 或 []，再调用 safeValidate() 做同步校验，绝不让脏参数直接流进工具 execute()。"
+  },
+  {
+    banner: "Step 6 / 10 · 非法参数：写回 ValidationError 再经 D3 判定",
+    title: "5. 参数校验分支：非法写回修正 vs 合法放行",
+    file: "packages/core/src/tools/validation.ts:75-160",
+    edges: ["e7", "e6"],
+    pills: ["p7"],
+    body: "若参数非法，绝不抛未捕获异常打挂循环，而是经红色虚线进入 N6，绑定 tool_call_id 把 ValidationError 写回 messageList，再统一走 decideContinuation（计入步数检查）决定是否进入下一轮修正；系统日志仅记脱敏路径。"
+  },
+  {
+    banner: "Step 7 / 10 · 安全执行：区分三态结果与 FGA 拒权硬中断",
+    title: "6. executeToolCall() 安全执行与硬中断出口",
+    file: "packages/core/src/loop/shared/steps/execute-tool-core.ts:5-80",
+    edges: ["e6", "e8", "e9"],
+    pills: [],
+    body: "返回可区分联合类型 ExecuteToolOutcome。两条硬铁律：请求已取消时抛错记为 aborted（不记 error）；FGA 授权拒绝直接 re-throw 走右侧硬中断出口，绝不序列化给模型重试。"
+  },
+  {
+    banner: "Step 8 / 10 · 结果写回：按 tool_call_id 回写并防爆",
+    title: "7. 结果写回与 RunScope 账单结算",
+    file: "packages/core/src/loop/shared/steps/execute-tool-core.ts:33-36",
+    edges: ["e9", "e10"],
+    pills: [],
+    body: "先经 ensureSerializable() 防止循环引用或 BigInt 炸毁状态序列化，再按精确的 tool_call_id 写回 messageList，并把本轮结果交给外层判定器 decideContinuation。"
+  },
+  {
+    banner: "Step 9 / 10 · 继续判定：满足条件回环，否则产出权威终态",
+    title: "8. decideContinuation() 决策阶梯与 ContinuationStopCause",
+    file: "packages/core/src/loop/shared/continuation-core.ts:5-35, 127-230",
+    edges: ["e12", "e13"],
+    pills: ["p12", "p13"],
+    body: "按严格优先级检查 pendingFeedbackStop、llmWantsToContinue、underMaxSteps、stopWhen 与钩子。继续则沿紫色虚线回环到第 3 步；结束则向右侧输出权威 stopCause（与厂商 finishReason 解耦）。"
+  },
+  {
+    banner: "Step 10 / 10 · 边界对照：模块 1 必须亲手补齐 3 道护栏",
+    title: "9. Mastra 未覆盖、模块 1 必须自建的 3 项核心能力",
+    file: "agent-infra-from-scratch/packages/core (即将从零实现)",
+    edges: ["e14"],
+    pills: [],
+    body: "Mastra 提供了编排骨架与 maxSteps，但不内置：① 基于真实 usage 的 maxTotalTokens 硬停；② 基于 stableStringify 的重复调用上限熔断；③ 基于可信 observedLogLines 的日志行号/缺失证据门禁。这三项将由我们在阶段五亲手写透。"
+  }
+];
+
+let current = 0;
+
+function render() {
+  const s = steps[current];
+  document.querySelectorAll(".node-g").forEach(el => {
+    el.classList.toggle("active", Number(el.dataset.step) === current);
+  });
+  document.querySelectorAll(".edge").forEach(el => {
+    el.classList.toggle("active", s.edges.includes(el.id));
+  });
+  document.querySelectorAll(".pill-g").forEach(el => {
+    el.classList.toggle("active", s.pills.includes(el.id));
+  });
+  document.getElementById("svgBanner").textContent = s.banner;
+  document.getElementById("insTitle").textContent = s.title;
+  document.getElementById("insFile").textContent = s.file;
+  document.getElementById("insBody").textContent = s.body;
+}
+
+document.querySelectorAll(".node-g").forEach(el => {
+  el.onclick = () => { current = Number(el.dataset.step); render(); };
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "ArrowRight") { current = (current + 1) % steps.length; render(); }
+  if (e.key === "ArrowLeft") { current = (current - 1 + steps.length) % steps.length; render(); }
+});
+
+render();
+</script>
+</body>
+</html>

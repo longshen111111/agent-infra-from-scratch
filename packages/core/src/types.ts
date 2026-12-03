@@ -1,0 +1,165 @@
+import { z } from 'zod';
+
+// ==================== 1. 模型上下文（不可信数据面） ====================
+
+export interface ToolCallRequest {
+  id: string;
+  name: string;
+  arguments: unknown;
+}
+
+export type Message =
+  | { role: 'system'; content: string }
+  | { role: 'user'; content: string }
+  | { role: 'assistant'; content?: string; toolCalls?: ToolCallRequest[] }
+  | { role: 'tool'; toolCallId: string; toolName: string; content: string };
+
+export interface TokenUsage {
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+}
+
+export type ProviderFinishReason = 'stop' | 'tool_calls' | 'length';
+
+export interface ModelResponse {
+  text?: string;
+  toolCalls?: ToolCallRequest[];
+  finishReason: ProviderFinishReason;
+  usage: TokenUsage;
+}
+
+export interface ToolDescriptor {
+  name: string;
+  description: string;
+}
+
+export interface LanguageModel {
+  generate(params: {
+    messages: readonly Message[];
+    tools: readonly ToolDescriptor[];
+    abortSignal?: AbortSignal;
+  }): Promise<ModelResponse>;
+}
+
+// ==================== 2. 工具契约与三态执行结果 ====================
+
+export class FGADeniedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'FGADeniedError';
+  }
+}
+
+export interface ToolExecutionContext {
+  runId: string;
+  abortSignal?: AbortSignal;
+  /** 宿主机私有钩子：当只读日志工具成功返回行号时，登记进引擎可信集合 */
+  recordObservedLogLines: (lineNumbers: number[]) => void;
+}
+
+export interface ToolDefinition<TInput = any, TOutput = unknown> {
+  name: string;
+  description: string;
+  inputSchema: z.ZodType<TInput>;
+  execute: (args: TInput, ctx: ToolExecutionContext) => Promise<TOutput> | TOutput;
+}
+
+export type ToolErrorCode = 'TOOL_NOT_FOUND' | 'INVALID_ARGUMENTS' | 'TOOL_EXECUTION_ERROR';
+
+/** 可区分联合类型：工具安全执行的 3 种互斥结局（对应 Mastra ExecuteToolOutcome） */
+export type ExecuteToolOutcome<T = unknown> =
+  | { status: 'success'; data: T }
+  | { status: 'aborted' }
+  | {
+      status: 'error';
+      code: ToolErrorCode;
+      message: string;
+      retryable: boolean;
+      /** 仅用于系统脱敏日志的出错字段路径（不含原始敏感输入值） */
+      issuePaths?: string[];
+    };
+
+// ==================== 3. 诊断报告契约（强制证据行号或缺失证据说明） ====================
+
+export const EvidenceItemSchema = z.object({
+  lineNumber: z.number().int().min(1),
+  excerpt: z.string().min(1),
+});
+
+export const DiagnosticReportSchema = z
+  .object({
+    rootCause: z.string().min(1),
+    evidence: z.array(EvidenceItemSchema).default([]),
+    missingEvidenceReason: z.string().trim().min(1).optional(),
+  })
+  .superRefine((data, ctx) => {
+    const hasEvidence = data.evidence.length > 0;
+    const hasMissingReason = Boolean(data.missingEvidenceReason && data.missingEvidenceReason.length > 0);
+    if (!hasEvidence && !hasMissingReason) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['evidence'],
+        message: '诊断报告必须至少包含 1 条真实日志行号证据（evidence），或者提供非空的缺失证据说明（missingEvidenceReason）',
+      });
+    }
+  });
+
+export type DiagnosticReport = z.infer<typeof DiagnosticReportSchema>;
+
+// ==================== 4. 引擎私有运行态（可信控制面）与权威终态 ====================
+
+export interface BudgetConfig {
+  /** 最大 LLM 推理步数 */
+  maxSteps: number;
+  /** 最大累计总 Token 预算（基于模型真实 usage 结算） */
+  maxTotalTokens: number;
+  /** 同一规范化工具调用（toolName + stableArgs）在单次 Run 内允许的最大次数，超出即熔断 */
+  maxRepeatedToolCalls: number;
+}
+
+export type StopReason =
+  | 'model_finished'
+  | 'max_steps'
+  | 'token_budget_exceeded'
+  | 'repeated_tool_call_limit'
+  | 'aborted'
+  | 'authorization_denied';
+
+export interface StepTraceEntry {
+  step: number;
+  type: 'llm' | 'tool' | 'evidence_gate' | 'stop';
+  detail: string;
+  issuePaths?: string[];
+}
+
+export interface LoopState {
+  runId: string;
+  stepCount: number;
+  usage: TokenUsage;
+  callSignatureCounts: Map<string, number>;
+  observedLogLines: Set<number>;
+  trace: StepTraceEntry[];
+}
+
+export type LoopOutcome =
+  | {
+      status: 'completed';
+      runId: string;
+      stopReason: 'model_finished';
+      report: DiagnosticReport;
+      stepCount: number;
+      usage: TokenUsage;
+      observedLogLines: number[];
+      trace: StepTraceEntry[];
+    }
+  | {
+      status: 'stopped';
+      runId: string;
+      stopReason: Exclude<StopReason, 'model_finished'>;
+      reasonDetail: string;
+      stepCount: number;
+      usage: TokenUsage;
+      observedLogLines: number[];
+      trace: StepTraceEntry[];
+    };
