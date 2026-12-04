@@ -8,6 +8,7 @@
     "apps/*"
   ],
   "scripts": {
+    "dev": "vite-node apps/api/src/main.ts",
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
