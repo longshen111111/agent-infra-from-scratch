@@ -133,6 +133,39 @@ export interface StepTraceEntry {
   issuePaths?: string[];
 }
 
+export type LoopProgressEvent =
+  | {
+      type: 'step_started';
+      step: number;
+    }
+  | {
+      type: 'llm_finished';
+      step: number;
+      finishReason: ProviderFinishReason;
+      toolCallCount: number;
+      totalTokens: number;
+    }
+  | {
+      type: 'tool_started';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+    }
+  | {
+      type: 'tool_finished';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      status: 'success' | 'error' | 'aborted';
+      errorCode?: ToolErrorCode;
+    }
+  | {
+      type: 'evidence_gate';
+      step: number;
+      passed: boolean;
+      detail: string;
+    };
+
 export interface LoopState {
   runId: string;
   stepCount: number;

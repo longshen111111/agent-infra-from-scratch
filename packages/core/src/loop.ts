@@ -8,6 +8,7 @@ import {
   type DiagnosticReport,
   type LanguageModel,
   type LoopOutcome,
+  type LoopProgressEvent,
   type LoopState,
   type Message,
   type ToolDefinition,
@@ -22,6 +23,8 @@ export interface RunAgentLoopParams {
   userPrompt: string;
   budget: BudgetConfig;
   abortSignal?: AbortSignal;
+  /** 可选进度回调：供外层 RunManager 实时转发细粒度事件 */
+  onEvent?: (event: LoopProgressEvent) => void;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -101,7 +104,7 @@ function buildStoppedOutcome(
  * 5. Evidence Gate（诊断报告结构 + 真实日志行号交叉核验，不通过则打回重写）
  */
 export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutcome> {
-  const { model, tools, userPrompt, budget, abortSignal } = params;
+  const { model, tools, userPrompt, budget, abortSignal, onEvent } = params;
   const runId = params.runId ?? crypto.randomUUID();
 
   // Fail-Fast 配置检查
@@ -150,6 +153,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
 
     // 执行单轮 LLM 推理
     state.stepCount += 1;
+    onEvent?.({ type: 'step_started', step: state.stepCount });
     const response = await model.generate({
       messages,
       tools: toolDescriptors,
@@ -165,6 +169,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       step: state.stepCount,
       type: 'llm',
       detail: `finishReason=${response.finishReason}, toolCalls=${response.toolCalls?.length ?? 0}, totalTokens=${state.usage.totalTokens}`,
+    });
+    onEvent?.({
+      type: 'llm_finished',
+      step: state.stepCount,
+      finishReason: response.finishReason,
+      toolCallCount: response.toolCalls?.length ?? 0,
+      totalTokens: state.usage.totalTokens,
     });
 
     if (abortSignal?.aborted) {
@@ -202,6 +213,12 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         // 【护栏 4：工具契约防火墙 + 安全执行】
+        onEvent?.({
+          type: 'tool_started',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+        });
         let outcome;
         try {
           outcome = await executeToolSafely({
@@ -224,6 +241,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         if (outcome.status === 'aborted') {
+          onEvent?.({
+            type: 'tool_finished',
+            step: state.stepCount,
+            toolCallId: call.id,
+            toolName: call.name,
+            status: 'aborted',
+          });
           return buildStoppedOutcome(
             state,
             'aborted',
@@ -232,6 +256,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         if (outcome.status === 'error') {
+          onEvent?.({
+            type: 'tool_finished',
+            step: state.stepCount,
+            toolCallId: call.id,
+            toolName: call.name,
+            status: 'error',
+            errorCode: outcome.code,
+          });
           state.trace.push({
             step: state.stepCount,
             type: 'tool',
@@ -252,6 +284,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
           continue;
         }
 
+        onEvent?.({
+          type: 'tool_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          status: 'success',
+        });
         state.trace.push({
           step: state.stepCount,
           type: 'tool',
@@ -274,10 +313,17 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     const verification = verifyDiagnosticOutput(response.text, state.observedLogLines);
 
     if (verification.ok) {
+      const detail = `passed (evidence=${verification.report.evidence.length}, hasMissingReason=${Boolean(verification.report.missingEvidenceReason)})`;
       state.trace.push({
         step: state.stepCount,
         type: 'evidence_gate',
-        detail: `passed (evidence=${verification.report.evidence.length}, hasMissingReason=${Boolean(verification.report.missingEvidenceReason)})`,
+        detail,
+      });
+      onEvent?.({
+        type: 'evidence_gate',
+        step: state.stepCount,
+        passed: true,
+        detail,
       });
       return {
         status: 'completed',
@@ -292,10 +338,17 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     }
 
     // 交卷不达标：记录轨迹并回喂反馈，要求下一轮修正（由 maxSteps 与 maxTotalTokens 自然兜底）
+    const detail = `rejected: ${verification.reason}`;
     state.trace.push({
       step: state.stepCount,
       type: 'evidence_gate',
-      detail: `rejected: ${verification.reason}`,
+      detail,
+    });
+    onEvent?.({
+      type: 'evidence_gate',
+      step: state.stepCount,
+      passed: false,
+      detail,
     });
     messages.push({
       role: 'user',
