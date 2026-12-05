@@ -233,14 +233,19 @@ curl -s http://127.0.0.1:3000/runs/<runId>
 
 运行 `npm run typecheck && npm test`（[run-api.test.ts](../apps/api/src/run-api.test.ts)）：
 - `tsc --noEmit`：0 错误通过。
-- `vitest run`：15 / 15 测试全部通过（模块 1 `loop.test.ts` 8/8 + 模块 2 `run-api.test.ts` 7/7），覆盖：
+- `vitest run`：24 / 24 测试全部通过（模块 1 `loop.test.ts` 12/12 + 模块 2 `run-api.test.ts` 12/12），模块 2 覆盖：
   1. 6 态状态机合法迁移与非法覆写拦截；
   2. `POST /runs` 立即返回 `202 Accepted`（不阻塞在慢工具上）；
   3. 完整 SSE 进度流单调 `seq` 递增、终态自动关闭、监听器与控制器清零；
   4. 中途主动断开后携带 `Last-Event-ID` 续传，零丢失、零重复；
   5. 异步 `EventLog` 读取间隙并发注入新事件，经 `liveBuffer` + `seq` 去重实现无缝衔接；
   6. `queued` 阶段取消命中竞态守卫（模型 0 次调用）；
-  7. `running` 阶段取消穿透 `AbortSignal` 中断模块 1，且终态再次取消保持不可变。
+  7. `running` 阶段取消穿透 `AbortSignal` 中断模块 1，且终态再次取消保持不可变；
+  8. 客户端侧重复事件消费去重（携带过期 `Last-Event-ID` 重连后按 `seq <= lastSeenSeq` 精准丢弃重复帧）；
+  9. 失败终态（`failed`）全链路 + 可解释 `stopReason` / `errorMessage` + 拒绝被取消覆写；
+  10. SSE `: ping` 心跳保活帧验证与 `cancelling` 阶段重复取消幂等；
+  11. `Last-Event-ID` 请求头优先于 `?afterSeq=` 以及非法/负数游标安全回退为 `0`；
+  12. HTTP 错误边界校验（`400` 非法 JSON / 参数缺失、`404` 未知 `runId` 与未知路由）。
 
 ---
 

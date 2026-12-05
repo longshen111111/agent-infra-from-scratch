@@ -219,10 +219,10 @@ describe('Module 1: Execution Loop & Tool Contract', () => {
     }
   });
 
-  it('5. 步数上限与 Token 预算硬停：超过预算立即终止不再发下一轮请求', async () => {
-    const { tool } = createReadLogTool();
+  it('5. 步数上限与 Token 预算硬停：超过预算立即终止，绝不执行本轮待调工具也不再发下一轮请求', async () => {
+    const { tool, executeSpy } = createReadLogTool();
 
-    // 5a: Token 预算超限
+    // 5a: Token 预算超限（第 2 轮模型返回了 tool_calls 且累计 1100 > 1000）
     const tokenModel = new ScriptedMockModel([
       {
         finishReason: 'tool_calls',
@@ -243,6 +243,8 @@ describe('Module 1: Execution Loop & Tool Contract', () => {
       budget: { maxSteps: 10, maxTotalTokens: 1000, maxRepeatedToolCalls: 3 },
     });
 
+    // 护栏 2 位于模型返回之后、工具执行之前：第 2 轮的 tool_call 绝不能被执行
+    expect(executeSpy).toHaveBeenCalledTimes(1);
     expect(tokenOutcome.status).toBe('stopped');
     if (tokenOutcome.status === 'stopped') {
       expect(tokenOutcome.stopReason).toBe('token_budget_exceeded');
@@ -366,5 +368,218 @@ describe('Module 1: Execution Loop & Tool Contract', () => {
       expect(abortOutcome.stopReason).toBe('aborted');
       expect(abortOutcome.stepCount).toBe(1);
     }
+  });
+
+  it('9. 幻觉工具名拦截（TOOL_NOT_FOUND）与重复幻觉调用熔断', async () => {
+    const { tool, executeSpy } = createReadLogTool();
+
+    // 9a: 模型先调不存在的工具 -> 收到 TOOL_NOT_FOUND 回喂 -> 改调合法工具并闭环
+    const recoverModel = new ScriptedMockModel([
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c_missing', name: 'drop_database', arguments: { force: true } }],
+        usage: usage(100),
+      },
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c_real', name: 'read_log', arguments: { file: 'pay.log', startLine: 3, endLine: 3 } }],
+        usage: usage(120),
+      },
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({
+          rootCause: '数据库连接池耗尽',
+          evidence: [{ lineNumber: 3, excerpt: 'db_pool exhausted (active=50/50)' }],
+        }),
+        usage: usage(110),
+      },
+    ]);
+
+    const recovered = await runAgentLoop({
+      model: recoverModel,
+      tools: [tool],
+      userPrompt: '排查 500',
+      budget: { maxSteps: 5, maxTotalTokens: 2000, maxRepeatedToolCalls: 2 },
+    });
+
+    expect(executeSpy).toHaveBeenCalledTimes(1);
+    expect(recovered.status).toBe('completed');
+    const turn2ToolMsg = recoverModel.recordedCalls[1]!.messages.find(
+      m => m.role === 'tool' && m.toolCallId === 'c_missing',
+    );
+    expect(turn2ToolMsg?.role === 'tool' && turn2ToolMsg.content).toContain('TOOL_NOT_FOUND');
+
+    // 9b: 重复调用同一个不存在的幻觉工具，仍被护栏 3 在第 3 次熔断
+    const loopGhostModel = new ScriptedMockModel([
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'g1', name: 'ghost_tool', arguments: { a: 1, b: 2 } }],
+        usage: usage(80),
+      },
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'g2', name: 'ghost_tool', arguments: { b: 2, a: 1 } }],
+        usage: usage(80),
+      },
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'g3', name: 'ghost_tool', arguments: { a: 1, b: 2 } }],
+        usage: usage(80),
+      },
+    ]);
+
+    const ghostOutcome = await runAgentLoop({
+      model: loopGhostModel,
+      tools: [tool],
+      userPrompt: '排查 500',
+      budget: { maxSteps: 8, maxTotalTokens: 2000, maxRepeatedToolCalls: 2 },
+    });
+
+    expect(ghostOutcome.status).toBe('stopped');
+    if (ghostOutcome.status === 'stopped') {
+      expect(ghostOutcome.stopReason).toBe('repeated_tool_call_limit');
+      expect(ghostOutcome.stepCount).toBe(3);
+    }
+  });
+
+  it('10. 工具契约防爆：Nullish 参数自动归一化，循环引用与 BigInt 返回值安全序列化不崩溃', async () => {
+    const statusToolSpy = vi.fn((args: { service?: string }) => {
+      const circular: Record<string, unknown> = {
+        service: args.service ?? 'default-pay',
+        uptimeMs: BigInt(9876543210),
+      };
+      circular.self = circular; // 故意构造循环引用
+      return circular;
+    });
+
+    const statusTool = defineTool({
+      name: 'get_service_status',
+      description: 'Inspect service runtime status with optional filter',
+      inputSchema: z.object({ service: z.string().optional() }),
+      execute: statusToolSpy,
+    });
+
+    const model = new ScriptedMockModel([
+      {
+        finishReason: 'tool_calls',
+        // 模型误传 null 给全可选对象 schema，应被 normalizeNullishInput 归一化为 {}
+        toolCalls: [{ id: 'c_null', name: 'get_service_status', arguments: null }],
+        usage: usage(100),
+      },
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({
+          rootCause: '服务状态正常但未读取到业务错误日志',
+          evidence: [],
+          missingEvidenceReason: '仅查询了服务存活状态，未访问业务错误日志文件',
+        }),
+        usage: usage(100),
+      },
+    ]);
+
+    const outcome = await runAgentLoop({
+      model,
+      tools: [statusTool],
+      userPrompt: '检查支付服务状态',
+      budget: { maxSteps: 4, maxTotalTokens: 2000, maxRepeatedToolCalls: 2 },
+    });
+
+    expect(statusToolSpy).toHaveBeenCalledTimes(1);
+    expect(outcome.status).toBe('completed');
+
+    // 验证工具结果成功回喂，包含 BigInt 字符串化与 [Circular] 占位符且没有抛 TypeError
+    const turn2ToolMsg = model.recordedCalls[1]!.messages.find(
+      m => m.role === 'tool' && m.toolCallId === 'c_null',
+    );
+    expect(turn2ToolMsg?.role === 'tool' && turn2ToolMsg.content).toContain('9876543210');
+    expect(turn2ToolMsg?.role === 'tool' && turn2ToolMsg.content).toContain('[Circular]');
+  });
+
+  it('11. 证据门禁拦截非 JSON 纯文本最终回复，打回后模型修正为合法结构化诊断通过', async () => {
+    const { tool } = createReadLogTool();
+    const model = new ScriptedMockModel([
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [{ id: 'c1', name: 'read_log', arguments: { file: 'pay.log', startLine: 3, endLine: 4 } }],
+        usage: usage(120),
+      },
+      // Turn 2: 违规直接输出自然语言纯文本而非 JSON
+      {
+        finishReason: 'stop',
+        text: '看起来像是数据库连接池满了，导致第 4 行超时。',
+        usage: usage(100),
+      },
+      // Turn 3: 被证据门禁打回后修正为合法 JSON + 真实观测行号
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({
+          rootCause: '数据库连接池耗尽导致 /pay 请求超时',
+          evidence: [{ lineNumber: 4, excerpt: 'POST /pay -> 500 timeout' }],
+        }),
+        usage: usage(110),
+      },
+    ]);
+
+    const outcome = await runAgentLoop({
+      model,
+      tools: [tool],
+      userPrompt: '排查 500',
+      budget: { maxSteps: 5, maxTotalTokens: 2000, maxRepeatedToolCalls: 2 },
+    });
+
+    expect(outcome.status).toBe('completed');
+    expect(outcome.stepCount).toBe(3);
+    expect(outcome.trace.some(t => t.type === 'evidence_gate' && t.detail.startsWith('rejected:'))).toBe(true);
+    if (outcome.status === 'completed') {
+      expect(outcome.report.evidence[0]?.lineNumber).toBe(4);
+    }
+  });
+
+  it('12. 数据面与控制面边界隔离：模型可见消息绝不泄露控制面内部字段，单轮多工具结果精准配对', async () => {
+    const { tool, executeSpy } = createReadLogTool();
+    const model = new ScriptedMockModel([
+      {
+        finishReason: 'tool_calls',
+        toolCalls: [
+          { id: 'c_a', name: 'read_log', arguments: { file: 'pay.log', startLine: 1, endLine: 2 } },
+          { id: 'c_b', name: 'read_log', arguments: { file: 'pay.log', startLine: 3, endLine: 4 } },
+        ],
+        usage: usage(180),
+      },
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({
+          rootCause: '连接池打满导致超时',
+          evidence: [
+            { lineNumber: 2, excerpt: 'db_pool active=48/50' },
+            { lineNumber: 3, excerpt: 'db_pool exhausted (active=50/50)' },
+          ],
+        }),
+        usage: usage(150),
+      },
+    ]);
+
+    const outcome = await runAgentLoop({
+      runId: 'run_boundary_check',
+      model,
+      tools: [tool],
+      userPrompt: '分段读取日志定位根因',
+      budget: { maxSteps: 5, maxTotalTokens: 2000, maxRepeatedToolCalls: 2 },
+    });
+
+    expect(executeSpy).toHaveBeenCalledTimes(2);
+    expect(outcome.status).toBe('completed');
+    if (outcome.status === 'completed') {
+      expect(outcome.observedLogLines).toEqual([1, 2, 3, 4]);
+    }
+
+    // 检查发给第 2 轮模型的 messages[]：包含精确配对的两条 tool 消息，且绝不泄露控制面内部字段
+    const turn2Messages = model.recordedCalls[1]!.messages;
+    const toolMsgs = turn2Messages.filter(m => m.role === 'tool');
+    expect(toolMsgs.map(m => (m.role === 'tool' ? m.toolCallId : ''))).toEqual(['c_a', 'c_b']);
+    const serializedDataPlane = JSON.stringify(turn2Messages);
+    expect(serializedDataPlane).not.toContain('callSignatureCounts');
+    expect(serializedDataPlane).not.toContain('observedLogLines');
+    expect(serializedDataPlane).not.toContain('run_boundary_check');
   });
 });

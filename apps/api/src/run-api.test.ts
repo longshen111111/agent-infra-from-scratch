@@ -477,4 +477,273 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     expect(secondCancelBody.changed).toBe(false);
     expect(secondCancelBody.alreadyTerminal).toBe(true);
   });
+
+  it('deduplicates repeated SSE events on the client consumer side when reconnecting with a stale cursor', async () => {
+    const store = new InMemoryRunStore();
+    const manager = new RunManager({
+      store,
+      createModel: () => createTwoStepDiagnosticModel(),
+      createTools: () => [createReadLogsTool()],
+    });
+    const server = createRunServer({ store, manager, heartbeatMs: 0 });
+    openServers.push(server);
+    const baseUrl = await startServer(server);
+
+    const submitRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Client dedup test' }),
+    });
+    const { runId } = (await submitRes.json()) as { runId: string };
+    await waitForCondition(() => store.getRun(runId)?.status === 'completed');
+
+    // 客户端消费者：按 seq <= lastSeenSeq 做幂等去重
+    let lastSeenSeq = 0;
+    const consumed: RunEvent[] = [];
+    let duplicateDropped = 0;
+    const consumeFrame = (frame: ParsedSseFrame) => {
+      if (frame.data.seq <= lastSeenSeq) {
+        duplicateDropped += 1;
+        return;
+      }
+      lastSeenSeq = frame.data.seq;
+      consumed.push(frame.data);
+    };
+
+    // 第 1 次拉取前 4 条事件（seq 1..4）
+    const firstBatch = await collectSseEvents(`${baseUrl}/runs/${runId}/events`, {
+      stopAfterCount: 4,
+    });
+    for (const f of firstBatch) consumeFrame(f);
+    expect(consumed.map(e => e.seq)).toEqual([1, 2, 3, 4]);
+
+    // 模拟网络代理/旧书签导致客户端带着过期的 Last-Event-ID: 2 重连（服务端会补发 seq 3..N，其中 3 和 4 重复）
+    const overlapBatch = await collectSseEvents(`${baseUrl}/runs/${runId}/events`, {
+      headers: { 'Last-Event-ID': '2' },
+    });
+    expect(overlapBatch[0]?.id).toBe(3);
+    for (const f of overlapBatch) consumeFrame(f);
+
+    // 验证客户端精准丢弃了 seq 3、4 两条重复事件，最终消费列表从 1 到 N 严格连续无重无漏
+    expect(duplicateDropped).toBe(2);
+    expect(consumed.map(e => e.seq)).toEqual(
+      Array.from({ length: consumed.length }, (_, idx) => idx + 1),
+    );
+    expect(consumed[consumed.length - 1]?.type).toBe('run.completed');
+  });
+
+  it('transitions to explainable failed terminal state and blocks subsequent cancel overwrites', async () => {
+    const store = new InMemoryRunStore();
+    const failingModel = new ScriptedMockModel([
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({ rootCause: '无证据瞎猜', evidence: [] }),
+        usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+      },
+      {
+        finishReason: 'stop',
+        text: JSON.stringify({ rootCause: '继续无证据瞎猜', evidence: [] }),
+        usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+      },
+    ]);
+    const manager = new RunManager({
+      store,
+      createModel: () => failingModel,
+      createTools: () => [createReadLogsTool()],
+      defaultBudget: { maxSteps: 2, maxTotalTokens: 5000, maxRepeatedToolCalls: 2 },
+    });
+    const server = createRunServer({ store, manager, heartbeatMs: 0 });
+    openServers.push(server);
+    const baseUrl = await startServer(server);
+
+    const submitRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Trigger max_steps failure' }),
+    });
+    const { runId } = (await submitRes.json()) as { runId: string };
+
+    const frames = await collectSseEvents(`${baseUrl}/runs/${runId}/events`);
+    const lastFrame = frames[frames.length - 1]!;
+    expect(lastFrame.event).toBe('run.failed');
+    expect(lastFrame.data.payload.stopReason).toBe('max_steps');
+
+    const getRes = await fetch(`${baseUrl}/runs/${runId}`);
+    const runRecord = (await getRes.json()) as { status: string; stopReason?: string; errorMessage?: string };
+    expect(runRecord.status).toBe('failed');
+    expect(runRecord.stopReason).toBe('max_steps');
+    expect(runRecord.errorMessage).toBeTruthy();
+
+    // 终态 failed 后再取消，必须幂等返回且绝不覆写为 cancelled
+    const cancelRes = await fetch(`${baseUrl}/runs/${runId}/cancel`, { method: 'POST' });
+    const cancelBody = (await cancelRes.json()) as {
+      status: string;
+      changed: boolean;
+      alreadyTerminal: boolean;
+    };
+    expect(cancelBody).toEqual({
+      runId,
+      status: 'failed',
+      changed: false,
+      alreadyTerminal: true,
+    });
+    expect(store.getListenerCount(runId)).toBe(0);
+    expect(manager.getActiveControllerCount()).toBe(0);
+  });
+
+  it('emits SSE heartbeat comments on slow runs and makes repeated cancel during cancelling idempotent', async () => {
+    const cancelFinishGate = createDeferred<void>();
+    const store = new InMemoryRunStore();
+    const manager = new RunManager({
+      store,
+      executor: async ({ runId, abortSignal }) => {
+        // 模拟不立即退出的清理逻辑：等待外部 gate 放行后才返回 aborted
+        await new Promise<void>(resolve => {
+          abortSignal.addEventListener('abort', () => {
+            void cancelFinishGate.promise.then(resolve);
+          }, { once: true });
+        });
+        return {
+          status: 'stopped',
+          runId,
+          stopReason: 'aborted',
+          reasonDetail: 'Aborted by user',
+          stepCount: 1,
+          usage: { inputTokens: 10, outputTokens: 0, totalTokens: 10 },
+          observedLogLines: [],
+          trace: [],
+        };
+      },
+    });
+    const server = createRunServer({ store, manager, heartbeatMs: 25 });
+    openServers.push(server);
+    const baseUrl = await startServer(server);
+
+    const submitRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Slow cancel and heartbeat test' }),
+    });
+    const { runId } = (await submitRes.json()) as { runId: string };
+    await waitForCondition(() => store.getRun(runId)?.status === 'running');
+
+    // 直接读原始文本流，验证服务端确实周期性发送了 `: ping\n\n` 心跳帧
+    const rawSseController = new AbortController();
+    const sseRes = await fetch(`${baseUrl}/runs/${runId}/events`, {
+      signal: rawSseController.signal,
+    });
+    const reader = sseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    let rawChunkText = '';
+    while (!rawChunkText.includes(': ping\n\n')) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      rawChunkText += decoder.decode(value, { stream: true });
+    }
+    expect(rawChunkText).toContain(': ping\n\n');
+    rawSseController.abort();
+    reader.releaseLock();
+    await waitForCondition(() => store.getListenerCount(runId) === 0);
+
+    // 第 1 次取消：running -> cancelling (changed: true)
+    const cancel1 = await (await fetch(`${baseUrl}/runs/${runId}/cancel`, { method: 'POST' })).json() as {
+      status: string;
+      changed: boolean;
+      alreadyTerminal: boolean;
+    };
+    expect(cancel1.status).toBe('cancelling');
+    expect(cancel1.changed).toBe(true);
+    expect(cancel1.alreadyTerminal).toBe(false);
+
+    // 第 2 次重复取消（仍处于 cancelling）：幂等返回 changed: false，且不追加重复 run.cancelling 事件
+    const cancel2 = await (await fetch(`${baseUrl}/runs/${runId}/cancel`, { method: 'POST' })).json() as {
+      status: string;
+      changed: boolean;
+      alreadyTerminal: boolean;
+    };
+    expect(cancel2.status).toBe('cancelling');
+    expect(cancel2.changed).toBe(false);
+    expect(cancel2.alreadyTerminal).toBe(false);
+
+    // 放行执行器完成收尾：cancelling -> cancelled
+    cancelFinishGate.resolve();
+    await waitForCondition(() => store.getRun(runId)?.status === 'cancelled');
+
+    const events = await store.listEventsAfter(runId, 0);
+    expect(events.filter(e => e.type === 'run.cancelling')).toHaveLength(1);
+    expect(events[events.length - 1]?.type).toBe('run.cancelled');
+    expect(manager.getActiveControllerCount()).toBe(0);
+  });
+
+  it('prefers Last-Event-ID header over afterSeq query param and safely falls back on invalid cursors', async () => {
+    const store = new InMemoryRunStore();
+    const manager = new RunManager({
+      store,
+      createModel: () => createTwoStepDiagnosticModel(),
+      createTools: () => [createReadLogsTool()],
+    });
+    const server = createRunServer({ store, manager, heartbeatMs: 0 });
+    openServers.push(server);
+    const baseUrl = await startServer(server);
+
+    const submitRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Cursor precedence test' }),
+    });
+    const { runId } = (await submitRes.json()) as { runId: string };
+    await waitForCondition(() => store.getRun(runId)?.status === 'completed');
+
+    // Last-Event-ID: 4 应优先于 ?afterSeq=1，因此首条事件应为 seq=5
+    const headerPriorityFrames = await collectSseEvents(
+      `${baseUrl}/runs/${runId}/events?afterSeq=1`,
+      { headers: { 'Last-Event-ID': '4' } },
+    );
+    expect(headerPriorityFrames[0]?.id).toBe(5);
+
+    // 非法游标（负数 / 非数字）安全回退为 0，从 seq=1 完整补发
+    const invalidCursorFrames = await collectSseEvents(
+      `${baseUrl}/runs/${runId}/events?afterSeq=-99`,
+    );
+    expect(invalidCursorFrames[0]?.id).toBe(1);
+
+    const nanCursorFrames = await collectSseEvents(
+      `${baseUrl}/runs/${runId}/events?afterSeq=not_a_number`,
+    );
+    expect(nanCursorFrames[0]?.id).toBe(1);
+  });
+
+  it('validates HTTP error boundaries (400 malformed JSON/payload and 404 unknown run/route)', async () => {
+    const store = new InMemoryRunStore();
+    const manager = new RunManager({
+      store,
+      createModel: () => createTwoStepDiagnosticModel(),
+      createTools: () => [createReadLogsTool()],
+    });
+    const server = createRunServer({ store, manager, heartbeatMs: 0 });
+    openServers.push(server);
+    const baseUrl = await startServer(server);
+
+    // 400: 非法 JSON
+    const badJsonRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: '{invalid json',
+    });
+    expect(badJsonRes.status).toBe(400);
+
+    // 400: 缺少必填 userPrompt
+    const badBodyRes = await fetch(`${baseUrl}/runs`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ userPrompt: '   ' }),
+    });
+    expect(badBodyRes.status).toBe(400);
+
+    // 404: 不存在的 runId 与未知路由
+    expect((await fetch(`${baseUrl}/runs/run_not_found`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/runs/run_not_found/events`)).status).toBe(404);
+    expect((await fetch(`${baseUrl}/runs/run_not_found/cancel`, { method: 'POST' })).status).toBe(404);
+    expect((await fetch(`${baseUrl}/unknown-route`)).status).toBe(404);
+  });
 });

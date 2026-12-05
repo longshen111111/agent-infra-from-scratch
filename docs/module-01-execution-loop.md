@@ -37,7 +37,7 @@
 
 运行 `npm run typecheck && npm test`（[loop.test.ts](../packages/core/src/loop.test.ts)）：
 - `tsc --noEmit`：0 错误通过。
-- `vitest run`：8 / 8 测试全部通过，覆盖正常闭环、无效参数拦截与自修、工具失败与缺失证据降级、换序重复调用熔断、Token 预算硬停、编造行号拦截修正、倔强模型 `max_steps` 兜底，以及 `FGADeniedError` / `abortSignal` 硬中断。
+- `vitest run`：12 / 12 测试全部通过，覆盖正常闭环、无效参数拦截与自修、工具失败与缺失证据降级、换序重复调用熔断、Token 预算硬停（拦截本轮待调工具）、编造行号拦截修正、倔强模型 `max_steps` 兜底、`FGADeniedError` / `abortSignal` 硬中断、幻觉工具名（`TOOL_NOT_FOUND`）拦截与重复熔断、Nullish 归一化与循环引用/BigInt 序列化防爆、非 JSON 纯文本打回自修，以及数据面 vs 控制面隔离。
 
 ## 5. 向模块 2 演进的衔接点
 
