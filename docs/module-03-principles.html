@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 3：持久执行与副作用幂等 — 架构原理图</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bar-bg: #f8fafc;
+      --border: #e5e7eb;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --primary: #2563eb;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #111827;
+      white-space: nowrap;
+    }
+
+    .pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .pill {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .pill:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .pill.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      min-height: 0;
+      overflow: auto;
+      background: #ffffff;
+    }
+
+    .diagram-stage {
+      position: relative;
+      max-width: 100%;
+      max-height: 100%;
+      display: inline-block;
+    }
+
+    .diagram-stage img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 84px);
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 8px;
+    }
+
+    .spotlight-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      overflow: hidden;
+      border-radius: 8px;
+    }
+
+    .spotlight-box {
+      position: absolute;
+      border: 3px solid var(--primary);
+      border-radius: 12px;
+      box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.25);
+      transition: all 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .spotlight-label {
+      position: absolute;
+      top: -26px;
+      left: 0;
+      background: var(--primary);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 6px;
+      white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">模块 3：持久执行与副作用幂等 — 架构原理图</div>
+    <div class="pills" id="pills"></div>
+  </header>
+
+  <main>
+    <div class="diagram-stage">
+      <img src="./assets/module3-arch.jpg?v=2" alt="模块 3 持久执行与副作用幂等架构原理图" />
+      <div class="spotlight-layer" id="spotlightLayer">
+        <div class="spotlight-box" id="spotlightBox">
+          <span class="spotlight-label" id="spotlightLabel"></span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const regions = [
+      { name: "全景", spotlight: null },
+      { name: "① 运行时、恢复与重试护栏", spotlight: { top: "13%", left: "1.4%", width: "25%", height: "82%", label: "① 运行时、恢复与错误重试护栏" } },
+      { name: "② PG 持久账本与本地草稿", spotlight: { top: "13%", left: "32.4%", width: "39.4%", height: "40.2%", label: "② PostgreSQL 持久账本 & 本地草稿表 (ACID)" } },
+      { name: "③ 外部副作用幂等账本", spotlight: { top: "54.4%", left: "32.4%", width: "39.4%", height: "40.4%", label: "③ 非事务型外部副作用幂等账本" } },
+      { name: "④ 外部系统与对账", spotlight: { top: "13%", left: "75.8%", width: "23.2%", height: "82%", label: "④ 外部系统与对账" } }
+    ];
+
+    let active = 0;
+    const pillsEl = document.getElementById("pills");
+    const layer = document.getElementById("spotlightLayer");
+    const box = document.getElementById("spotlightBox");
+    const label = document.getElementById("spotlightLabel");
+
+    function render() {
+      pillsEl.innerHTML = regions
+        .map((r, i) => `<button class="pill ${i === active ? "active" : ""}" data-i="${i}">${r.name}</button>`)
+        .join("");
+      pillsEl.querySelectorAll(".pill").forEach(btn => {
+        btn.addEventListener("click", () => {
+          active = Number(btn.dataset.i);
+          render();
+        });
+      });
+
+      const s = regions[active].spotlight;
+      if (s) {
+        layer.style.opacity = "1";
+        box.style.top = s.top;
+        box.style.left = s.left;
+        box.style.width = s.width;
+        box.style.height = s.height;
+        label.textContent = s.label;
+      } else {
+        layer.style.opacity = "0";
+      }
+    }
+
+    render();
+  </script>
+</body>
+</html>
