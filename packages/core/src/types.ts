@@ -53,6 +53,7 @@ export class FGADeniedError extends Error {
 
 export interface ToolExecutionContext {
   runId: string;
+  step?: number;
   abortSignal?: AbortSignal;
   /** 宿主机私有钩子：当只读日志工具成功返回行号时，登记进引擎可信集合 */
   recordObservedLogLines: (lineNumbers: number[]) => void;
@@ -164,7 +165,44 @@ export type LoopProgressEvent =
       step: number;
       passed: boolean;
       detail: string;
+    }
+  | {
+      type: 'retry_scheduled';
+      step: number;
+      target: 'llm' | 'tool';
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      reason: string;
     };
+
+/** 模块 3：轻量级步骤书签（与 run_messages 表分离，实现 O(N) 增量持久执行） */
+export interface LoopCheckpoint {
+  step: number;
+  /** 截至本步已提交的最后一条消息序号（1-based），崩溃恢复时按 seq <= lastMsgSeq 截取 */
+  lastMsgSeq: number;
+  usage: TokenUsage;
+  observedLogLines: number[];
+  callSignatureCounts: Record<string, number>;
+}
+
+/** 模块 3：从持久化 Checkpoint 恢复执行循环的初始态 */
+export interface LoopInitialState {
+  stepCount: number;
+  messages: Message[];
+  usage: TokenUsage;
+  observedLogLines: number[];
+  callSignatureCounts: Record<string, number>;
+}
+
+/** 模块 3：单步完成后提交给持久化层的增量数据包 */
+export interface StepCommitData {
+  runId: string;
+  step: number;
+  /** 本步新追加的消息增量（含严格 1-based msgSeq），仅 append-only 写入 run_messages */
+  newMessages: Array<{ msgSeq: number; message: Message }>;
+  checkpoint: LoopCheckpoint;
+}
 
 export interface LoopState {
   runId: string;

@@ -231,14 +231,14 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     expect(submitted.status).toBe('queued');
 
     // 任务此时应仍在运行中（卡在 toolGate 上），说明 202 没有等待执行完成
-    await waitForCondition(() => store.getRun(submitted.runId)?.status === 'running');
+    await waitForCondition(async () => (await store.getRun(submitted.runId))?.status === 'running');
     const midRes = await fetch(`${baseUrl}/runs/${submitted.runId}`);
     const midRun = (await midRes.json()) as { status: string };
     expect(midRun.status).toBe('running');
 
     // 放行工具后正常完成
     toolGate.resolve();
-    await waitForCondition(() => store.getRun(submitted.runId)?.status === 'completed');
+    await waitForCondition(async () => (await store.getRun(submitted.runId))?.status === 'completed');
     expect(manager.getActiveControllerCount()).toBe(0);
   });
 
@@ -308,7 +308,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
 
     // 断线期间放行工具，让后台继续产生后续事件直到完成
     toolGate.resolve();
-    await waitForCondition(() => store.getRun(runId)?.status === 'completed');
+    await waitForCondition(async () => (await store.getRun(runId))?.status === 'completed');
 
     // 第 2 段连接：携带 Last-Event-ID: 4 续传
     const part2 = await collectSseEvents(`${baseUrl}/runs/${runId}/events`, {
@@ -339,7 +339,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
 
     const runId = 'run_replay_overlap';
     const now = new Date().toISOString();
-    store.createRun({
+    await store.createRunWithEvent({
       runId,
       status: 'running',
       userPrompt: 'test overlap',
@@ -347,9 +347,8 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
       updatedAt: now,
     });
     // 断线前客户端已收到 seq 1..2；账本里已有 1..3
-    store.appendEvent(runId, 'run.queued');
-    store.appendEvent(runId, 'run.started');
-    store.appendEvent(runId, 'step.started', { step: 1 });
+    await store.appendEvent(runId, 'run.started');
+    await store.appendEvent(runId, 'step.started', { step: 1 });
 
     const manager = new RunManager({
       store,
@@ -366,8 +365,8 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     await waitForCondition(() => store.getListenerCount(runId) === 1);
 
     // 在账本查询尚未返回前，后台继续写入 seq 4 与 seq 5（它们会同时进入 liveBuffer 和稍后返回的 history）
-    store.appendEvent(runId, 'llm.finished', { step: 1 });
-    store.appendEvent(runId, 'run.completed', { status: 'completed' });
+    await store.appendEvent(runId, 'llm.finished', { step: 1 });
+    await store.appendEvent(runId, 'run.completed', { status: 'completed' });
 
     // 放行账本读取
     replayGate.resolve();
@@ -400,10 +399,10 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     });
 
     // 同一 tick 内先 createRun 再立刻 cancelRun（命中 queued -> cancelled 直达路径）
-    const created = manager.createRun({ userPrompt: 'cancel while queued' });
+    const created = await manager.createRun({ userPrompt: 'cancel while queued' });
     expect(created.status).toBe('queued');
 
-    const cancelResult = manager.cancelRun(created.runId);
+    const cancelResult = await manager.cancelRun(created.runId);
     expect(cancelResult?.changed).toBe(true);
     expect(cancelResult?.run.status).toBe('cancelled');
 
@@ -412,7 +411,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     await new Promise(r => setTimeout(r, 20));
 
     expect(modelGenerateCalls).toBe(0);
-    expect(store.getRun(created.runId)?.status).toBe('cancelled');
+    expect((await store.getRun(created.runId))?.status).toBe('cancelled');
     expect(manager.getActiveControllerCount()).toBe(0);
 
     const events = await store.listEventsAfter(created.runId, 0);
@@ -462,7 +461,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
     const frames = await ssePromise;
     expect(frames.map(f => f.event)).toContain('run.cancelling');
     expect(frames[frames.length - 1]?.event).toBe('run.cancelled');
-    expect(store.getRun(runId)?.status).toBe('cancelled');
+    expect((await store.getRun(runId))?.status).toBe('cancelled');
     expect(manager.getActiveControllerCount()).toBe(0);
     expect(store.getListenerCount(runId)).toBe(0);
 
@@ -495,7 +494,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
       body: JSON.stringify({ userPrompt: 'Client dedup test' }),
     });
     const { runId } = (await submitRes.json()) as { runId: string };
-    await waitForCondition(() => store.getRun(runId)?.status === 'completed');
+    await waitForCondition(async () => (await store.getRun(runId))?.status === 'completed');
 
     // 客户端消费者：按 seq <= lastSeenSeq 做幂等去重
     let lastSeenSeq = 0;
@@ -625,7 +624,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
       body: JSON.stringify({ userPrompt: 'Slow cancel and heartbeat test' }),
     });
     const { runId } = (await submitRes.json()) as { runId: string };
-    await waitForCondition(() => store.getRun(runId)?.status === 'running');
+    await waitForCondition(async () => (await store.getRun(runId))?.status === 'running');
 
     // 直接读原始文本流，验证服务端确实周期性发送了 `: ping\n\n` 心跳帧
     const rawSseController = new AbortController();
@@ -667,7 +666,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
 
     // 放行执行器完成收尾：cancelling -> cancelled
     cancelFinishGate.resolve();
-    await waitForCondition(() => store.getRun(runId)?.status === 'cancelled');
+    await waitForCondition(async () => (await store.getRun(runId))?.status === 'cancelled');
 
     const events = await store.listEventsAfter(runId, 0);
     expect(events.filter(e => e.type === 'run.cancelling')).toHaveLength(1);
@@ -692,7 +691,7 @@ describe('Module 2: Async Run API, State Machine & SSE Progress Stream', () => {
       body: JSON.stringify({ userPrompt: 'Cursor precedence test' }),
     });
     const { runId } = (await submitRes.json()) as { runId: string };
-    await waitForCondition(() => store.getRun(runId)?.status === 'completed');
+    await waitForCondition(async () => (await store.getRun(runId))?.status === 'completed');
 
     // Last-Event-ID: 4 应优先于 ?afterSeq=1，因此首条事件应为 seq=5
     const headerPriorityFrames = await collectSseEvents(

@@ -3,3 +3,7 @@ export * from './run-store.js';
 export * from './run-manager.js';
 export * from './sse.js';
 export * from './server.js';
+export * from './db/schema.js';
+export * from './db/pg-run-store.js';
+export * from './db/pg-side-effects.js';
+export * from './tools/durable-tools.js';

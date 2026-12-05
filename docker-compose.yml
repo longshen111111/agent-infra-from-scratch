@@ -1,0 +1,20 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: agent-infra-postgres
+    environment:
+      POSTGRES_USER: agent_infra
+      POSTGRES_PASSWORD: agent_infra_dev
+      POSTGRES_DB: agent_infra
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agent_infra -d agent_infra"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    volumes:
+      - agent_infra_pgdata:/var/lib/postgresql/data
+
+volumes:
+  agent_infra_pgdata:

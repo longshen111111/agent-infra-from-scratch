@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { isAbortError, withRetry, type RetryPolicy } from './retry.js';
 import { stableStringify } from './stable-json.js';
 import { executeToolSafely } from './tool.js';
 import {
@@ -7,10 +8,13 @@ import {
   type BudgetConfig,
   type DiagnosticReport,
   type LanguageModel,
+  type LoopCheckpoint,
+  type LoopInitialState,
   type LoopOutcome,
   type LoopProgressEvent,
   type LoopState,
   type Message,
+  type StepCommitData,
   type ToolDefinition,
   type ToolDescriptor,
 } from './types.js';
@@ -23,8 +27,14 @@ export interface RunAgentLoopParams {
   userPrompt: string;
   budget: BudgetConfig;
   abortSignal?: AbortSignal;
-  /** 可选进度回调：供外层 RunManager 实时转发细粒度事件 */
-  onEvent?: (event: LoopProgressEvent) => void;
+  /** 模块 3：从持久化恢复时的断点初始态（跳过已提交步骤，从 stepCount + 1 继续） */
+  initialState?: LoopInitialState;
+  /** 模块 3：LLM 推理层的有界退避重试策略（默认 maxAttempts=1，按需开启） */
+  llmRetryPolicy?: Partial<RetryPolicy>;
+  /** 可选进度回调：供外层 RunManager 实时持久化并转发细粒度事件 */
+  onEvent?: (event: LoopProgressEvent) => Promise<void> | void;
+  /** 模块 3：每步完成后的增量 Checkpoint 钩子（在 LLM 与工具执行外部提交短事务） */
+  onCheckpoint?: (data: StepCommitData) => Promise<void> | void;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -94,17 +104,42 @@ function buildStoppedOutcome(
   };
 }
 
+function buildCheckpointSnapshot(state: LoopState, lastMsgSeq: number): LoopCheckpoint {
+  const callSignatureCounts: Record<string, number> = {};
+  for (const [k, v] of state.callSignatureCounts.entries()) {
+    callSignatureCounts[k] = v;
+  }
+  return {
+    step: state.stepCount,
+    lastMsgSeq,
+    usage: { ...state.usage },
+    observedLogLines: [...state.observedLogLines].sort((a, b) => a - b),
+    callSignatureCounts,
+  };
+}
+
 /**
- * 模块 1 最小执行循环：
- * 严格隔离不可信数据面（messages[]）与可信控制面（LoopState），依次执行 5 道护栏：
+ * 模块 1 + 模块 3 持久执行循环：
+ * 严格隔离不可信数据面（messages[]）与可信控制面（LoopState），依次执行 5 道护栏 + 增量 Checkpoint：
  * 1. maxSteps 前置步数检查
- * 2. maxTotalTokens 真实账单结算检查
+ * 2. maxTotalTokens 真实账单结算检查（LLM 调用支持可中断有界重试）
  * 3. repeated_tool_call_limit 稳定签名重复调用熔断（排在参数校验之前，防非法参数死循环）
  * 4. Tool Firewall（工具存在性 + Zod safeParse + 安全执行 + FGA/Abort 硬中断）
  * 5. Evidence Gate（诊断报告结构 + 真实日志行号交叉核验，不通过则打回重写）
+ * 6. Step Checkpoint（每步完成后仅提交新增消息增量与轻量级书签，不持有数据库长事务）
  */
 export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutcome> {
-  const { model, tools, userPrompt, budget, abortSignal, onEvent } = params;
+  const {
+    model,
+    tools,
+    userPrompt,
+    budget,
+    abortSignal,
+    initialState,
+    llmRetryPolicy,
+    onEvent,
+    onCheckpoint,
+  } = params;
   const runId = params.runId ?? crypto.randomUUID();
 
   // Fail-Fast 配置检查
@@ -120,20 +155,49 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     toolDescriptors.push({ name: t.name, description: t.description });
   }
 
-  // 1. 不可信数据面：模型可见上下文（append-only）
-  const messages: Message[] = [
-    { role: 'system', content: params.systemPrompt ?? DEFAULT_SYSTEM_PROMPT },
-    { role: 'user', content: userPrompt },
-  ];
+  // 1. 不可信数据面：模型可见上下文（append-only；若为恢复执行则接续已持久化消息）
+  const messages: Message[] = initialState
+    ? initialState.messages.map(m => ({ ...m }))
+    : [
+        { role: 'system', content: params.systemPrompt ?? DEFAULT_SYSTEM_PROMPT },
+        { role: 'user', content: userPrompt },
+      ];
+
+  // 已提交至 run_messages 表的消息数（用于每次 Checkpoint 只写 O(1) 增量，避免 O(N^2) 写放大）
+  let committedMessageCount = initialState ? initialState.messages.length : 0;
 
   // 2. 可信控制面：引擎私有运行态（1:1 绑定本次 runId）
   const state: LoopState = {
     runId,
-    stepCount: 0,
-    usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
-    callSignatureCounts: new Map(),
-    observedLogLines: new Set(),
+    stepCount: initialState?.stepCount ?? 0,
+    usage: initialState
+      ? { ...initialState.usage }
+      : { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+    callSignatureCounts: new Map(Object.entries(initialState?.callSignatureCounts ?? {})),
+    observedLogLines: new Set(initialState?.observedLogLines ?? []),
     trace: [],
+  };
+
+  const commitStep = async (): Promise<void> => {
+    if (!onCheckpoint) {
+      committedMessageCount = messages.length;
+      return;
+    }
+    const newMessages: Array<{ msgSeq: number; message: Message }> = [];
+    for (let idx = committedMessageCount; idx < messages.length; idx += 1) {
+      newMessages.push({
+        msgSeq: idx + 1,
+        message: messages[idx]!,
+      });
+    }
+    const checkpoint = buildCheckpointSnapshot(state, messages.length);
+    await onCheckpoint({
+      runId: state.runId,
+      step: state.stepCount,
+      newMessages,
+      checkpoint,
+    });
+    committedMessageCount = messages.length;
   };
 
   while (true) {
@@ -151,14 +215,45 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       );
     }
 
-    // 执行单轮 LLM 推理
+    // 执行单轮 LLM 推理（支持可中断有界退避重试）
     state.stepCount += 1;
-    onEvent?.({ type: 'step_started', step: state.stepCount });
-    const response = await model.generate({
-      messages,
-      tools: toolDescriptors,
-      abortSignal,
-    });
+    await onEvent?.({ type: 'step_started', step: state.stepCount });
+
+    let response;
+    try {
+      const effectivePolicy: Partial<RetryPolicy> = llmRetryPolicy
+        ? llmRetryPolicy
+        : { maxAttempts: 1 };
+      response = await withRetry(
+        () =>
+          model.generate({
+            messages,
+            tools: toolDescriptors,
+            abortSignal,
+          }),
+        {
+          policy: effectivePolicy,
+          isWriteOperation: false,
+          abortSignal,
+          onRetry: async info => {
+            await onEvent?.({
+              type: 'retry_scheduled',
+              step: state.stepCount,
+              target: 'llm',
+              attempt: info.attempt,
+              maxAttempts: info.maxAttempts,
+              delayMs: info.delayMs,
+              reason: info.error instanceof Error ? info.error.message : String(info.error),
+            });
+          },
+        },
+      );
+    } catch (err) {
+      if (abortSignal?.aborted || isAbortError(err)) {
+        return buildStoppedOutcome(state, 'aborted', 'Run aborted during LLM generation or retry wait');
+      }
+      throw err;
+    }
 
     // 【护栏 2：真实 Token 账单结算】
     state.usage.inputTokens += response.usage.inputTokens;
@@ -170,7 +265,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       type: 'llm',
       detail: `finishReason=${response.finishReason}, toolCalls=${response.toolCalls?.length ?? 0}, totalTokens=${state.usage.totalTokens}`,
     });
-    onEvent?.({
+    await onEvent?.({
       type: 'llm_finished',
       step: state.stepCount,
       finishReason: response.finishReason,
@@ -213,7 +308,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         // 【护栏 4：工具契约防火墙 + 安全执行】
-        onEvent?.({
+        await onEvent?.({
           type: 'tool_started',
           step: state.stepCount,
           toolCallId: call.id,
@@ -227,6 +322,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
             rawArgs: call.arguments,
             ctx: {
               runId: state.runId,
+              step: state.stepCount,
               abortSignal,
               recordObservedLogLines: lines => {
                 for (const line of lines) state.observedLogLines.add(line);
@@ -241,7 +337,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         if (outcome.status === 'aborted') {
-          onEvent?.({
+          await onEvent?.({
             type: 'tool_finished',
             step: state.stepCount,
             toolCallId: call.id,
@@ -256,7 +352,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         }
 
         if (outcome.status === 'error') {
-          onEvent?.({
+          await onEvent?.({
             type: 'tool_finished',
             step: state.stepCount,
             toolCallId: call.id,
@@ -284,7 +380,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
           continue;
         }
 
-        onEvent?.({
+        await onEvent?.({
           type: 'tool_finished',
           step: state.stepCount,
           toolCallId: call.id,
@@ -304,7 +400,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         });
       }
 
-      // 所有本轮工具结果均已按 toolCallId 写回，进入下一轮
+      // 所有本轮工具结果均已按 toolCallId 写回 -> 提交本步增量 Checkpoint，进入下一轮
+      await commitStep();
       continue;
     }
 
@@ -319,12 +416,13 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         type: 'evidence_gate',
         detail,
       });
-      onEvent?.({
+      await onEvent?.({
         type: 'evidence_gate',
         step: state.stepCount,
         passed: true,
         detail,
       });
+      await commitStep();
       return {
         status: 'completed',
         runId: state.runId,
@@ -337,14 +435,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       };
     }
 
-    // 交卷不达标：记录轨迹并回喂反馈，要求下一轮修正（由 maxSteps 与 maxTotalTokens 自然兜底）
+    // 交卷不达标：记录轨迹并回喂反馈，提交本步 Checkpoint 后要求下一轮修正
     const detail = `rejected: ${verification.reason}`;
     state.trace.push({
       step: state.stepCount,
       type: 'evidence_gate',
       detail,
     });
-    onEvent?.({
+    await onEvent?.({
       type: 'evidence_gate',
       step: state.stepCount,
       passed: false,
@@ -354,5 +452,6 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       role: 'user',
       content: `[EVIDENCE_GATE_REJECTED] ${verification.reason}`,
     });
+    await commitStep();
   }
 }

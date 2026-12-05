@@ -78,7 +78,7 @@ export function createRunServer(options: CreateRunServerOptions): Server {
           return;
         }
 
-        const run = manager.createRun(parsed.data);
+        const run = await manager.createRun(parsed.data);
         sendJson(res, 202, {
           runId: run.runId,
           status: run.status,
@@ -91,7 +91,7 @@ export function createRunServer(options: CreateRunServerOptions): Server {
       const eventsMatch = /^\/runs\/([^/]+)\/events$/.exec(pathname);
       if (method === 'GET' && eventsMatch) {
         const runId = decodeURIComponent(eventsMatch[1]!);
-        const run = store.getRun(runId);
+        const run = await store.getRun(runId);
         if (!run) {
           sendJson(res, 404, { error: `Run "${runId}" not found` });
           return;
@@ -112,7 +112,7 @@ export function createRunServer(options: CreateRunServerOptions): Server {
       const cancelMatch = /^\/runs\/([^/]+)\/cancel$/.exec(pathname);
       if (method === 'POST' && cancelMatch) {
         const runId = decodeURIComponent(cancelMatch[1]!);
-        const result = manager.cancelRun(runId);
+        const result = await manager.cancelRun(runId);
         if (!result) {
           sendJson(res, 404, { error: `Run "${runId}" not found` });
           return;
@@ -130,7 +130,7 @@ export function createRunServer(options: CreateRunServerOptions): Server {
       const getRunMatch = /^\/runs\/([^/]+)$/.exec(pathname);
       if (method === 'GET' && getRunMatch) {
         const runId = decodeURIComponent(getRunMatch[1]!);
-        const run = store.getRun(runId);
+        const run = await store.getRun(runId);
         if (!run) {
           sendJson(res, 404, { error: `Run "${runId}" not found` });
           return;

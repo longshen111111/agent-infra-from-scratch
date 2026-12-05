@@ -3,8 +3,11 @@ import {
   runAgentLoop,
   type BudgetConfig,
   type LanguageModel,
+  type LoopInitialState,
   type LoopOutcome,
   type LoopProgressEvent,
+  type RetryPolicy,
+  type StepCommitData,
   type ToolDefinition,
 } from '@agent-infra/core';
 import { isTerminalStatus } from './state-machine.js';
@@ -26,19 +29,22 @@ export interface RunExecutionFactoryParams {
   runId: string;
   input: CreateRunInput;
   abortSignal: AbortSignal;
-  onEvent: (event: LoopProgressEvent) => void;
+  initialState?: LoopInitialState;
+  onEvent: (event: LoopProgressEvent) => Promise<void>;
+  onCheckpoint: (data: StepCommitData) => Promise<void>;
 }
 
 export type RunExecutor = (params: RunExecutionFactoryParams) => Promise<LoopOutcome>;
 
 export interface RunManagerOptions {
   store: RunStore;
-  /** 可选自定义执行器；默认直接驱动模块 1 的 runAgentLoop */
+  /** 可选自定义执行器；默认直接驱动模块 1/3 的 runAgentLoop */
   executor?: RunExecutor;
   /** 使用默认执行器时所需的模型与工具工厂 */
-  createModel?: (input: CreateRunInput) => LanguageModel;
-  createTools?: (input: CreateRunInput) => ToolDefinition[];
+  createModel?: (input: CreateRunInput, context?: { runId: string; resumed: boolean }) => LanguageModel;
+  createTools?: (input: CreateRunInput, context?: { runId: string; resumed: boolean }) => ToolDefinition[];
   defaultBudget?: BudgetConfig;
+  llmRetryPolicy?: Partial<RetryPolicy>;
 }
 
 const DEFAULT_BUDGET: BudgetConfig = {
@@ -62,6 +68,18 @@ function mapLoopEvent(event: LoopProgressEvent): {
           finishReason: event.finishReason,
           toolCallCount: event.toolCallCount,
           totalTokens: event.totalTokens,
+        },
+      };
+    case 'retry_scheduled':
+      return {
+        type: 'retry.scheduled',
+        payload: {
+          step: event.step,
+          target: event.target,
+          attempt: event.attempt,
+          maxAttempts: event.maxAttempts,
+          delayMs: event.delayMs,
+          reason: event.reason,
         },
       };
     case 'tool_started':
@@ -97,21 +115,25 @@ function mapLoopEvent(event: LoopProgressEvent): {
 }
 
 /**
- * 模块 2：异步 Run 生命周期管理器
+ * 模块 2 + 模块 3：持久异步 Run 生命周期管理器
  *
  * 职责：
- * 1. createRun：同步落盘 queued 状态并追加 run.queued 事件，通过 setImmediate 异步派发后台执行，立即返回。
- * 2. executeRun：检查 queued 竞态守卫 -> 迁移 running -> 绑定 AbortController -> 驱动模块 1 runAgentLoop -> 结算权威终态 -> finally 清理控制器。
- * 3. cancelRun：按状态机处理 queued 直达 cancelled、running 触发 abort()、终态幂等保护不覆写。
+ * 1. createRun：单事务落盘 queued 状态并写入 run.queued 事件，通过 setImmediate 异步派发后台执行。
+ * 2. executeRun / resumeRun：原子迁移 running（或加载最新 Checkpoint 从 step+1 断点续跑），
+ *    每步结束后通过 commitStepCheckpoint 增量落盘，终态单事务收敛并无条件释放 AbortController。
+ * 3. recoverIncompleteRuns：进程重启后扫描 queued / running / cancelling 任务，自动收敛或断点续跑。
+ * 4. cancelRun：单事务行锁保护下的状态迁移 + AbortSignal 注入 + 终态幂等保护。
  */
 export class RunManager {
   private readonly store: RunStore;
   private readonly executor: RunExecutor;
   private readonly activeControllers = new Map<string, AbortController>();
+  private readonly inFlightExecutions = new Map<string, Promise<void>>();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
     const defaultBudget = options.defaultBudget ?? DEFAULT_BUDGET;
+    const llmRetryPolicy = options.llmRetryPolicy;
 
     if (options.executor) {
       this.executor = options.executor;
@@ -121,28 +143,32 @@ export class RunManager {
       }
       const createModel = options.createModel;
       const createTools = options.createTools;
-      this.executor = async ({ runId, input, abortSignal, onEvent }) => {
+      this.executor = async ({ runId, input, abortSignal, initialState, onEvent, onCheckpoint }) => {
         const budget: BudgetConfig = {
           maxSteps: input.budget?.maxSteps ?? defaultBudget.maxSteps,
           maxTotalTokens: input.budget?.maxTotalTokens ?? defaultBudget.maxTotalTokens,
           maxRepeatedToolCalls:
             input.budget?.maxRepeatedToolCalls ?? defaultBudget.maxRepeatedToolCalls,
         };
+        const resumed = Boolean(initialState);
         return runAgentLoop({
           runId,
-          model: createModel(input),
-          tools: createTools(input),
+          model: createModel(input, { runId, resumed }),
+          tools: createTools(input, { runId, resumed }),
           systemPrompt: input.systemPrompt,
           userPrompt: input.userPrompt,
           budget,
           abortSignal,
+          initialState,
+          llmRetryPolicy,
           onEvent,
+          onCheckpoint,
         });
       };
     }
   }
 
-  getRun(runId: string): RunRecord | undefined {
+  async getRun(runId: string): Promise<RunRecord | undefined> {
     return this.store.getRun(runId);
   }
 
@@ -150,30 +176,104 @@ export class RunManager {
     return this.activeControllers.size;
   }
 
-  createRun(input: CreateRunInput): RunRecord {
+  /** 等待指定 Run 的后台执行 Promise 完成（便于测试与优雅停机） */
+  async waitForRun(runId: string): Promise<void> {
+    const p = this.inFlightExecutions.get(runId);
+    if (p) {
+      await p;
+    }
+  }
+
+  async createRun(input: CreateRunInput): Promise<RunRecord> {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
 
-    const record = this.store.createRun({
-      runId,
-      status: 'queued',
-      userPrompt: input.userPrompt,
-      createdAt: now,
-      updatedAt: now,
-    });
-
-    this.store.appendEvent(runId, 'run.queued', { status: 'queued' });
+    const { run } = await this.store.createRunWithEvent(
+      {
+        runId,
+        status: 'queued',
+        userPrompt: input.userPrompt,
+        systemPrompt: input.systemPrompt,
+        budget: input.budget,
+        createdAt: now,
+        updatedAt: now,
+      },
+      'run.queued',
+      { status: 'queued' },
+    );
 
     // Fire-and-forget 异步调度：HTTP 接口立即返回 202，不阻塞在循环上
     setImmediate(() => {
-      void this.executeRun(runId, input);
+      void this.launchRun(runId, input, false);
     });
 
-    return record;
+    return run;
   }
 
-  cancelRun(runId: string): CancelRunResult | null {
-    const current = this.store.getRun(runId);
+  /**
+   * 模块 3：进程启动崩溃恢复入口
+   * - cancelling -> 上次进程在取消途中崩溃，直接收敛为 cancelled 终态；
+   * - queued     -> 尚未开始执行，按新任务启动；
+   * - running    -> 读取最新 Checkpoint + run_messages，从 step + 1 断点续跑。
+   */
+  async recoverIncompleteRuns(): Promise<string[]> {
+    const incomplete = await this.store.listIncompleteRuns();
+    const recoveredIds: string[] = [];
+
+    for (const run of incomplete) {
+      if (this.activeControllers.has(run.runId)) {
+        continue;
+      }
+
+      if (run.status === 'cancelling') {
+        await this.store.transitionRunWithEvent({
+          runId: run.runId,
+          expectedStatuses: ['cancelling'],
+          to: 'cancelled',
+          patch: {
+            stopReason: 'aborted',
+            finishedAt: new Date().toISOString(),
+          },
+          eventType: 'run.cancelled',
+          eventPayload: {
+            status: 'cancelled',
+            reason: 'Finalized cancelling run during crash recovery',
+          },
+        });
+        recoveredIds.push(run.runId);
+        continue;
+      }
+
+      const input: CreateRunInput = {
+        userPrompt: run.userPrompt,
+        systemPrompt: run.systemPrompt,
+        budget: run.budget,
+      };
+      const isResume = run.status === 'running';
+      recoveredIds.push(run.runId);
+      void this.launchRun(run.runId, input, isResume);
+    }
+
+    return recoveredIds;
+  }
+
+  /** 直接恢复并等待单个未完成 Run 跑完（供独立 Worker 子进程重启脚本使用） */
+  async resumeRunAndWait(runId: string): Promise<RunRecord | undefined> {
+    const run = await this.store.getRun(runId);
+    if (!run || isTerminalStatus(run.status)) {
+      return run;
+    }
+    const input: CreateRunInput = {
+      userPrompt: run.userPrompt,
+      systemPrompt: run.systemPrompt,
+      budget: run.budget,
+    };
+    await this.launchRun(runId, input, run.status === 'running');
+    return this.store.getRun(runId);
+  }
+
+  async cancelRun(runId: string): Promise<CancelRunResult | null> {
+    const current = await this.store.getRun(runId);
     if (!current) {
       return null;
     }
@@ -183,17 +283,28 @@ export class RunManager {
       return { run: current, changed: false, alreadyTerminal: true };
     }
 
-    // queued 阶段取消：尚未启动执行循环，直接迁入 cancelled 终态
+    // queued 阶段取消：单事务原子迁入 cancelled 终态
     if (current.status === 'queued') {
-      const updated = this.store.transitionRun(runId, 'cancelled', {
-        stopReason: 'aborted',
-        finishedAt: new Date().toISOString(),
+      const res = await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['queued'],
+        to: 'cancelled',
+        patch: {
+          stopReason: 'aborted',
+          finishedAt: new Date().toISOString(),
+        },
+        eventType: 'run.cancelled',
+        eventPayload: {
+          status: 'cancelled',
+          reason: 'Cancelled while queued',
+        },
       });
-      this.store.appendEvent(runId, 'run.cancelled', {
-        status: 'cancelled',
-        reason: 'Cancelled while queued',
-      });
-      return { run: updated, changed: true, alreadyTerminal: false };
+      if (!res) return null;
+      if (res.applied) {
+        return { run: res.run, changed: true, alreadyTerminal: false };
+      }
+      // 并发窗口：期间状态已变，按最新状态重新决策
+      return this.cancelRun(runId);
     }
 
     // cancelling 阶段重复取消：幂等返回
@@ -201,56 +312,106 @@ export class RunManager {
       return { run: current, changed: false, alreadyTerminal: false };
     }
 
-    // running 阶段取消：先进入 cancelling，再通过 AbortController 向模块 1 注入中断信号
-    const updated = this.store.transitionRun(runId, 'cancelling');
-    this.store.appendEvent(runId, 'run.cancelling', { status: 'cancelling' });
+    // running 阶段取消：单事务迁入 cancelling + 写入 run.cancelling，再注入 AbortSignal
+    const res = await this.store.transitionRunWithEvent({
+      runId,
+      expectedStatuses: ['running'],
+      to: 'cancelling',
+      eventType: 'run.cancelling',
+      eventPayload: { status: 'cancelling' },
+    });
+    if (!res) return null;
+    if (!res.applied) {
+      return {
+        run: res.run,
+        changed: false,
+        alreadyTerminal: isTerminalStatus(res.run.status),
+      };
+    }
+
     this.activeControllers.get(runId)?.abort();
-    return { run: updated, changed: true, alreadyTerminal: false };
+    return { run: res.run, changed: true, alreadyTerminal: false };
   }
 
-  private async executeRun(runId: string, input: CreateRunInput): Promise<void> {
-    // 竞态守卫：若在 setImmediate 排队期间已被取消，绝不再启动执行
-    const snapshot = this.store.getRun(runId);
-    if (!snapshot || snapshot.status !== 'queued') {
-      return;
+  private launchRun(runId: string, input: CreateRunInput, isResume: boolean): Promise<void> {
+    const existing = this.inFlightExecutions.get(runId);
+    if (existing) {
+      return existing;
+    }
+
+    const execution = this.executeRun(runId, input, isResume).finally(() => {
+      this.inFlightExecutions.delete(runId);
+    });
+    this.inFlightExecutions.set(runId, execution);
+    return execution;
+  }
+
+  private async executeRun(runId: string, input: CreateRunInput, isResume: boolean): Promise<void> {
+    let initialState: LoopInitialState | undefined;
+
+    if (isResume) {
+      const snapshot = await this.store.getRun(runId);
+      if (!snapshot || snapshot.status !== 'running') {
+        return;
+      }
+      initialState = await this.store.loadRecoveryState(runId);
+      await this.store.appendEvent(runId, 'run.resumed', {
+        status: 'running',
+        resumedFromStep: initialState?.stepCount ?? 0,
+        restoredMessages: initialState?.messages.length ?? 0,
+      });
+    } else {
+      // 竞态守卫：单事务原子校验 queued -> running，若排队期间已被取消则绝不启动执行
+      const started = await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['queued'],
+        to: 'running',
+        patch: {
+          startedAt: new Date().toISOString(),
+        },
+        eventType: 'run.started',
+        eventPayload: { status: 'running' },
+      });
+      if (!started || !started.applied) {
+        return;
+      }
     }
 
     const controller = new AbortController();
     this.activeControllers.set(runId, controller);
-
-    this.store.transitionRun(runId, 'running', {
-      startedAt: new Date().toISOString(),
-    });
-    this.store.appendEvent(runId, 'run.started', { status: 'running' });
 
     try {
       const outcome = await this.executor({
         runId,
         input,
         abortSignal: controller.signal,
-        onEvent: loopEvent => {
-          const current = this.store.getRun(runId);
+        initialState,
+        onEvent: async loopEvent => {
+          const current = await this.store.getRun(runId);
           if (!current || isTerminalStatus(current.status)) return;
           const mapped = mapLoopEvent(loopEvent);
-          this.store.appendEvent(runId, mapped.type, mapped.payload);
+          await this.store.appendEvent(runId, mapped.type, mapped.payload);
+        },
+        onCheckpoint: async data => {
+          await this.store.commitStepCheckpoint(data);
         },
       });
 
-      this.finalizeFromOutcome(runId, outcome, controller.signal.aborted);
+      await this.finalizeFromOutcome(runId, outcome, controller.signal.aborted);
     } catch (err) {
-      this.finalizeFromError(runId, err, controller.signal.aborted);
+      await this.finalizeFromError(runId, err, controller.signal.aborted);
     } finally {
       // 无条件清理 AbortController，防止内存泄漏
       this.activeControllers.delete(runId);
     }
   }
 
-  private finalizeFromOutcome(
+  private async finalizeFromOutcome(
     runId: string,
     outcome: LoopOutcome,
     wasAborted: boolean,
-  ): void {
-    const current = this.store.getRun(runId);
+  ): Promise<void> {
+    const current = await this.store.getRun(runId);
     if (!current || isTerminalStatus(current.status)) {
       return;
     }
@@ -262,56 +423,78 @@ export class RunManager {
       current.status === 'cancelling' ||
       (outcome.status === 'stopped' && outcome.stopReason === 'aborted')
     ) {
-      this.store.transitionRun(runId, 'cancelled', {
-        stopReason: 'aborted',
-        stepCount: outcome.stepCount,
-        usage: outcome.usage,
-        finishedAt,
-      });
-      this.store.appendEvent(runId, 'run.cancelled', {
-        status: 'cancelled',
-        stopReason: 'aborted',
-        stepCount: outcome.stepCount,
+      await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['running', 'cancelling'],
+        to: 'cancelled',
+        patch: {
+          stopReason: 'aborted',
+          stepCount: outcome.stepCount,
+          usage: outcome.usage,
+          finishedAt,
+        },
+        eventType: 'run.cancelled',
+        eventPayload: {
+          status: 'cancelled',
+          stopReason: 'aborted',
+          stepCount: outcome.stepCount,
+        },
       });
       return;
     }
 
     if (outcome.status === 'completed') {
-      this.store.transitionRun(runId, 'completed', {
-        stopReason: outcome.stopReason,
-        report: outcome.report,
-        stepCount: outcome.stepCount,
-        usage: outcome.usage,
-        finishedAt,
-      });
-      this.store.appendEvent(runId, 'run.completed', {
-        status: 'completed',
-        stopReason: outcome.stopReason,
-        report: outcome.report,
-        stepCount: outcome.stepCount,
-        usage: outcome.usage,
+      await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['running'],
+        to: 'completed',
+        patch: {
+          stopReason: outcome.stopReason,
+          report: outcome.report,
+          stepCount: outcome.stepCount,
+          usage: outcome.usage,
+          finishedAt,
+        },
+        eventType: 'run.completed',
+        eventPayload: {
+          status: 'completed',
+          stopReason: outcome.stopReason,
+          report: outcome.report,
+          stepCount: outcome.stepCount,
+          usage: outcome.usage,
+        },
       });
       return;
     }
 
-    this.store.transitionRun(runId, 'failed', {
-      stopReason: outcome.stopReason,
-      errorMessage: outcome.reasonDetail,
-      stepCount: outcome.stepCount,
-      usage: outcome.usage,
-      finishedAt,
-    });
-    this.store.appendEvent(runId, 'run.failed', {
-      status: 'failed',
-      stopReason: outcome.stopReason,
-      errorMessage: outcome.reasonDetail,
-      stepCount: outcome.stepCount,
-      usage: outcome.usage,
+    await this.store.transitionRunWithEvent({
+      runId,
+      expectedStatuses: ['running', 'cancelling'],
+      to: 'failed',
+      patch: {
+        stopReason: outcome.stopReason,
+        errorMessage: outcome.reasonDetail,
+        stepCount: outcome.stepCount,
+        usage: outcome.usage,
+        finishedAt,
+      },
+      eventType: 'run.failed',
+      eventPayload: {
+        status: 'failed',
+        stopReason: outcome.stopReason,
+        errorMessage: outcome.reasonDetail,
+        stepCount: outcome.stepCount,
+        usage: outcome.usage,
+      },
     });
   }
 
-  private finalizeFromError(runId: string, err: unknown, wasAborted: boolean): void {
-    const current = this.store.getRun(runId);
+  private async finalizeFromError(
+    runId: string,
+    err: unknown,
+    wasAborted: boolean,
+  ): Promise<void> {
+    const current = await this.store.getRun(runId);
     if (!current || isTerminalStatus(current.status)) {
       return;
     }
@@ -320,26 +503,38 @@ export class RunManager {
     const message = err instanceof Error ? err.message : String(err);
 
     if (wasAborted || current.status === 'cancelling') {
-      this.store.transitionRun(runId, 'cancelled', {
-        stopReason: 'aborted',
-        errorMessage: message,
-        finishedAt,
-      });
-      this.store.appendEvent(runId, 'run.cancelled', {
-        status: 'cancelled',
-        stopReason: 'aborted',
-        reason: message,
+      await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['running', 'cancelling'],
+        to: 'cancelled',
+        patch: {
+          stopReason: 'aborted',
+          errorMessage: message,
+          finishedAt,
+        },
+        eventType: 'run.cancelled',
+        eventPayload: {
+          status: 'cancelled',
+          stopReason: 'aborted',
+          reason: message,
+        },
       });
       return;
     }
 
-    this.store.transitionRun(runId, 'failed', {
-      errorMessage: message,
-      finishedAt,
-    });
-    this.store.appendEvent(runId, 'run.failed', {
-      status: 'failed',
-      errorMessage: message,
+    await this.store.transitionRunWithEvent({
+      runId,
+      expectedStatuses: ['running', 'cancelling'],
+      to: 'failed',
+      patch: {
+        errorMessage: message,
+        finishedAt,
+      },
+      eventType: 'run.failed',
+      eventPayload: {
+        status: 'failed',
+        errorMessage: message,
+      },
     });
   }
 }

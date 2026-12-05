@@ -1,12 +1,23 @@
 import { EventEmitter } from 'node:events';
-import type { DiagnosticReport, StopReason, TokenUsage } from '@agent-infra/core';
+import type {
+  BudgetConfig,
+  DiagnosticReport,
+  LoopCheckpoint,
+  LoopInitialState,
+  Message,
+  StepCommitData,
+  StopReason,
+  TokenUsage,
+} from '@agent-infra/core';
 import { assertValidTransition, type RunStatus } from './state-machine.js';
 
 export type RunEventType =
   | 'run.queued'
   | 'run.started'
+  | 'run.resumed'
   | 'step.started'
   | 'llm.finished'
+  | 'retry.scheduled'
   | 'tool.started'
   | 'tool.finished'
   | 'evidence.gate'
@@ -38,6 +49,8 @@ export interface RunRecord {
   runId: string;
   status: RunStatus;
   userPrompt: string;
+  systemPrompt?: string;
+  budget?: Partial<BudgetConfig>;
   createdAt: string;
   updatedAt: string;
   startedAt?: string;
@@ -49,33 +62,74 @@ export interface RunRecord {
   usage?: TokenUsage;
 }
 
+export type RunRecordPatch = Partial<Omit<RunRecord, 'runId' | 'status' | 'createdAt'>>;
+
+export interface TransitionRunWithEventParams {
+  runId: string;
+  /** 若提供，仅当数据库当前状态在 expectedStatuses 内才执行迁移，否则幂等返回 applied=false */
+  expectedStatuses?: readonly RunStatus[];
+  to: RunStatus;
+  patch?: RunRecordPatch;
+  eventType: RunEventType;
+  eventPayload?: Record<string, unknown>;
+}
+
+export interface TransitionRunWithEventResult {
+  applied: boolean;
+  run: RunRecord;
+  event?: RunEvent;
+}
+
 export type RunEventListener = (event: RunEvent) => void;
 
+/**
+ * 统一的异步持久化 RunStore 契约（同时由 InMemoryRunStore 与 PgRunStore 实现）
+ */
 export interface RunStore {
-  createRun(record: RunRecord): RunRecord;
-  getRun(runId: string): RunRecord | undefined;
-  transitionRun(
+  /** 原子创建 Run 记录并写入首条事件（默认 run.queued），事务提交后再广播 */
+  createRunWithEvent(
+    record: RunRecord,
+    eventType?: RunEventType,
+    eventPayload?: Record<string, unknown>,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+
+  getRun(runId: string): Promise<RunRecord | undefined>;
+
+  /** 扫描进程崩溃/重启后尚未进入终态的任务（queued / running / cancelling） */
+  listIncompleteRuns(): Promise<RunRecord[]>;
+
+  /** 单事务原子状态迁移 + 追加事件，严格在 COMMIT 成功后广播 */
+  transitionRunWithEvent(
+    params: TransitionRunWithEventParams,
+  ): Promise<TransitionRunWithEventResult | null>;
+
+  /** 单事务原子分配单调递增 seq 并写入事件，严格在 COMMIT 成功后广播 */
+  appendEvent(
     runId: string,
-    to: RunStatus,
-    patch?: Partial<Omit<RunRecord, 'runId' | 'status' | 'createdAt'>>,
-  ): RunRecord;
-  appendEvent(runId: string, type: RunEventType, payload?: Record<string, unknown>): RunEvent;
+    type: RunEventType,
+    payload?: Record<string, unknown>,
+  ): Promise<RunEvent>;
+
+  /** 单事务原子提交单步增量消息（run_messages）与轻量书签（checkpoints） */
+  commitStepCheckpoint(data: StepCommitData): Promise<void>;
+
+  /** 读取最新 Checkpoint 书签及对应的 run_messages（seq <= lastMsgSeq）用于断点续跑 */
+  loadRecoveryState(runId: string): Promise<LoopInitialState | undefined>;
+
   listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]>;
   subscribe(runId: string, listener: RunEventListener): () => void;
   getListenerCount(runId: string): number;
 }
 
 /**
- * 内存版 RunStore（模块 2 单机权威账本 + 实时广播总线）
- *
- * 核心铁律（Write-Ahead）：
- *   appendEvent 必须先分配单调 seq 并写入 eventLogs 账本，再通过 EventEmitter 广播，
- *   确保任何在线订阅者或断线重连者在看到事件时，账本中必然已存在对应记录。
+ * 内存版 RunStore（用于模块 2 单机单测与无数据库本地开发）
  */
 export class InMemoryRunStore implements RunStore {
   private readonly runs = new Map<string, RunRecord>();
   private readonly eventLogs = new Map<string, RunEvent[]>();
   private readonly seqCounters = new Map<string, number>();
+  private readonly messagesByRun = new Map<string, Map<number, Message>>();
+  private readonly checkpointsByRun = new Map<string, LoopCheckpoint[]>();
   private readonly bus = new EventEmitter();
 
   /** 可选钩子：仅用于测试注入 listEventsAfter 异步延迟，验证补发期间新事件通过 liveBuffer 无缝衔接 */
@@ -88,48 +142,78 @@ export class InMemoryRunStore implements RunStore {
     this.onBeforeListEvents = options?.onBeforeListEvents;
   }
 
-  createRun(record: RunRecord): RunRecord {
+  async createRunWithEvent(
+    record: RunRecord,
+    eventType: RunEventType = 'run.queued',
+    eventPayload: Record<string, unknown> = { status: record.status },
+  ): Promise<{ run: RunRecord; event: RunEvent }> {
     const copy = { ...record };
     this.runs.set(record.runId, copy);
     this.eventLogs.set(record.runId, []);
     this.seqCounters.set(record.runId, 0);
-    return { ...copy };
+    this.messagesByRun.set(record.runId, new Map());
+    this.checkpointsByRun.set(record.runId, []);
+
+    const event = await this.appendEvent(record.runId, eventType, eventPayload);
+    return { run: { ...copy }, event };
   }
 
-  getRun(runId: string): RunRecord | undefined {
+  async getRun(runId: string): Promise<RunRecord | undefined> {
     const record = this.runs.get(runId);
     return record ? { ...record } : undefined;
   }
 
-  transitionRun(
-    runId: string,
-    to: RunStatus,
-    patch?: Partial<Omit<RunRecord, 'runId' | 'status' | 'createdAt'>>,
-  ): RunRecord {
-    const current = this.runs.get(runId);
+  async listIncompleteRuns(): Promise<RunRecord[]> {
+    const result: RunRecord[] = [];
+    for (const run of this.runs.values()) {
+      if (run.status === 'queued' || run.status === 'running' || run.status === 'cancelling') {
+        result.push({ ...run });
+      }
+    }
+    return result.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async transitionRunWithEvent(
+    params: TransitionRunWithEventParams,
+  ): Promise<TransitionRunWithEventResult | null> {
+    const current = this.runs.get(params.runId);
     if (!current) {
-      throw new Error(`Run "${runId}" not found`);
+      return null;
     }
 
-    assertValidTransition(runId, current.status, to);
+    if (params.expectedStatuses && !params.expectedStatuses.includes(current.status)) {
+      return { applied: false, run: { ...current } };
+    }
+
+    assertValidTransition(params.runId, current.status, params.to);
 
     const updated: RunRecord = {
       ...current,
-      ...patch,
-      status: to,
+      ...params.patch,
+      status: params.to,
       updatedAt: new Date().toISOString(),
     };
-    this.runs.set(runId, updated);
-    return { ...updated };
+    this.runs.set(params.runId, updated);
+
+    const event = await this.appendEvent(
+      params.runId,
+      params.eventType,
+      params.eventPayload ?? { status: params.to },
+    );
+
+    return { applied: true, run: { ...updated }, event };
   }
 
-  appendEvent(runId: string, type: RunEventType, payload: Record<string, unknown> = {}): RunEvent {
+  async appendEvent(
+    runId: string,
+    type: RunEventType,
+    payload: Record<string, unknown> = {},
+  ): Promise<RunEvent> {
     const log = this.eventLogs.get(runId);
     if (!log) {
       throw new Error(`Event log for run "${runId}" not found`);
     }
 
-    // 1. 先分配严格单调递增的 seq 并持久化到账本（Write-Ahead）
     const nextSeq = (this.seqCounters.get(runId) ?? 0) + 1;
     this.seqCounters.set(runId, nextSeq);
 
@@ -142,9 +226,65 @@ export class InMemoryRunStore implements RunStore {
     };
     log.push(event);
 
-    // 2. 账本落盘后再广播给当前在线的 SSE 监听者
     this.bus.emit(this.channel(runId), event);
     return event;
+  }
+
+  async commitStepCheckpoint(data: StepCommitData): Promise<void> {
+    const run = this.runs.get(data.runId);
+    if (!run) {
+      throw new Error(`Run "${data.runId}" not found`);
+    }
+
+    const msgMap = this.messagesByRun.get(data.runId) ?? new Map<number, Message>();
+    for (const item of data.newMessages) {
+      if (!msgMap.has(item.msgSeq)) {
+        msgMap.set(item.msgSeq, { ...item.message });
+      }
+    }
+    this.messagesByRun.set(data.runId, msgMap);
+
+    const cps = this.checkpointsByRun.get(data.runId) ?? [];
+    const filtered = cps.filter(cp => cp.step !== data.checkpoint.step);
+    filtered.push({
+      ...data.checkpoint,
+      usage: { ...data.checkpoint.usage },
+      observedLogLines: [...data.checkpoint.observedLogLines],
+      callSignatureCounts: { ...data.checkpoint.callSignatureCounts },
+    });
+    filtered.sort((a, b) => a.step - b.step);
+    this.checkpointsByRun.set(data.runId, filtered);
+
+    this.runs.set(data.runId, {
+      ...run,
+      stepCount: data.checkpoint.step,
+      usage: { ...data.checkpoint.usage },
+      updatedAt: new Date().toISOString(),
+    });
+  }
+
+  async loadRecoveryState(runId: string): Promise<LoopInitialState | undefined> {
+    const cps = this.checkpointsByRun.get(runId);
+    if (!cps || cps.length === 0) {
+      return undefined;
+    }
+    const latest = cps[cps.length - 1]!;
+    const msgMap = this.messagesByRun.get(runId) ?? new Map<number, Message>();
+    const messages: Message[] = [];
+    const sortedSeqs = [...msgMap.keys()]
+      .filter(seq => seq <= latest.lastMsgSeq)
+      .sort((a, b) => a - b);
+    for (const seq of sortedSeqs) {
+      messages.push({ ...msgMap.get(seq)! });
+    }
+
+    return {
+      stepCount: latest.step,
+      messages,
+      usage: { ...latest.usage },
+      observedLogLines: [...latest.observedLogLines],
+      callSignatureCounts: { ...latest.callSignatureCounts },
+    };
   }
 
   async listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]> {

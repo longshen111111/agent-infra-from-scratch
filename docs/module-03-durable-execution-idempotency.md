@@ -322,4 +322,74 @@ t10 结算终态               ──▶ 【TX】写 checkpoints(step=2) + 更�
 
 ---
 
-*（后续随阶段四关键边界自检与阶段五真实 PostgreSQL 实现与验收持续补充。）*
+---
+
+## 10. 阶段四关键边界自检结论
+
+围绕模块 3 最易踩坑的四类分布式与持久化边界，形成明确工程结论：
+
+1. **事务型副作用 `Crash-After-Commit-Before-Checkpoint`**：去重边界绝对不在应用层内存或 Checkpoint 中，而是由 PostgreSQL **`UNIQUE(idempotency_key)` + `ON CONFLICT DO NOTHING`** 兜底；冲突后立即 `SELECT` 反查原始记录并返回原 `draftId`。
+2. **非事务外部工单写超时 / `Crash-Before-Ack`**：
+   - **情况 A（外部 API 支持 `Idempotency-Key`）**：本地先 `claim` 占位 `in_progress`，遇重入或写超时可携带完全相同的 `Idempotency-Key` 安全重放 `POST`，由远端去重返回原工单号并回填 `succeeded`。
+   - **情况 B（外部 API 不支持 `Idempotency-Key`）**：严禁盲目重发 `POST`；遇 `in_progress` 或写超时（`unknown_outcome`）必须先执行只读 `GET /tickets?clientRef=...` 对账，确认远端已存在则直接回填 `succeeded`，确认不存在后才可安全 `POST`。
+3. **LLM 场景下的确定性幂等键**：严禁使用 `randomUUID()`（崩溃后必变），也严禁把 LLM 自由文本（如 `summary` / `title`）纳入哈希；必须只用稳定结构化业务身份字段（`tenantId`、`service`、`actionType/incidentCode`、排序去重后的 `evidenceLineNumbers`）经 `stableStringify` + SHA-256 派生。
+4. **PostgreSQL 短事务、并发发号与 Post-Commit Broadcast**：
+   - 严禁在 `FOR UPDATE` 事务内执行 LLM 推理或外部 HTTP 请求；
+   - 严禁用 `MAX(seq)+1` 并发发号（易触发 `23505`），改用父表 `runs` 行锁 `SELECT ... FOR UPDATE` 串行递增 `last_seq`；
+   - SSE 广播必须严格位于 `await client.query('COMMIT')` 之后，防止事务回滚后向前端推送幻影事件。
+
+---
+
+## 11. 阶段五从零实现、六表升级与真实 PostgreSQL 验收证据
+
+### 11.1 架构升级：真正 $O(N)$ 的六表 PostgreSQL Schema（方案 3）
+
+在阶段四深入讨论中发现：若每步 Checkpoint 都复制全量 `messages[]`，存储会退化为 $O(N^2)$ 写放大。最终落地升级为 **6 张 PostgreSQL 表**（`apps/api/src/db/schema.ts`），全面实现 $O(N)$ 增量写入：
+
+| 表名 | 核心约束 / 索引 | 职责与边界 |
+| :--- | :--- | :--- |
+| `runs` | `PRIMARY KEY (run_id)`、`idx_runs_status_updated` | 权威父表、行锁锚点（`FOR UPDATE`）、`last_seq` 单调发号器、崩溃恢复扫描入口 |
+| `run_events` | `UNIQUE (run_id, seq)` | 纯 Append-Only SSE 进度流与审计账本（崩溃重试刻意不去重，完整保留重试与恢复轨迹） |
+| `run_messages` | `UNIQUE (run_id, msg_seq)` | 纯 Append-Only 模型对话历史表；每条消息仅落盘 1 次，彻底消除 $O(N^2)$ 写放大 |
+| `checkpoints` | `UNIQUE (run_id, step)` | 轻量级步骤书签表；仅记录 `last_msg_seq`、`usage`、`observed_log_lines`、`call_signature_counts` |
+| `action_drafts` | `UNIQUE (idempotency_key)` | 事务型本地副作用表，通过 `ON CONFLICT DO NOTHING` + 反查保证 `Exactly-Once` |
+| `side_effects` | `PRIMARY KEY (idempotency_key)` | 非事务外部工具幂等账本（Write-Ahead `in_progress` → `succeeded` / `failed`） |
+
+### 11.2 核心交付文件清单
+
+- **基础设施**：
+  - `docker-compose.yml`：本地真实 PostgreSQL 16（`postgres:16-alpine`）健康检查编排。
+- **核心引擎层（`packages/core/src`）**：
+  - `retry.ts`：`classifyError` 三分类错误模型、`sleepWithAbort`（修复 Mastra 裸 `setTimeout` 取消挂起缺陷）、`withRetry` 有界退避重试（严禁对 `unknown_outcome` 盲目重试）。
+  - `idempotency.ts`：`buildIdempotencyKey` 确定性幂等键、`SideEffectStore` 契约、`executeIdempotentExternalWrite`（双模式支持 `Idempotency-Key` 透传与 `in_progress` + 只读 `GET` 对账）。
+  - `types.ts` / `loop.ts`：支持 `initialState` 断点续跑、增量 `onCheckpoint`（仅推送本步新增 `msgSeq` 增量）与 `llmRetryPolicy`（发出 `retry_scheduled` 事件）。
+- **API 与持久化层（`apps/api/src`）**：
+  - `db/schema.ts`：6 表 DDL、`ensureSchema`、`truncateAllTables`。
+  - `db/pg-run-store.ts`：`PgRunStore`（短事务 + `FOR UPDATE` 串行状态迁移与发号 + **Post-Commit Broadcast** + 增量 `commitStepCheckpoint` + `loadRecoveryState`）。
+  - `db/pg-side-effects.ts`：`PgActionDraftStore`（`UNIQUE(idempotency_key) + ON CONFLICT DO NOTHING` + 反查原 `draftId`）与 `PgSideEffectStore`。
+  - `tools/durable-tools.ts`：`createActionDraftTool` 与 `createExternalTicketTool`。
+  - `run-manager.ts` / `server.ts` / `main.ts`：异步持久化生命周期管理、`recoverIncompleteRuns()` 崩溃恢复与 `DATABASE_URL` 自动切换。
+
+### 11.3 真实 PostgreSQL 16 自动化验收证据
+
+执行 `npm run typecheck` 与 `npm test`（直连本地 Docker `postgres:16-alpine`，0 跳过、35/35 全绿）：
+
+| 验收项 | 覆盖测试 | 实测结果 |
+| :--- | :--- | :--- |
+| TypeScript 严格类型检查 | `tsc --noEmit` | 0 错误 |
+| 模块 1 & 2 回归 | `loop.test.ts` (12) + `run-api.test.ts` (12) | 24/24 通过 |
+| 模块 3 核心单测 | `retry-idempotency.test.ts` (5) | 5/5 通过（三分类、不盲重 `unknown_outcome`、`AbortSignal` <400ms 中断 5s 退避、增量断点恢复） |
+| **AC-1** 6 表持久化与重启续传 | `durable-execution.pg.test.ts` | 服务彻底重启后 `GET /runs/:id` 与 `Last-Event-ID` 完整回放；`run_messages` 严格 5 行（$O(N)$） |
+| **AC-2** 并发锁与 Post-Commit SSE | `durable-execution.pg.test.ts` | 20 并发 `appendEvent` 0 次 `23505` 冲突；注入 `COMMIT` 前异常回滚后，在线 SSE 订阅者收到 0 条幻影事件 |
+| **AC-3** Checkpoint 断点续跑 | `durable-execution.pg.test.ts` | `recoverIncompleteRuns()` 从 Step 1 书签接续，`read_logs` 恢复后调用 0 次；崩溃中的 `cancelling` 自动收敛为 `cancelled` |
+| **AC-4** LLM 瞬态重试与退避取消 | `durable-execution.pg.test.ts` | 2 次 429 后第 3 次成功并落盘 2 条 `retry.scheduled`；5s 退避期间取消在 <500ms 内收敛为 `cancelled` |
+| **AC-5** 真实子进程 `SIGKILL` | `durable-execution.pg.test.ts` + `sigkill-worker.ts` | 真实 `kill -9` 发生在 `action_drafts` `COMMIT` 之后、Step 2 Checkpoint 之前；新进程恢复后改写 `summary` 重入，命中 PG `UNIQUE(idempotency_key)` 返回 `deduplicated=true` 与同一原 `draftId`，`action_drafts` 严格保留 **1 条** |
+| **AC-6** 非事务外部工单双模式 | `durable-execution.pg.test.ts` | 真实 HTTP 工单服务注入写超时/断包：Mode A（`Idempotency-Key` 透传）与 Mode B（`in_progress` + 只读 `GET` 对账，覆盖写超时、远端已建单、远端未建单三分支）均严格保留 **1 张工单** |
+
+### 11.4 待演进点（移交模块 4：分布式调度与故障转移）
+
+本模块已解决单机进程崩溃后的持久化、断点续跑与副作用去重，但多 Worker 并发抢占场景下的以下问题将作为**模块 4** 的核心攻克目标：
+- 多 Worker 原子领取队列任务（`SELECT ... FOR UPDATE SKIP LOCKED`）；
+- 租约（`lease_expires_at`）与心跳续租（Heartbeat）；
+- 脑裂与过期执行者（Stale Worker / Zombie）的写入隔离（`fencing_token` 严格单调递增校验 / `FOR SHARE`）；
+- 集群级退避与背压控制。
