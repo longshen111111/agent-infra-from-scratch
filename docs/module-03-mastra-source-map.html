@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 3：Mastra 持久执行与 PostgreSQL Storage 核心源码 SVG 流程图</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --blue: #2563eb;
+      --teal: #0d9488;
+      --purple: #7c3aed;
+      --amber: #d97706;
+      --red: #dc2626;
+      --green: #16a34a;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 12px 16px 14px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: hidden;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .title-block h1 {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .title-block p {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .status-pill {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--blue);
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-right: 4px;
+    }
+
+    .btn {
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      color: var(--text);
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .btn.primary:hover { background: #1d4ed8; }
+
+    .canvas-card {
+      flex: 1;
+      min-height: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    svg#flow {
+      width: 100%;
+      height: 100%;
+      max-height: 100%;
+      display: block;
+    }
+
+    .zone-rect {
+      fill: #f8fafc;
+      stroke: #cbd5e1;
+      stroke-width: 1.5;
+      stroke-dasharray: 6 5;
+      rx: 14;
+    }
+
+    .zone-title {
+      font-size: 12px;
+      font-weight: 700;
+      fill: #334155;
+      letter-spacing: 0.3px;
+    }
+
+    .node-group {
+      cursor: pointer;
+      transition: opacity 0.2s ease, filter 0.2s ease;
+    }
+
+    .node-group.dim { opacity: 0.32; }
+
+    .node-group.active .node-bg {
+      stroke: var(--blue);
+      stroke-width: 2.6;
+      filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.22));
+    }
+
+    .node-group.active .diamond-shape {
+      stroke: var(--blue);
+      stroke-width: 2.8;
+      filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.24));
+    }
+
+    .node-bg {
+      fill: #ffffff;
+      stroke: #cbd5e1;
+      stroke-width: 1.4;
+      rx: 10;
+    }
+
+    .node-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .node-file { font-size: 11px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .node-desc { font-size: 11.5px; fill: #475569; }
+
+    .diamond-shape {
+      fill: #fffbeb;
+      stroke: #d97706;
+      stroke-width: 1.8;
+    }
+
+    .edge {
+      fill: none;
+      stroke: #94a3b8;
+      stroke-width: 1.8;
+      stroke-dasharray: 5 4;
+      transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+    }
+
+    .edge.dim { opacity: 0.24; }
+
+    .edge.active {
+      stroke: var(--blue);
+      stroke-width: 2.5;
+      stroke-dasharray: 7 4;
+      animation: flowDash 0.8s linear infinite;
+    }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -22; }
+    }
+
+    .edge-pill-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 9; }
+    .edge-pill-text { font-size: 10.5px; font-weight: 700; fill: #334155; }
+
+    /* Compact bottom inspector */
+    .inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 14px;
+      align-items: center;
+      flex-shrink: 0;
+      min-height: 98px;
+    }
+
+    .ins-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+      flex-wrap: wrap;
+    }
+
+    .ins-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--blue);
+      border: 1px solid #bfdbfe;
+    }
+
+    .ins-badge.warn {
+      background: #fef2f2;
+      color: var(--red);
+      border-color: #fecaca;
+    }
+
+    .ins-title { font-size: 14px; font-weight: 700; color: var(--text); }
+    .ins-file { font-size: 11.5px; color: #0d9488; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ins-desc { font-size: 12.5px; color: var(--muted); line-height: 1.5; margin-top: 3px; }
+
+    .ins-code {
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      padding: 9px 12px;
+      border-radius: 8px;
+      white-space: pre-wrap;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-block">
+      <h1>模块 3 · Mastra 持久执行与 PostgreSQL Storage 核心源码流程图</h1>
+      <p>点击任意节点或按键盘 ← / → 逐步高亮链路 · 覆盖 workflow.ts / run-storage.ts / default.ts / stores/pg</p>
+    </div>
+    <div class="controls">
+      <span class="status-pill" id="stepCounter">全景模式 (0 / 10)</span>
+      <button class="btn" id="btnPrev">← 上一步</button>
+      <button class="btn primary" id="btnNext">下一步 →</button>
+      <button class="btn" id="btnAll">全景</button>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="flow" viewBox="0 0 1320 620" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8" />
+        </marker>
+        <marker id="arrowActive" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563eb" />
+        </marker>
+      </defs>
+
+      <!-- ZONES -->
+      <rect class="zone-rect" x="18" y="16" width="380" height="588" />
+      <text class="zone-title" x="34" y="38">ZONE 1 · 崩溃恢复与快照加载 (workflow / run-storage)</text>
+
+      <rect class="zone-rect" x="422" y="16" width="420" height="588" />
+      <text class="zone-title" x="438" y="38">ZONE 2 · 步骤执行与重试护栏 (default.ts)</text>
+
+      <rect class="zone-rect" x="866" y="16" width="436" height="588" />
+      <text class="zone-title" x="882" y="38">ZONE 3 · PostgreSQL 事务 / 行锁 / CTE 落盘 (stores/pg)</text>
+
+      <!-- EDGES -->
+      <path id="e1" class="edge" d="M 208 164 L 208 202" marker-end="url(#arrow)" />
+      <path id="e2" class="edge" d="M 208 320 L 208 358" marker-end="url(#arrow)" />
+      <path id="e3" class="edge" d="M 380 416 L 408 416 L 408 108 L 440 108" marker-end="url(#arrow)" />
+      <path id="e4" class="edge" d="M 632 164 L 632 194" marker-end="url(#arrow)" />
+
+      <!-- Diamond branches -->
+      <path id="e5" class="edge" d="M 516 254 L 492 254 L 492 346" marker-end="url(#arrow)" />
+      <path id="e6" class="edge" d="M 748 254 L 770 254 L 770 346" marker-end="url(#arrow)" />
+      <!-- Retry loop back -->
+      <path id="e7" class="edge" d="M 822 400 L 833 400 L 833 136 L 824 136" marker-end="url(#arrow)" />
+
+      <!-- Persist to PG -->
+      <path id="e8" class="edge" d="M 822 96 L 884 96" marker-end="url(#arrow)" />
+      <path id="e9" class="edge" d="M 1084 180 L 1084 214" marker-end="url(#arrow)" />
+      <path id="e10" class="edge" d="M 1084 358 L 1084 394" marker-end="url(#arrow)" />
+
+      <!-- Edge pill labels -->
+      <g>
+        <rect class="edge-pill-bg" x="444" y="274" width="96" height="20" />
+        <text class="edge-pill-text" x="492" y="288" text-anchor="middle" fill="#dc2626">是 / 耗尽重试</text>
+      </g>
+      <g>
+        <rect class="edge-pill-bg" x="726" y="274" width="88" height="20" />
+        <text class="edge-pill-text" x="770" y="288" text-anchor="middle" fill="#d97706">否 / 重试</text>
+      </g>
+      <g>
+        <rect class="edge-pill-bg" x="827" y="66" width="54" height="20" />
+        <text class="edge-pill-text" x="854" y="80" text-anchor="middle" fill="#16a34a">落盘</text>
+      </g>
+
+      <!-- ZONE 1 NODES -->
+      <g class="node-group" data-step="1">
+        <rect class="node-bg" x="36" y="54" width="344" height="110" />
+        <path d="M 46 54 H 370 Q 380 54 380 64 V 66 H 36 V 64 Q 36 54 46 54 Z" fill="#2563eb" />
+        <text class="node-title" x="50" y="88">1. 启动扫描与活跃 Run 恢复</text>
+        <text class="node-file" x="50" y="107">workflow.ts:3790 restartAllActiveWorkflowRuns()</text>
+        <text class="node-desc" x="50" y="128">扫描 running / waiting 任务，检查父子嵌套状态</text>
+        <text class="node-desc" x="50" y="146">防子任务重复跑，逐个触发 restart() + Lease 抢占</text>
+      </g>
+
+      <g class="node-group" data-step="2">
+        <rect class="node-bg" x="36" y="204" width="344" height="116" />
+        <path d="M 46 204 H 370 Q 380 204 380 214 V 216 H 36 V 214 Q 36 204 46 204 Z" fill="#0d9488" />
+        <text class="node-title" x="50" y="238">2. Storage V1 / V2 抽象与快照加载</text>
+        <text class="node-file" x="50" y="257">run-storage.ts:51 createRunStorage()</text>
+        <text class="node-desc" x="50" y="278">V1 整包读 mastra_workflow_snapshot 单行 JSON</text>
+        <text class="node-desc" x="50" y="296">V2 拆分为 header + entries + lastSeq（对齐我们设计）</text>
+      </g>
+
+      <g class="node-group" data-step="3">
+        <rect class="node-bg" x="36" y="360" width="344" height="116" />
+        <path d="M 46 360 H 370 Q 380 360 380 370 V 372 H 36 V 370 Q 36 360 46 360 Z" fill="#7c3aed" />
+        <text class="node-title" x="50" y="394">3. 断点续跑起点计算与 Journal 装配</text>
+        <text class="node-file" x="50" y="413">default.ts:956-1006 execute()</text>
+        <text class="node-desc" x="50" y="434">getRestartStartIndex() 跳过已完成步，定位 startIdx</text>
+        <text class="node-desc" x="50" y="452">以已落盘 stepResults 为 seed 构造 RunJournal 续写</text>
+      </g>
+
+      <!-- ZONE 1 summary note -->
+      <rect x="36" y="498" width="344" height="88" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.2" />
+      <text x="50" y="520" font-size="11.5" font-weight="700" fill="#1d4ed8">💡 对应我们模块 3 的恢复机制</text>
+      <text x="50" y="540" font-size="11" fill="#334155">• restartAllActiveWorkflowRuns ↔ recoverIncompleteRuns()</text>
+      <text x="50" y="558" font-size="11" fill="#334155">• V2 header + entries ↔ runs + run_events + checkpoints</text>
+      <text x="50" y="576" font-size="11" fill="#334155">• #claimRun() CAS 抢占 ↔ 防止并发双恢复</text>
+
+      <!-- ZONE 2 NODES -->
+      <g class="node-group" data-step="4">
+        <rect class="node-bg" x="442" y="54" width="380" height="110" />
+        <path d="M 452 54 H 812 Q 822 54 822 64 V 66 H 442 V 64 Q 442 54 452 54 Z" fill="#d97706" />
+        <text class="node-title" x="456" y="88">4. 步骤执行与循环重试入口</text>
+        <text class="node-file" x="456" y="107">default.ts:520-564 executeStepWithRetry()</text>
+        <text class="node-desc" x="456" y="128">循环执行 0..retries 次，包裹 wrapDurableOperation</text>
+        <text class="node-desc" x="456" y="146">成功返回 { ok: true, result }，异常进入下方菱形判断</text>
+      </g>
+
+      <!-- Decision Diamond -->
+      <g class="node-group" data-step="5">
+        <polygon class="diamond-shape" points="632,194 748,254 632,314 516,254" />
+        <text x="632" y="242" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">MastraNonRetryableError</text>
+        <text x="632" y="259" text-anchor="middle" font-size="11.5" font-weight="700" fill="#92400e">或 i === params.retries ?</text>
+        <text x="632" y="276" text-anchor="middle" font-size="10.5" fill="#b45309">default.ts:566-568</text>
+      </g>
+
+      <g class="node-group" data-step="6">
+        <rect class="node-bg" x="442" y="348" width="180" height="118" />
+        <path d="M 452 348 H 612 Q 622 348 622 358 V 360 H 442 V 358 Q 442 348 452 348 Z" fill="#dc2626" />
+        <text class="node-title" x="454" y="382">6. 终止并记失败</text>
+        <text class="node-file" x="454" y="400">default.ts:568-616</text>
+        <text class="node-desc" x="454" y="420">包装 MastraError</text>
+        <text class="node-desc" x="454" y="438">记录 Span，返回</text>
+        <text class="node-desc" x="454" y="455">{ ok: false, failed }</text>
+      </g>
+
+      <g class="node-group" data-step="7">
+        <rect class="node-bg" x="642" y="348" width="180" height="118" />
+        <path d="M 652 348 H 812 Q 822 348 822 358 V 360 H 642 V 358 Q 642 348 652 348 Z" fill="#f59e0b" />
+        <text class="node-title" x="654" y="382">7. 固定延迟重试</text>
+        <text class="node-file" x="654" y="400">default.ts:547-549</text>
+        <text class="node-desc" x="654" y="420">setTimeout(delay)</text>
+        <text class="node-desc" x="654" y="438">⚠️ 无 AbortSignal</text>
+        <text class="node-desc" x="654" y="455">⚠️ 无退避/无对账</text>
+      </g>
+
+      <!-- Red Gap Banner inside ZONE 2 -->
+      <rect x="442" y="486" width="380" height="100" rx="10" fill="#fef2f2" stroke="#fca5a5" stroke-width="1.4" />
+      <text x="456" y="508" font-size="12" font-weight="700" fill="#b91c1c">🔴 Mastra 不保什么（模块 3 必须自建）</text>
+      <text x="456" y="528" font-size="11" fill="#7f1d1d">1. 默认全错误盲重，未区分 4xx / 写超时（结果未知）</text>
+      <text x="456" y="546" font-size="11" fill="#7f1d1d">2. setTimeout 死等，重试等待期无法响应取消信号</text>
+      <text x="456" y="564" font-size="11" fill="#7f1d1d">3. 无 side_effects 幂等账本、无外部 GET 对账机制</text>
+      <text x="456" y="580" font-size="11" fill="#7f1d1d">4. 重跑步骤若写业务表无 UNIQUE，仍会产生重复草稿</text>
+
+      <!-- ZONE 3 NODES -->
+      <g class="node-group" data-step="8">
+        <rect class="node-bg" x="886" y="54" width="396" height="126" />
+        <path d="M 896 54 H 1272 Q 1282 54 1282 64 V 66 H 886 V 64 Q 886 54 896 54 Z" fill="#16a34a" />
+        <text class="node-title" x="900" y="88">8. PG V1：事务行锁 + 唯一键 Upsert</text>
+        <text class="node-file" x="900" y="107">stores/pg/.../workflows/index.ts:1437-1497</text>
+        <text class="node-desc" x="900" y="128">db.client.tx() 内先 SELECT snapshot ... FOR UPDATE 锁行</text>
+        <text class="node-desc" x="900" y="146">合并 step 结果后 INSERT ... ON CONFLICT (workflow_name, run_id)</text>
+        <text class="node-desc" x="900" y="164">DO UPDATE 同事务提交，防并发写覆盖丢数据</text>
+      </g>
+
+      <g class="node-group" data-step="9">
+        <rect class="node-bg" x="886" y="216" width="396" height="142" />
+        <path d="M 896 216 H 1272 Q 1282 216 1282 226 V 228 H 886 V 226 Q 886 216 896 216 Z" fill="#2563eb" />
+        <text class="node-title" x="900" y="250">9. PG V2：单语句 CTE 原子推进账本（核心亮点）</text>
+        <text class="node-file" x="900" y="269">stores/pg/.../workflows/index.ts:1160-1195</text>
+        <text class="node-desc" x="900" y="290">WITH h AS (INSERT/ON CONFLICT DO UPDATE runs</text>
+        <text class="node-desc" x="900" y="308">  SET lastSeq = r.lastSeq + n WHERE r.status = ANY($15)),</text>
+        <text class="node-desc" x="900" y="326">e AS (INSERT entries SELECT h.lastSeq - n + ord FROM h)</text>
+        <text class="node-desc" x="900" y="344">一次 SQL 完成：行锁 + CAS 校验 + 连续编号 + 原子写入！</text>
+      </g>
+
+      <!-- Node 10 (Checkpoint + Header CAS) -->
+      <g class="node-group" data-step="10">
+        <rect class="node-bg" x="886" y="396" width="396" height="120" />
+        <path d="M 896 396 H 1272 Q 1282 396 1282 406 V 408 H 886 V 406 Q 886 396 896 396 Z" fill="#0d9488" />
+        <text class="node-title" x="900" y="430">10. PG V2：Header CAS 与全量 Checkpoint 事务</text>
+        <text class="node-file" x="900" y="449">stores/pg/.../workflows/index.ts:989-1152</text>
+        <text class="node-desc" x="900" y="470">updateWorkflowRunHeader: SELECT FOR UPDATE + expectedStatus</text>
+        <text class="node-desc" x="900" y="488">writeWorkflowRunCheckpoint: 单 TX 内锁头 + 清理旧条 + 写新存档</text>
+        <text class="node-desc" x="900" y="504">若 expectedStatus 不匹配返回 null，零副作用回滚</text>
+      </g>
+
+      <rect x="886" y="534" width="396" height="52" rx="10" fill="#f0fdf4" stroke="#86efac" stroke-width="1.3" />
+      <text x="900" y="556" font-size="11.5" font-weight="700" fill="#15803d">✅ Mastra PG 层真正保住的底线</text>
+      <text x="900" y="574" font-size="11" fill="#166534">同库内部账本（header / entries / snapshot）的 ACID 原子性与并发安全</text>
+    </svg>
+  </div>
+
+  <div class="inspector">
+    <div>
+      <div class="ins-head">
+        <span class="ins-badge" id="insBadge">全景视图</span>
+        <span class="ins-title" id="insTitle">Mastra 持久执行与 PostgreSQL Storage 核心链路</span>
+      </div>
+      <div class="ins-file" id="insFile">packages/core/src/workflows/* + stores/pg/src/storage/domains/workflows/index.ts</div>
+      <div class="ins-desc" id="insDesc">
+        点击任意节点或按 ← / → 键逐步跟踪：从崩溃后扫描恢复、V1/V2 存储加载、步骤重试分支，到 PostgreSQL 的 FOR UPDATE 行锁、ON CONFLICT 唯一约束与单语句 CTE 原子账本。
+      </div>
+    </div>
+    <pre class="ins-code" id="insCode">// 核心映射速览：
+// 1. restartAllActiveWorkflowRuns() -> 我们的 recoverIncompleteRuns()
+// 2. RunStorageV2 (runs + entries)  -> 我们的 runs + run_events + checkpoints
+// 3. executeStepWithRetry()         -> 缺错误三分法/AbortSignal/幂等对账
+// 4. PG FOR UPDATE + CTE ON CONFLICT -> 我们的单事务强一致持久层</pre>
+  </div>
+
+  <script>
+    const steps = [
+      {
+        id: '1',
+        badge: 'Step 1 / 10 · 恢复入口',
+        title: '启动扫描活跃 Run 与父子嵌套防重',
+        file: 'packages/core/src/workflows/workflow.ts:3790-3840',
+        desc: '服务重启后调用 restartAllActiveWorkflowRuns()，从存储列出所有 running / waiting 任务；遇到嵌套子工作流先查父任务状态决定 restart / cancel / skip，避免父子同时恢复造成重复执行。',
+        code: `public async restartAllActiveWorkflowRuns(): Promise<void> {\n  const activeRuns = await this.listActiveWorkflowRuns();\n  for (const runSnapshot of activeRuns.runs) {\n    const parent = nestedRunParentOf(runSnapshot.snapshot);\n    // 父任务活着则 skip，避免父子同时拉起跑两次\n  }\n}`,
+        edges: ['e1']
+      },
+      {
+        id: '2',
+        badge: 'Step 2 / 10 · 存储抽象',
+        title: 'RunStorage V1 单行大 JSON vs V2 分表账本',
+        file: 'packages/core/src/workflows/run-storage.ts:51-236',
+        desc: 'Mastra 经历了从 V1（整包 snapshot JSON 放 1 张表）到 V2（拆成 runs 头表 + entries 追加日志表 + lastSeq 单调序号）的演进，与我们在阶段二设计的 runs + run_events + checkpoints 高度一致。',
+        code: `export function createRunStorage({ storageVersion, ...args }) {\n  return storageVersion === 2 ? new RunStorageV2(args) : new RunStorageV1(args);\n}\n// V2 loadFull(): 组装 header + entries + lastSeq -> WorkflowRunState`,
+        edges: ['e1', 'e2']
+      },
+      {
+        id: '3',
+        badge: 'Step 3 / 10 · 断点续跑',
+        title: '计算 startIdx 跳过已完成步并装载 RunJournal',
+        file: 'packages/core/src/workflows/default.ts:956-1006',
+        desc: 'restart 恢复时通过 getRestartStartIndex() 找出上次未完成的步骤下标 startIdx，把数据库里已提交的 stepResults 作为 seed 喂给 RunJournal，循环直接从 startIdx 起跑，跳过所有已提交步骤。',
+        code: `if (restart) {\n  startIdx = getRestartStartIndex(steps, restart);\n}\nconst stepResults = restart?.stepResults || { input };\nfor (let i = startIdx; i < steps.length; i++) { ... }`,
+        edges: ['e2', 'e3']
+      },
+      {
+        id: '4',
+        badge: 'Step 4 / 10 · 步骤执行',
+        title: 'executeStepWithRetry 循环包装步骤调用',
+        file: 'packages/core/src/workflows/default.ts:520-564',
+        desc: '每个步骤执行都被包在 for (i = 0; i < retries + 1; i++) 重试循环里，并通过 wrapDurableOperation(stepId, runStep) 留出外部持久引擎（如 Inngest/Temporal）的适配钩子。',
+        code: `for (let i = 0; i < params.retries + 1; i++) {\n  if (i > 0 && params.delay) {\n    await new Promise(resolve => setTimeout(resolve, params.delay));\n  }\n  const result = await this.wrapDurableOperation(stepId, runStep);\n  return { ok: true, result };\n}`,
+        edges: ['e3', 'e4', 'e8']
+      },
+      {
+        id: '5',
+        badge: 'Step 5 / 10 · 重试判断',
+        title: '异常分流菱形：只识别 MastraNonRetryableError',
+        file: 'packages/core/src/workflows/default.ts:566-568',
+        warn: true,
+        desc: 'Mastra 并没有按 HTTP 状态码/PG 错码/写超时做错误三分法：除非调用方手动抛出 MastraNonRetryableError，否则任何普通异常（包括 400、403 或外部 POST 写超时）都会在耗尽 retries 前继续盲重！',
+        code: `catch (e) {\n  const isNonRetryable = e instanceof MastraNonRetryableError;\n  if (isNonRetryable || i === params.retries) {\n    // 终止并返回 failed\n  }\n  // 否则直接进入下一轮重试！\n}`,
+        edges: ['e4', 'e5', 'e6']
+      },
+      {
+        id: '6',
+        badge: 'Step 6 / 10 · 失败收尾',
+        title: '不可重试或耗尽上限：记日志与 Span 并返回失败',
+        file: 'packages/core/src/workflows/default.ts:568-616',
+        desc: '一旦命中 MastraNonRetryableError 或达到最大 retries，立即包装成 MastraError、写入错误观测 Span，并返回结构化 { ok: false, error: { status: "failed", ... } }，不再继续重试。',
+        code: `return {\n  ok: false,\n  error: {\n    status: 'failed',\n    error: errorInstance,\n    endedAt: Date.now(),\n    ...(isNonRetryable && { nonRetryable: true }),\n  }\n};`,
+        edges: ['e5']
+      },
+      {
+        id: '7',
+        badge: 'Step 7 / 10 · 固定延迟重试',
+        title: 'Mastra 重试短板：固定 setTimeout 且无幂等对账',
+        file: 'packages/core/src/workflows/default.ts:547-549',
+        warn: true,
+        desc: '两处显著短板：① setTimeout(delay) 未绑定 AbortSignal，取消时可能卡在等待期；② 没有任何 side_effects 幂等键账本或外部 GET 对账，若写工具超时重跑会触发外部重复副作用。',
+        code: `if (i > 0 && params.delay) {\n  // ⚠️ 固定延迟、未监听 abortSignal、未检查外部写对账\n  await new Promise(resolve => setTimeout(resolve, params.delay));\n}`,
+        edges: ['e6', 'e7']
+      },
+      {
+        id: '8',
+        badge: 'Step 8 / 10 · PG V1 落盘',
+        title: 'PostgreSQL 事务 + SELECT FOR UPDATE + ON CONFLICT',
+        file: 'stores/pg/src/storage/domains/workflows/index.ts:1437-1497',
+        desc: '教科书级 PostgreSQL 并发写保护：先开 tx() 事务，用 SELECT snapshot ... FOR UPDATE 锁住目标 Run 行，合并步骤结果后，用 ON CONFLICT (workflow_name, run_id) DO UPDATE 同事务原子提交。',
+        code: `return await this.#db.client.tx(async t => {\n  const row = await t.oneOrNone(\n    'SELECT snapshot FROM ... WHERE workflow_name=$1 AND run_id=$2 FOR UPDATE'\n  );\n  mergeWorkflowStepResult({ snapshot, stepId, result });\n  await t.none('INSERT INTO ... ON CONFLICT (workflow_name, run_id) DO UPDATE ...');\n});`,
+        edges: ['e8', 'e9']
+      },
+      {
+        id: '9',
+        badge: 'Step 9 / 10 · PG V2 CTE 账本',
+        title: '单语句 CTE：原子行锁 + CAS + lastSeq 连续编号',
+        file: 'stores/pg/src/storage/domains/workflows/index.ts:1188-1195',
+        desc: '生产级神技：用一条 WITH h AS (... ON CONFLICT DO UPDATE SET lastSeq = r.lastSeq + n WHERE r.status = ANY($15)), e AS (INSERT entries ... FROM h) 在单次数据库往返中同时完成状态 CAS、序号递增与明细追加；若 CAS 失败，h 为空行，e 自动插入 0 行！',
+        code: `WITH h AS (\n  INSERT INTO mastra_workflow_runs ... ON CONFLICT (workflow_name, run_id) DO UPDATE\n  SET status = EXCLUDED.status, "lastSeq" = r."lastSeq" + EXCLUDED."lastSeq"\n  WHERE r.status = ANY($15::text[]) RETURNING "lastSeq", "runToken"\n),\ne AS (\n  INSERT INTO mastra_workflow_run_entries (..., seq, ...)\n  SELECT $1, $2, h."lastSeq" - $7::int + e.ord, ... FROM h, ...\n)\nSELECT "lastSeq", "runToken" FROM h`,
+        edges: ['e9', 'e10']
+      },
+      {
+        id: '10',
+        badge: 'Step 10 / 10 · PG V2 Checkpoint & CAS',
+        title: 'Header CAS 更新与全量 Checkpoint 替换事务',
+        file: 'stores/pg/src/storage/domains/workflows/index.ts:989-1152',
+        desc: 'updateWorkflowRunHeader 用 FOR UPDATE + expectedStatus 防止并发脏写；writeWorkflowRunCheckpoint 在单个事务内锁住 Run 头、删除旧增量条目并写入最新完整 Checkpoint，确保重启始终读到一致截面。',
+        code: `const run = await t.oneOrNone(\n  'SELECT header FROM runs WHERE workflow_name=$1 AND run_id=$2 FOR UPDATE'\n);\nif (!matchesExpectedWorkflowStatus(run.header.status, expectedStatus)) return undefined;\n// 同一事务内 UPDATE header 或重置 checkpoint entries`,
+        edges: ['e10']
+      }
+    ];
+
+    const stepOrder = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'];
+    let currentIndex = -1;
+
+    const nodes = [...document.querySelectorAll('.node-group')].filter(g => stepOrder.includes(g.dataset.step));
+    const edges = [...document.querySelectorAll('.edge')];
+    const counterEl = document.getElementById('stepCounter');
+    const insBadge = document.getElementById('insBadge');
+    const insTitle = document.getElementById('insTitle');
+    const insFile = document.getElementById('insFile');
+    const insDesc = document.getElementById('insDesc');
+    const insCode = document.getElementById('insCode');
+
+    const defaultInfo = {
+      badge: '全景模式 (0 / 10)',
+      title: 'Mastra 持久执行与 PostgreSQL Storage 核心链路',
+      file: 'packages/core/src/workflows/* + stores/pg/src/storage/domains/workflows/index.ts',
+      desc: '点击任意节点或按 ← / → 键逐步跟踪：从崩溃后扫描恢复、V1/V2 存储加载、步骤重试分支，到 PostgreSQL 的 FOR UPDATE 行锁、ON CONFLICT 唯一约束与单语句 CTE 原子账本。',
+      code: `// 核心映射速览：\n// 1. restartAllActiveWorkflowRuns() -> 我们的 recoverIncompleteRuns()\n// 2. RunStorageV2 (runs + entries)  -> 我们的 runs + run_events + checkpoints\n// 3. executeStepWithRetry()         -> 缺错误三分法/AbortSignal/幂等对账\n// 4. PG FOR UPDATE + CTE ON CONFLICT -> 我们的单事务强一致持久层`,
+      warn: false
+    };
+
+    function applyState() {
+      if (currentIndex < 0) {
+        counterEl.textContent = `全景模式 (0 / ${stepOrder.length})`;
+        nodes.forEach(n => n.classList.remove('active', 'dim'));
+        edges.forEach(e => {
+          e.classList.remove('active', 'dim');
+          e.setAttribute('marker-end', 'url(#arrow)');
+        });
+        insBadge.textContent = '全景视图';
+        insBadge.className = 'ins-badge';
+        insTitle.textContent = defaultInfo.title;
+        insFile.textContent = defaultInfo.file;
+        insDesc.textContent = defaultInfo.desc;
+        insCode.textContent = defaultInfo.code;
+        return;
+      }
+
+      const stepId = stepOrder[currentIndex];
+      const info = steps.find(s => s.id === stepId);
+      counterEl.textContent = `步骤 ${currentIndex + 1} / ${stepOrder.length}`;
+
+      nodes.forEach(n => {
+        if (n.dataset.step === stepId) {
+          n.classList.add('active');
+          n.classList.remove('dim');
+        } else {
+          n.classList.remove('active');
+          n.classList.add('dim');
+        }
+      });
+
+      edges.forEach(e => {
+        if (info.edges.includes(e.id)) {
+          e.classList.add('active');
+          e.classList.remove('dim');
+          e.setAttribute('marker-end', 'url(#arrowActive)');
+        } else {
+          e.classList.remove('active');
+          e.classList.add('dim');
+          e.setAttribute('marker-end', 'url(#arrow)');
+        }
+      });
+
+      insBadge.textContent = info.badge;
+      insBadge.className = info.warn ? 'ins-badge warn' : 'ins-badge';
+      insTitle.textContent = info.title;
+      insFile.textContent = info.file;
+      insDesc.textContent = info.desc;
+      insCode.textContent = info.code;
+    }
+
+    nodes.forEach(n => {
+      n.addEventListener('click', () => {
+        currentIndex = stepOrder.indexOf(n.dataset.step);
+        applyState();
+      });
+    });
+
+    document.getElementById('btnPrev').addEventListener('click', () => {
+      currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1;
+      applyState();
+    });
+
+    document.getElementById('btnNext').addEventListener('click', () => {
+      currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1;
+      applyState();
+    });
+
+    document.getElementById('btnAll').addEventListener('click', () => {
+      currentIndex = -1;
+      applyState();
+    });
+
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight') {
+        currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1;
+        applyState();
+      } else if (e.key === 'ArrowLeft') {
+        currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1;
+        applyState();
+      } else if (e.key === 'Escape') {
+        currentIndex = -1;
+        applyState();
+      }
+    });
+
+    applyState();
+  </script>
+</body>
+</html>

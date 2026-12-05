@@ -6,7 +6,7 @@
 | :--- | :--- | :--- |
 | 架构原理图（HTML 预览） | [module-03-principles.html](./module-03-principles.html) | 阶段二 Excalidraw 白板架构全景图（4 大可靠性边界、PostgreSQL 持久账本、副作用幂等闸门与对账） |
 | 架构原理原图（JPG） | [module3-arch.jpg](./assets/module3-arch.jpg) | 原始白板架构图 |
-| Mastra 源码交互流程图 | *（阶段三生成后补充）* | Mastra 持久工作流与 PostgreSQL Storage 源码对照 |
+| Mastra 源码交互流程图 | [module-03-mastra-source-map.html](./module-03-mastra-source-map.html) | 阶段三全画布 SVG 源码流程图（Mastra 崩溃恢复、V1→V2 增量存储、重试缺口与 PG 并发锁） |
 
 ---
 
@@ -227,4 +227,99 @@ t10 结算终态               ──▶ 【TX】写 checkpoints(step=2) + 更�
 
 ---
 
-*（后续随阶段三 Mastra 源码对照、阶段四自检与阶段五真实 PostgreSQL 实现与验收持续补充。）*
+## 9. 阶段三：Mastra 持久执行与 PostgreSQL Storage 核心源码对照
+
+配套交互式 SVG 流程图：[module-03-mastra-source-map.html](./module-03-mastra-source-map.html)
+
+### 9.1 架构定位：`WorkflowRunState`（`snapshot`）与 `messages` 的归属边界
+- **持久执行落点**：Mastra 的 Agent 单轮执行循环本身不做步骤级持久化；真正的崩溃恢复与持久执行位于 **Workflows 引擎 + PostgreSQL Storage**。
+- **`WorkflowRunState`（`snapshot`）不含顶层 `messages` 字段**（`packages/core/src/workflows/types.ts:409-463`）：它是面向通用工作流引擎的断点快照结构，顶层只保存执行位置与通用容器（`runId`、`status`、`value` 共享状态、`context` 步骤结果字典、`activePaths`、`activeStepsPath`、`suspendedPaths`、`waitingPaths`、`serializedStepGraph` 等）。
+- **对话消息 `messages` 的 3 种真实归宿**：
+  1. **常规 Agent 多轮对话**：走独立的 **Memory 域**（如 `mastra_messages` 表按 `threadId` / `resourceId` 持久化），与 Workflow `snapshot` 职责分离；
+  2. **Agent 执行中途挂起（`suspend`）**：藏在 `snapshot.context[stepId].suspendPayload.__streamState.messageList` 中，并通过 `packages/core/src/loop/suspended-stream-state.ts:17-70` 做**脱水/注水优化**——落盘前 `dehydrateStreamState` 将已入 Memory 的旧消息替换为轻量引用 `MemoryMessageRef`，恢复时 `hydrateSuspendedStreamState` 回表拼回完整正文，避免 `snapshot` 膨胀；
+  3. **自定义 Workflow 业务状态**：若开发者自行在 `state`（`value`）或步骤 `output` 中保存消息，则按普通业务 JSON 由 V2 的 `state-patch` / `step-patch` 增量记录。
+
+### 9.2 存储演进（V1 → V2）、`RunJournal(seed)` 与幂等 `state-patch`
+- **为什么从 V1 升级到 V2（4 个生产痛点）**：
+
+  | 维度 | V1（单表 `mastra_workflow_snapshot` 整行 JSONB） | V2（薄头表 `runs` + 追加明细表 `entries`） |
+  | :--- | :--- | :--- |
+  | **写入量（以 50 步 × 100KB 为例）** | $O(N^2)$（约 127.5 MB），每次 `UPDATE` 触发 PG MVCC 整行复制膨胀 | $O(N)$（约 5 MB），每步只 `INSERT` 增量明细与极薄头表 |
+  | **持锁与并发吞吐** | `SELECT FOR UPDATE` 拉回大 JSON 合并再写回，持锁长 | 单条 CTE 原地抢号并追加明细，持锁微秒级 |
+  | **列表查询与内存占用** | 扫列表易牵连大 JSON；历史步骤常驻内存 | 头表极轻适合快速扫描；老步骤支持内存驱逐（`evict`）与按需回读（`hydrate`） |
+  | **历史回溯与补丁** | 覆盖写，只留最后一份 | 按单调 `seq` 追加，支持增量补丁与按任意 `seq` 回放状态 |
+
+- **幂等数组补丁与自动压缩**：`state-patch.ts` 对数组追加生成**绝对下标赋值**（如 `{ op: 'set', path: ['messages', 1], value: m1 }`）而非相对 `push`，确保补丁重放天然幂等；当累计补丁字节超过完整状态大小时，`run-journal.ts` 自动重打完整 `kind='state'` 防止回放变慢。
+- **`RunJournal` 与 `seed` 的本质**：
+  - **读（输入）**：重启时直接从数据库加载 `snapshot`（`restart.stepResults`）放入内存，供下一步作为输入；
+  - **写（存盘）**：`RunJournal` 是挡在“全量传参的老引擎”与“V2 增量表”之间的**增量记账员**，内部用 `#written` Map 记录哪些步骤已入库；重启时把旧 `stepResults` 当作 **`seed`** 喂给它，防止它把老步骤重复写进增量表。
+  - **架构取舍**：`RunJournal + seed` 主要是兼容 V1 引擎接口并处理共享 `state` 原地修改的适配层；我们从零设计的模块 3 无 V1 包袱，每步直接追加 `INSERT` 到 `checkpoints` / `run_events`，更干净直接。
+
+### 9.3 断点续跑起点修正：`getRestartStartIndex` 防空窗期重跑
+- 位置：`packages/core/src/workflows/default.ts:986-994` + `packages/core/src/workflows/utils.ts:678-687`。
+- **防什么坑（真实 Bug `#24615`）**：第 `k` 步刚跑完并成功落盘（`stepResults[step_k].status === 'success'`，`activeStepsPath` 已清空为 `{}`），但引擎还没来得及启动第 `k+1` 步就把 `activePaths` 留在 `[k]` 时崩溃。若直接用 `activePaths[0]` 重启，会把已成功的第 `k` 步重跑一遍。
+- **修正规则**：同时满足 ① 顶层单路径（`activePaths.length === 1`）、② 无在途步骤（`activeStepsPath` 为空）、③ 当前下标对应步骤结果全为 `'success'` 时，安全前移至 `startIdx + 1`（并清空 `entryRestart`）；且最多只跳 1 步，避免循环图中复用相同 `stepId` 被误判为已完成。
+
+### 9.4 步骤重试循环：`executeStepWithRetry` 的 3 个真实生产缺口
+位置：`packages/core/src/workflows/default.ts:520-623`。主流程是固定延迟循环重试 + `AsyncLocalStorage` 传递 `retryCount`，对照生产标准暴露出 **3 个缺口**：
+1. **无错误三分类**：仅判断 `e instanceof MastraNonRetryableError`，默认一切异常全盲目重试——既会白重试 `400 / 401 / 403`，也会直接重发**结果未知的写超时（Unknown-Outcome）**导致重复副作用；
+2. **`setTimeout` 忽略 `AbortSignal`**：重试等待期无法响应取消或优雅停机，会白等满 `delay`；
+3. **无内置副作用幂等账本与外部对账**：框架仅提供 `at-least-once` 执行保证，`side_effects` 预写意图、确定性 `idempotencyKey` 与外部 `GET` 对账全部留给业务方自己实现。
+
+### 9.5 PostgreSQL 持久化与并发控制：V2 四种行锁与三种并发锁全景对比
+位置：`stores/pg/src/storage/domains/workflows/index.ts`、`stores/pg/src/storage/db/run-fencing.ts`。
+
+1. **V2 单条 CTE 原子记账（`index.ts:1040-1050, 1189-1195`）**：
+   - `WITH h AS (INSERT INTO runs ... ON CONFLICT DO UPDATE SET "lastSeq" = r."lastSeq" + $7 WHERE r.status = ANY($15) RETURNING "lastSeq"), e AS (INSERT INTO entries SELECT ..., h."lastSeq" - $7 + e.ord FROM h, ...) SELECT ... FROM h`。
+   - **1 条 SQL 原子完成 4 件事**：`DO UPDATE` 自动锁头表行防撞号 + `WHERE r.status = ANY(...)` 做 CAS 状态守卫 + 原子预占连续号段 + `FROM h` 联动保证状态不符时头表与明细表同时 0 写入。
+2. **Mastra V2 按场景使用的 4 种 PostgreSQL 行级锁**：
+   - **`UPDATE` 隐式排他行锁**：`appendWorkflowRunEntries` 命中 `ON CONFLICT DO UPDATE` 时自动锁住头表行，微秒级完成抢号与追加；
+   - **显式 `FOR UPDATE`**：`updateWorkflowRunHeader` 修改 `header` JSONB 前锁住头表行，防并发丢字段；
+   - **共享行锁 `FOR SHARE`**：`assertRunFence` 在写事务开头锁住归属权表核对 `generation`，同执行者不互斥、与新 Worker 抢占互斥（防过期僵尸执行者偷写，模块 4 详学）；
+   - **键共享锁 `FOR KEY SHARE`**：嵌套子工作流引用父状态时防父行被删，且不阻塞父 Run 正常写入。
+3. **三种核心并发控制机制全景对比**：
+
+   | 对比维度 | 悲观锁（`SELECT ... FOR UPDATE`） | 乐观锁（CAS：`UPDATE ... WHERE`） | 唯一约束冲突控制（`INSERT ... ON CONFLICT`） |
+   | :--- | :--- | :--- | :--- |
+   | **底层机制** | 提前加排他行锁，事务全程独占 | 不提前占锁，提交瞬间比对 `version`/`status` | 混合机制（**推测插入**）：先尝试插，撞唯一索引则在 PG 内核等锁裁决 |
+   | **撞车表现** | 阻塞排队，等待前序 `COMMIT` | 影响 `0` 行，应用层决定报错或重试 | 原子裁决：`DO NOTHING` 静默跳过，或 `DO UPDATE` 锁行更新 |
+   | **行不存在时是否有效** | **无效 ❌**（锁不住不存在的行） | **无效 ❌**（找不到更新目标） | **有效 ✅**（唯一索引兜底，专治先查后插竞态） |
+   | **持锁时长与复杂度** | 持锁跨整个事务；适合复杂代码计算与多表联动 | 持锁微秒级；高冲突易产生重试风暴 | 持锁微秒级；适合纯 SQL 幂等去重、原地累加 |
+   | **模块 3 典型落点** | 锁已存在的 `runs` 行，联动写 `run_events` + `checkpoints` | 状态流转防非法覆盖（`WHERE status = 'running'`） | `action_drafts` 草稿去重、`side_effects` 幂等账本占位 |
+
+   > **3 条选型红线**：① 绝不用 `FOR UPDATE` 防重复插入（必须用 `UNIQUE` + `ON CONFLICT`）；② 绝不在 `FOR UPDATE` 事务内执行 LLM 或外部 HTTP 调用；③ 生产常打组合拳（如 `ON CONFLICT DO UPDATE` + `WHERE status = ...`）。
+
+### 9.6 阶段三收官：Mastra 持久执行调用链与框架边界对照树
+
+```text
+崩溃重启 / 恢复主链路（Mastra Workflows + PG Storage）
+├─ Step 1 · 扫描未终结任务 [workflow.ts:3795-3862]
+│  └─ restartAllActiveWorkflowRuns() ──▶ 查 status IN ('running','waiting') 的 Run
+│     └─ ✅ 保：重启自动发现未完成 Run；⚠️ 需配合 ownership 租约防多副本重复接管
+├─ Step 2 · 加载快照 [run-storage.ts:207-236]
+│  ├─ V1：整行读 mastra_workflow_snapshot（大 JSONB）
+│  └─ V2：读薄头表 runs + 按 seq 重放 entries（含 state-patch 幂等补丁）
+│     └─ ✅ 保：V2 将写放大从 O(N²) 降至 O(N)，支持大步骤按需加载
+├─ Step 3 · 定位断点与初始化记账 [default.ts:956-1006, utils.ts:678-687]
+│  ├─ new RunJournal({ seed }) ──▶ 防止重启后把旧步骤重写进增量表
+│  └─ getRestartStartIndex()   ──▶ 若 activeStepsPath 为空且当前步已 success，前移 startIdx+1（防空窗期重跑）
+│     └─ ✅ 保：已提交步骤不重跑
+├─ Step 4 · 步骤执行与重试 [default.ts:520-623]
+│  └─ executeStepWithRetry()
+│     ├─ ✅ 保：失败后至少一次重试（at-least-once）与 retryCount 透传
+│     ├─ ❌ 不保：错误三分类（默认盲目重试 400/403 与写超时）
+│     ├─ ❌ 不保：重试等待期响应 AbortSignal（裸 setTimeout 死等）
+│     └─ ❌ 不保：工具副作用去重账本（side_effects）与外部 GET 对账
+└─ Step 5 · PostgreSQL 原子落盘 [stores/pg/.../workflows/index.ts]
+   ├─ V1：tx + SELECT ... FOR UPDATE + ON CONFLICT DO UPDATE
+   ├─ V2：单条 CTE（隐式行锁 + WHERE status CAS 守卫 + 原子 lastSeq 发号 + entries 追加）
+   └─ ✅ 保：数据库层单事务原子性、不丢更新、序号严格连续、头表与明细表一致
+      ⚠️ 我们在模块 3 阶段五要补齐的三道防线：
+         ① classifyError 三分类 + AbortSignal 可中断重试；
+         ② 本地事务型 action_drafts（UNIQUE(idempotency_key) + ON CONFLICT DO NOTHING）；
+         ③ 非事务外部工具 side_effects（Write-Ahead in_progress + Idempotency-Key + GET 对账）。
+```
+
+---
+
+*（后续随阶段四关键边界自检与阶段五真实 PostgreSQL 实现与验收持续补充。）*
