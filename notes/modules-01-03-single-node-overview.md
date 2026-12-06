@@ -1,6 +1,10 @@
 # 模块 1–3 单机总览：操作系统、进程、线程、协程与前后端全链路架构
 
-> **配套交互式可视化流程图**：[single-node-os-runtime-flow.html](../docs/single-node-os-runtime-flow.html)（支持点击节点与键盘 `← / →` 逐步高亮 8 个运行阶段）  
+> **配套交互式可视化与白板图**：
+> - 单机全链路 SVG 步进流程图：[single-node-os-runtime-flow.html](../docs/single-node-os-runtime-flow.html)（支持点击节点与键盘 `← / →` 逐步高亮 8 个运行阶段）
+> - 单机白板原理图（前端 ↔ OS / 进程 / 线程 / 协程 / 端口）：[os-process-thread-coroutine.html](../docs/os-process-thread-coroutine.html)
+> - 多机分布式架构白板图（Nginx ↔ API ↔ MQ + PG + Redis ↔ Worker）：[multi-node-architecture.html](../docs/multi-node-architecture.html)
+> - 通俗白话版单机到多机完整指南：[single-node-to-multi-node-architecture-guide.md](./single-node-to-multi-node-architecture-guide.md)  
 > **覆盖范围**：模块 1（执行循环与工具契约）+ 模块 2（异步 Run API 与进度流）+ 模块 3（持久执行与副作用幂等）
 
 ---
