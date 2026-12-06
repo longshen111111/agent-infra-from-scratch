@@ -1,0 +1,588 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>分布式跨节点路由模式：任意节点抢单 vs 全员广播命中内存现场</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --blue: #2563eb;
+      --teal: #0d9488;
+      --purple: #7c3aed;
+      --amber: #d97706;
+      --red: #dc2626;
+      --green: #16a34a;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 10px 14px 12px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow: hidden;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 8px 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .title-block h1 {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .title-block p {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .scene-tabs {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: nowrap;
+      flex-shrink: 0;
+    }
+
+    .tab-btn {
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      color: #334155;
+      padding: 5px 9px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+      transition: all 0.15s;
+    }
+
+    .tab-btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .tab-btn.active {
+      background: var(--blue);
+      color: #fff;
+      border-color: var(--blue);
+      box-shadow: 0 2px 6px rgba(37, 99, 235, 0.25);
+    }
+    .tab-btn.active.purple { background: var(--purple); border-color: var(--purple); box-shadow: 0 2px 6px rgba(124, 58, 237, 0.25); }
+    .tab-btn.active.teal { background: var(--teal); border-color: var(--teal); box-shadow: 0 2px 6px rgba(13, 148, 136, 0.25); }
+    .tab-btn.active.amber { background: var(--amber); border-color: var(--amber); box-shadow: 0 2px 6px rgba(217, 119, 6, 0.25); }
+
+    .canvas-card {
+      flex: 1;
+      min-height: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 6px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    svg#flow {
+      width: 100%;
+      height: 100%;
+      max-height: 100%;
+      display: block;
+    }
+
+    .zone-rect {
+      fill: #f8fafc;
+      stroke: #cbd5e1;
+      stroke-width: 1.5;
+      stroke-dasharray: 6 5;
+      rx: 14;
+    }
+
+    .zone-title {
+      font-size: 11.8px;
+      font-weight: 700;
+      fill: #334155;
+    }
+
+    .card {
+      transition: opacity 0.22s ease, filter 0.22s ease;
+    }
+
+    .card.dim { opacity: 0.24; }
+
+    .card.hl-blue .card-bg { stroke: var(--blue); stroke-width: 2.6; filter: drop-shadow(0 5px 12px rgba(37, 99, 235, 0.22)); }
+    .card.hl-purple .card-bg { stroke: var(--purple); stroke-width: 2.6; filter: drop-shadow(0 5px 12px rgba(124, 58, 237, 0.24)); }
+    .card.hl-red .card-bg { stroke: var(--red); stroke-width: 2.8; filter: drop-shadow(0 5px 14px rgba(220, 38, 38, 0.28)); }
+    .card.hl-teal .card-bg { stroke: var(--teal); stroke-width: 2.6; filter: drop-shadow(0 5px 12px rgba(13, 148, 136, 0.24)); }
+    .card.hl-amber .card-bg { stroke: var(--amber); stroke-width: 2.6; filter: drop-shadow(0 5px 12px rgba(217, 119, 6, 0.24)); }
+    .card.hl-muted .card-bg { stroke: #94a3b8; stroke-width: 1.8; stroke-dasharray: 4 3; }
+
+    .card-bg {
+      fill: #ffffff;
+      stroke: #cbd5e1;
+      stroke-width: 1.4;
+      rx: 10;
+    }
+
+    .card-title { font-size: 12.6px; font-weight: 700; fill: #0f172a; }
+    .card-sub { font-size: 10.6px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .card-desc { font-size: 11px; fill: #475569; }
+    .mem-box { fill: #fef2f2; stroke: #fca5a5; stroke-width: 1.1; rx: 7; }
+    .mem-box-teal { fill: #f0fdfa; stroke: #5eead4; stroke-width: 1.1; rx: 7; }
+    .mem-title { font-size: 10.8px; font-weight: 700; fill: #991b1b; }
+    .mem-title-teal { font-size: 10.8px; font-weight: 700; fill: #115e59; }
+    .mem-text { font-size: 10.5px; fill: #7f1d1d; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .mem-text-teal { font-size: 10.5px; fill: #134e4a; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+    .badge-any { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1; rx: 8; }
+    .badge-any-txt { font-size: 10px; font-weight: 700; fill: #1d4ed8; }
+    .badge-hit { fill: #fef2f2; stroke: #fca5a5; stroke-width: 1; rx: 8; }
+    .badge-hit-txt { font-size: 10px; font-weight: 700; fill: #dc2626; }
+    .badge-fan { fill: #f5f3ff; stroke: #c4b5fd; stroke-width: 1; rx: 8; }
+    .badge-fan-txt { font-size: 10px; font-weight: 700; fill: #6d28d9; }
+    .badge-sse { fill: #f0fdfa; stroke: #5eead4; stroke-width: 1; rx: 8; }
+    .badge-sse-txt { font-size: 10px; font-weight: 700; fill: #0f766e; }
+
+    .edge {
+      fill: none;
+      stroke: #cbd5e1;
+      stroke-width: 1.7;
+      stroke-dasharray: 5 4;
+      transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+    }
+
+    .edge.dim { opacity: 0.14; }
+    .edge.active {
+      stroke-width: 2.7;
+      stroke-dasharray: 8 4;
+      animation: flowDash 0.8s linear infinite;
+    }
+    .edge.active-blue { stroke: var(--blue); }
+    .edge.active-purple { stroke: var(--purple); }
+    .edge.active-red { stroke: var(--red); }
+    .edge.active-teal { stroke: var(--teal); }
+    .edge.active-amber { stroke: var(--amber); }
+    .edge.active-muted { stroke: #94a3b8; stroke-width: 2; stroke-dasharray: 4 4; animation: none; opacity: 0.72; }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -24; }
+    }
+
+    .pill-group { transition: opacity 0.2s; }
+    .pill-group.dim { opacity: 0.12; }
+    .pill-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.1; rx: 8; }
+    .pill-txt { font-size: 10px; font-weight: 700; fill: #1e293b; }
+
+    .inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 9px 14px;
+      display: grid;
+      grid-template-columns: 1.25fr 1fr;
+      gap: 14px;
+      align-items: center;
+      flex-shrink: 0;
+      min-height: 86px;
+    }
+
+    .ins-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+
+    .ins-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--blue);
+      border: 1px solid #bfdbfe;
+    }
+    .ins-badge.purple { background: #f5f3ff; color: var(--purple); border-color: #ddd6fe; }
+    .ins-badge.teal { background: #f0fdfa; color: var(--teal); border-color: #99f6e4; }
+    .ins-badge.amber { background: #fffbeb; color: var(--amber); border-color: #fde68a; }
+
+    .ins-title { font-size: 13.5px; font-weight: 700; color: var(--text); }
+    .ins-desc { font-size: 12px; color: var(--muted); line-height: 1.48; }
+
+    .ins-rule {
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.2px;
+      line-height: 1.46;
+      padding: 8px 12px;
+      border-radius: 8px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-block">
+      <h1>分布式跨节点路由模式：哪些环节可以“任意 1 台”，哪些必须“广播精准命中内存”？</h1>
+      <p>点击上方场景按钮或按 ← / → 键逐步切换 · <a href="/module-04-mastra-source-map.html" style="color:#2563eb;font-weight:600;text-decoration:none;">⇄ 切回 Mastra 源码流程图</a></p>
+    </div>
+    <div class="scene-tabs">
+      <button class="tab-btn active" data-scene="0">全景</button>
+      <button class="tab-btn" data-scene="1">1. 派发任务(任意)</button>
+      <button class="tab-btn" data-scene="2">2. Mastra取消①(任意收尾)</button>
+      <button class="tab-btn purple" data-scene="3">3. Mastra取消②(全员广播)</button>
+      <button class="tab-btn amber" data-scene="4">4. 模块4取消(一跳广播)</button>
+      <button class="tab-btn teal" data-scene="5">5. SSE回传(精准命中)</button>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="flow" viewBox="0 0 1320 620" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arr-gray" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8" />
+        </marker>
+        <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563eb" />
+        </marker>
+        <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#7c3aed" />
+        </marker>
+        <marker id="arr-red" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#dc2626" />
+        </marker>
+        <marker id="arr-teal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#0d9488" />
+        </marker>
+        <marker id="arr-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d97706" />
+        </marker>
+      </defs>
+
+      <!-- ZONES -->
+      <rect class="zone-rect" x="16" y="14" width="290" height="502" />
+      <text class="zone-title" x="32" y="36">ZONE 1 · API 集群（LB 盲分发 / 内存握 SSE）</text>
+
+      <rect class="zone-rect" x="334" y="14" width="448" height="502" />
+      <text class="zone-title" x="350" y="36">ZONE 2 · 通信中枢（3 类通道 + 共享 PG 账本）</text>
+
+      <rect class="zone-rect" x="814" y="14" width="490" height="502" />
+      <text class="zone-title" x="830" y="36">ZONE 3 · Worker 集群（无状态抢单 / 内存握执行现场）</text>
+
+      <!-- BOTTOM IRON RULE BAR -->
+      <rect class="zone-rect" x="16" y="528" width="1288" height="78" fill="#ffffff" stroke="#cbd5e1" stroke-dasharray="none" />
+      <rect x="30" y="542" width="616" height="50" rx="10" fill="#eff6ff" stroke="#bfdbfe" stroke-width="1.3" />
+      <text x="46" y="563" font-size="12" font-weight="700" fill="#1e3a8a">✅ 铁律 A：无内存依赖（只读写共享 DB）──▶ 任意 1 台节点（且只能 1 台）</text>
+      <text x="46" y="582" font-size="11" fill="#3b82f6">适用：接 HTTP 请求、派发新 Run、执行下一步、取消后写终态（LB / Redis 消费组 / PG SKIP LOCKED）</text>
+
+      <rect x="668" y="542" width="622" height="50" rx="10" fill="#f5f3ff" stroke="#ddd6fe" stroke-width="1.3" />
+      <text x="684" y="563" font-size="12" font-weight="700" fill="#4c1d95">🎯 铁律 B：依赖特定进程内存现场 ──▶ 广播全员 + 本地 Map 精准命中</text>
+      <text x="684" y="582" font-size="11" fill="#6d28d9">适用：掐断运行中的 AbortController / Socket（run_cancel 广播）、推送浏览器 SSE 长连接（run_events）</text>
+
+      <!-- EDGES (Drawn behind nodes or cleanly routed in gutters) -->
+      <!-- Client -> API-1 (Dispatch) -->
+      <path id="e_c_a1" class="edge" d="M 166 116 L 166 156" marker-end="url(#arr-gray)" />
+      <!-- Client -> API-2 (Cancel via left inner gutter x=34) -->
+      <path id="e_c_a2" class="edge" d="M 46 88 L 34 88 L 34 366 L 46 366" marker-end="url(#arr-gray)" />
+      <!-- API-2 -> Client (SSE push via left outer gutter x=24) -->
+      <path id="e_a2_c" class="edge" d="M 46 438 L 24 438 L 24 72 L 46 72" marker-end="url(#arr-gray)" />
+
+      <!-- API-1 -> Channel 1 (Dispatch start) -->
+      <path id="e_a1_ch1" class="edge" d="M 290 198 L 314 198 L 314 96 L 354 96" marker-end="url(#arr-gray)" />
+      <!-- API-2 -> Channel 1 (Mastra cancel hop 1) -->
+      <path id="e_a2_ch1" class="edge" d="M 290 344 L 322 344 L 322 126 L 354 126" marker-end="url(#arr-gray)" />
+      <!-- API-2 -> Channel 2 (Module 4 direct 1-hop broadcast) -->
+      <path id="e_a2_ch2" class="edge" d="M 290 368 L 328 368 L 328 248 L 354 248" marker-end="url(#arr-gray)" />
+
+      <!-- Channel 3 -> API-2 (SSE hit) & API-1 (SSE miss) -->
+      <path id="e_ch3_a2" class="edge" d="M 354 416 L 290 416" marker-end="url(#arr-gray)" />
+      <path id="e_ch3_a1" class="edge" d="M 354 386 L 312 386 L 312 240 L 290 240" marker-end="url(#arr-gray)" />
+
+      <!-- Channel 1 -> Worker-3 (Random free worker picks new run) -->
+      <path id="e_ch1_w3" class="edge" d="M 764 92 L 788 92 L 788 422 L 834 422" marker-end="url(#arr-gray)" />
+      <!-- Channel 1 -> Worker-2 (Mastra cancel hop 1 picks random Worker-2) -->
+      <path id="e_ch1_w2" class="edge" d="M 764 124 L 796 124 L 796 260 L 834 260" marker-end="url(#arr-gray)" />
+
+      <!-- Worker-2 -> Channel 2 (Mastra cancel hop 2 relay broadcast) -->
+      <path id="e_w2_ch2" class="edge" d="M 834 288 L 786 288 L 786 226 L 764 226" marker-end="url(#arr-gray)" />
+
+      <!-- Channel 2 -> ALL 3 Workers (Broadcast fan-out at x=806) -->
+      <path id="e_ch2_w1" class="edge" d="M 764 256 L 806 256 L 806 118 L 834 118" marker-end="url(#arr-gray)" />
+      <path id="e_ch2_w2" class="edge" d="M 764 256 L 806 256 L 806 318 L 834 318" marker-end="url(#arr-gray)" />
+      <path id="e_ch2_w3" class="edge" d="M 764 256 L 806 256 L 806 462 L 834 462" marker-end="url(#arr-gray)" />
+
+      <!-- Worker-1 -> Channel 3 (Publish stream / finish events) -->
+      <path id="e_w1_ch3" class="edge" d="M 834 166 L 822 166 L 822 396 L 764 396" marker-end="url(#arr-gray)" />
+
+      <!-- ZONE 1 CARDS -->
+      <g id="n_client" class="card">
+        <rect class="card-bg" x="46" y="54" width="244" height="62" />
+        <rect x="46" y="54" width="244" height="5" rx="2.5" fill="#0f172a" />
+        <text class="card-title" x="60" y="79">Browser / 调用方客户端</text>
+        <text class="card-desc" x="60" y="99">发 POST 创建/取消 · 保持 SSE 长连接</text>
+      </g>
+
+      <g id="n_api1" class="card">
+        <rect class="card-bg" x="46" y="156" width="244" height="114" />
+        <rect x="46" y="156" width="244" height="5" rx="2.5" fill="#2563eb" />
+        <text class="card-title" x="60" y="182">API-1 节点</text>
+        <rect class="badge-any" x="196" y="169" width="82" height="18" />
+        <text class="badge-any-txt" x="237" y="182" text-anchor="middle">✅ 无状态任意</text>
+        <text class="card-desc" x="60" y="205">• 接 POST /runs（创建新任务）</text>
+        <text class="card-desc" x="60" y="224">• 本地内存无 run-123 的 SSE 连接</text>
+        <text class="card-desc" x="60" y="244" fill="#64748b">• 收到 run-123 进度广播 → O(1) 忽略</text>
+      </g>
+
+      <g id="n_api2" class="card">
+        <rect class="card-bg" x="46" y="314" width="244" height="184" />
+        <rect x="46" y="314" width="244" height="5" rx="2.5" fill="#0d9488" />
+        <text class="card-title" x="60" y="340">API-2 节点</text>
+        <rect class="badge-any" x="196" y="327" width="82" height="18" />
+        <text class="badge-any-txt" x="237" y="340" text-anchor="middle">✅ 任意接取消</text>
+        <text class="card-desc" x="60" y="363">• LB 随机把 POST /cancel 打到这里</text>
+        <text class="card-desc" x="60" y="382">• 改 PG 状态后发往通信中枢</text>
+        <rect class="mem-box-teal" x="56" y="396" width="224" height="88" />
+        <text class="mem-title-teal" x="66" y="414">🧠 进程内存现场（仅此节点有！）</text>
+        <text class="mem-text-teal" x="66" y="433">subscribers.get('run-123')</text>
+        <text class="mem-text-teal" x="66" y="450">──▶ 浏览器 SSE res TCP 连接</text>
+        <text class="card-desc" x="66" y="472" fill="#0f766e" font-weight="700">🎯 进度/终态必须命中 API-2 推送！</text>
+      </g>
+
+      <!-- ZONE 2 CHANNELS -->
+      <g id="n_ch1" class="card">
+        <rect class="card-bg" x="354" y="54" width="410" height="114" />
+        <rect x="354" y="54" width="410" height="6" rx="3" fill="#2563eb" />
+        <text class="card-title" x="368" y="81">通道 ①：竞争抢单队列（Competing）</text>
+        <rect class="badge-any" x="650" y="68" width="102" height="18" />
+        <text class="badge-any-txt" x="701" y="81" text-anchor="middle">1 条 → 任意 1 台</text>
+        <text class="card-sub" x="368" y="102">Mastra: workflows (Redis消费组) | 模块4: runs SKIP LOCKED</text>
+        <text class="card-desc" x="368" y="124">• 派发 workflow.start / step.run / Mastra 的 workflow.cancel</text>
+        <text class="card-desc" x="368" y="143">• Broker / PG 保证随机分给【唯一 1 个】空闲 Worker，绝不重复</text>
+        <text class="card-desc" x="368" y="160" fill="#1d4ed8">→ 原因：这些事只改共享 DB，不碰任何 Worker 内存现场！</text>
+      </g>
+
+      <g id="n_ch2" class="card">
+        <rect class="card-bg" x="354" y="192" width="410" height="118" />
+        <rect x="354" y="192" width="410" height="6" rx="3" fill="#7c3aed" />
+        <text class="card-title" x="368" y="219">通道 ②：全员控制广播（Fan-out）</text>
+        <rect class="badge-fan" x="650" y="206" width="102" height="18" />
+        <text class="badge-fan-txt" x="701" y="219" text-anchor="middle">1 条 → ALL 全员</text>
+        <text class="card-sub" x="368" y="240">Mastra: WORKFLOW_CONTROL_TOPIC | 模块4: NOTIFY run_cancel</text>
+        <text class="card-desc" x="368" y="262">• 无消费组！集群里【每一个】Worker 都会同时收到广播</text>
+        <text class="card-desc" x="368" y="281">• 各 Worker 查本地内存 Map：有的立刻 abort()，没有的直接忽略</text>
+        <text class="card-desc" x="368" y="299" fill="#6d28d9">→ 原因：不知道谁在跑 run-123，必须全员喊话命中内存现场！</text>
+      </g>
+
+      <g id="n_ch3" class="card">
+        <rect class="card-bg" x="354" y="334" width="410" height="116" />
+        <rect x="354" y="334" width="410" height="6" rx="3" fill="#0d9488" />
+        <text class="card-title" x="368" y="361">通道 ③：进度流与终态回传（Stream / Finish）</text>
+        <rect class="badge-sse" x="650" y="348" width="102" height="18" />
+        <text class="badge-sse-txt" x="701" y="361" text-anchor="middle">命中持有 SSE 节点</text>
+        <text class="card-sub" x="368" y="382">Mastra: agent.stream.&lt;id&gt; + finish | 模块4: NOTIFY run_events</text>
+        <text class="card-desc" x="368" y="404">• Worker 吐出步骤进度/终态后，经此通道通知所有订阅 API</text>
+        <text class="card-desc" x="368" y="423">• 无该连接的 API-1 忽略；握着浏览器长连接的 API-2 精准推流</text>
+        <text class="card-desc" x="368" y="441" fill="#0f766e">→ 原因：浏览器 TCP 连接活在特定 API 内存里，不能随便换节点！</text>
+      </g>
+
+      <g id="n_pg" class="card">
+        <rect class="card-bg" x="354" y="464" width="410" height="36" fill="#f8fafc" />
+        <text class="card-title" x="559" y="486" text-anchor="middle" font-size="11" fill="#334155">🗄️ 共享 PostgreSQL（runs / run_owners / run_events 唯一真相源）</text>
+      </g>
+
+      <!-- ZONE 3 WORKERS -->
+      <g id="n_w1" class="card">
+        <rect class="card-bg" x="834" y="54" width="452" height="148" />
+        <rect x="834" y="54" width="452" height="6" rx="3" fill="#dc2626" />
+        <text class="card-title" x="848" y="81">Worker-1（正在执行 run-123 的节点）</text>
+        <rect class="badge-hit" x="1164" y="68" width="110" height="18" />
+        <text class="badge-hit-txt" x="1219" y="81" text-anchor="middle">🎯 绝不能任意！</text>
+        <rect class="mem-box" x="848" y="92" width="424" height="72" />
+        <text class="mem-title" x="860" y="110">🧠 进程内存现场（只有 Worker-1 摸得到！）</text>
+        <text class="mem-text" x="860" y="129">abortControllers.get('run-123') + 进行中的 LLM/工具 Socket</text>
+        <text class="mem-text" x="860" y="149">收到通道 ② 广播 ──▶ 🎯 精准命中！立刻 abort() 掐断执行！</text>
+        <text class="card-desc" x="848" y="187">• 平时执行产生事件 → 写 PG + 发往通道 ③ 回传给 API-2</text>
+      </g>
+
+      <g id="n_w2" class="card">
+        <rect class="card-bg" x="834" y="222" width="452" height="134" />
+        <rect x="834" y="222" width="452" height="6" rx="3" fill="#2563eb" />
+        <text class="card-title" x="848" y="249">Worker-2（Mastra 取消第 1 跳随机抽中的节点）</text>
+        <rect class="badge-any" x="1164" y="236" width="110" height="18" />
+        <text class="badge-any-txt" x="1219" y="249" text-anchor="middle">✅ 任意抽中收尾</text>
+        <text class="card-desc" x="848" y="274">• 从通道 ① 抢到 workflow.cancel（它手里并没在跑 run-123！）</text>
+        <text class="card-desc" x="848" y="294">• 职责 1（第 2 跳）：往通道 ② 广播 WORKFLOW_CONTROL_ABORT</text>
+        <text class="card-desc" x="848" y="314">• 职责 2（无内存依赖）：统一落库终态 canceled + 处理嵌套子工作流</text>
+        <text class="card-desc" x="848" y="336" fill="#64748b">• 自己也收到通道 ② 广播 → 本地无现场 → O(1) 忽略</text>
+      </g>
+
+      <g id="n_w3" class="card">
+        <rect class="card-bg" x="834" y="376" width="452" height="122" />
+        <rect x="834" y="376" width="452" height="6" rx="3" fill="#64748b" />
+        <text class="card-title" x="848" y="403">Worker-3（其他空闲副本节点）</text>
+        <rect class="badge-any" x="1164" y="390" width="110" height="18" />
+        <text class="badge-any-txt" x="1219" y="403" text-anchor="middle">✅ 任意抢新任务</text>
+        <text class="card-desc" x="848" y="428">• 新任务 workflow.start 经通道 ① 可随机分给它执行</text>
+        <text class="card-desc" x="848" y="450">• 收到通道 ② 的 run-123 取消广播 → 本地 Map 无此 runId</text>
+        <text class="card-desc" x="848" y="472" fill="#64748b">• O(1) 直接忽略，零副作用、零额外查询</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="inspector">
+    <div>
+      <div class="ins-head">
+        <span class="ins-badge" id="insBadge">全景视图</span>
+        <span class="ins-title" id="insTitle">一张图分清：任意 1 台（抢单） vs 广播全员（精准命中内存）</span>
+      </div>
+      <div class="ins-desc" id="insDesc">点击上方 5 个场景按钮（或按 ← / → 键），逐条观察同一套集群里 5 种跨节点消息如何流动：凡是不依赖本地内存现场的工作都交给“任意 1 台”；凡是要碰特定进程内存对象（AbortController / SSE Socket）的，必须广播并精准命中。</div>
+    </div>
+    <pre class="ins-rule" id="insRule">// 核心记忆口诀：
+// 1. 派发任务 / 落库收尾 = 无内存现场 ─▶ 竞争抢单（任意 1 台）
+// 2. 掐断运行中 AbortController     ─▶ 全员广播（命中 Worker-1）
+// 3. 推送浏览器 SSE 实时流           ─▶ 广播/订阅（命中 API-2）</pre>
+  </div>
+
+  <script>
+    const scenes = [
+      {
+        badge: '全景视图',
+        badgeCls: '',
+        title: '一张图分清：任意 1 台（抢单） vs 广播全员（精准命中内存）',
+        desc: '点击上方 5 个场景按钮（或按 ← / → 键），逐条观察同一套集群里 5 种跨节点消息如何流动：凡是不依赖本地内存现场的工作都交给“任意 1 台”；凡是要碰特定进程内存对象（AbortController / SSE Socket）的，必须广播并精准命中。',
+        rule: `// 核心记忆口诀：\n// 1. 派发任务 / 落库收尾 = 无内存现场 ─▶ 竞争抢单（任意 1 台）\n// 2. 掐断运行中 AbortController     ─▶ 全员广播（命中 Worker-1）\n// 3. 推送浏览器 SSE 实时流           ─▶ 广播/订阅（命中 API-2）`,
+        overview: true
+      },
+      {
+        badge: '场景 1 / 5 · 派发新任务',
+        badgeCls: '',
+        title: 'API → Worker 派发新任务：API 是任意的，Worker 也是任意 1 台！',
+        desc: '创建新任务没有任何历史内存依赖：LB 把 POST /runs 随机打给 API-1；API-1 写入共享账本并投递到【通道 ① 竞争抢单队列】；队列确保随机只分配给 1 台空闲 Worker（如 Worker-3）领取执行，防止多台重复跑。',
+        rule: `Client ──▶ API-1 (✅任意 API)\n       ──▶ 通道 ① 竞争抢单 (Redis 消费组 / PG SKIP LOCKED)\n       ──▶ Worker-3 (✅任意且唯一 1 台空闲 Worker)`,
+        nodes: { n_client: 'hl-blue', n_api1: 'hl-blue', n_ch1: 'hl-blue', n_w3: 'hl-blue', n_pg: 'hl-blue' },
+        edges: { e_c_a1: 'active active-blue', e_a1_ch1: 'active active-blue', e_ch1_w3: 'active active-blue' },
+        marker: 'url(#arr-blue)'
+      },
+      {
+        badge: '场景 2 / 5 · Mastra 取消第 1 跳',
+        badgeCls: '',
+        title: 'Mastra 取消第 1 跳：接请求的 API 任意，抢到 workflow.cancel 的 Worker 也任意！',
+        desc: '用户发 POST /cancel，LB 随机打给 API-2；API-2 先改 PG 状态，再把 workflow.cancel 发进【通道 ① 消费组】，随机抽中空闲的 Worker-2 当“收尾大管家”。注意：Worker-2 手里并没有在跑 run-123，它只负责无内存依赖的 DB 收尾与转发广播！',
+        rule: `Client ──▶ API-2 (✅任意 API 接请求，先改 PG 状态)\n       ──▶ 通道 ① workflows 消费组\n       ──▶ Worker-2 (✅任意 1 台 Worker 当收尾管家，避免 10 台同时写终态打架)`,
+        nodes: { n_client: 'hl-blue', n_api2: 'hl-blue', n_ch1: 'hl-blue', n_w2: 'hl-blue', n_pg: 'hl-blue' },
+        edges: { e_c_a2: 'active active-blue', e_a2_ch1: 'active active-blue', e_ch1_w2: 'active active-blue' },
+        marker: 'url(#arr-blue)'
+      },
+      {
+        badge: '场景 3 / 5 · Mastra 取消第 2 跳',
+        badgeCls: 'purple',
+        title: 'Mastra 取消第 2 跳：必须从“任意”切到“全员广播”，精准命中 Worker-1 内存现场！',
+        desc: '正在跑 LLM/工具的 AbortController 和 HTTP Socket 只活在 Worker-1 内存里！Worker-2 摸不到它，因此必须往【通道 ② 无消费组广播频道】喊话，全集群 3 个 Worker 全部收到：Worker-1 查本地 Map 精准命中立刻 abort()，Worker-2/3 查不到 O(1) 忽略！',
+        rule: `Worker-2 ──▶ 通道 ② WORKFLOW_CONTROL_TOPIC (全员广播)\n         ├──▶ Worker-1 (🎯 精准命中内存 AbortController，立刻掐断！)\n         ├──▶ Worker-2 (本地无现场 → O(1) 忽略)\n         └──▶ Worker-3 (本地无现场 → O(1) 忽略)`,
+        nodes: { n_w2: 'hl-purple', n_ch2: 'hl-purple', n_w1: 'hl-red', n_w3: 'hl-muted' },
+        edges: { e_w2_ch2: 'active active-purple', e_ch2_w1: 'active active-red', e_ch2_w2: 'active-muted', e_ch2_w3: 'active-muted' },
+        edgeMarkers: { e_w2_ch2: 'url(#arr-purple)', e_ch2_w1: 'url(#arr-red)', e_ch2_w2: 'url(#arr-gray)', e_ch2_w3: 'url(#arr-gray)' }
+      },
+      {
+        badge: '场景 4 / 5 · 对比我们模块 4（一跳直达）',
+        badgeCls: 'amber',
+        title: '我们模块 4 的简化：扁平 Run 无需中间管家，API-2 直接发全员广播一跳直达！',
+        desc: '因为我们的 Agent Run 没有 Mastra 的多层嵌套子工作流，API-2 把 PG 状态改成 cancelling 后，直接发 PG NOTIFY run_cancel 广播给所有 Worker！Worker-1 精准命中本地 activeRuns 立刻 abort() 并自己收尾成 cancelled（若宕机由 5s Reaper 兜底）。',
+        rule: `Client ──▶ API-2 (改 PG 为 cancelling)\n       ──▶ 通道 ② PG NOTIFY run_cancel (直接一跳全员广播！)\n       ├──▶ Worker-1 (🎯 命中 activeRuns → abort() 并收尾 cancelled)\n       └──▶ Worker-2 / Worker-3 (本地无现场 → O(1) 忽略)`,
+        nodes: { n_client: 'hl-amber', n_api2: 'hl-amber', n_ch2: 'hl-amber', n_w1: 'hl-red', n_w2: 'hl-muted', n_w3: 'hl-muted', n_pg: 'hl-amber' },
+        edges: { e_c_a2: 'active active-amber', e_a2_ch2: 'active active-amber', e_ch2_w1: 'active active-red', e_ch2_w2: 'active-muted', e_ch2_w3: 'active-muted' },
+        edgeMarkers: { e_c_a2: 'url(#arr-amber)', e_a2_ch2: 'url(#arr-amber)', e_ch2_w1: 'url(#arr-red)', e_ch2_w2: 'url(#arr-gray)', e_ch2_w3: 'url(#arr-gray)' }
+      },
+      {
+        badge: '场景 5 / 5 · Worker → API 推 SSE',
+        badgeCls: 'teal',
+        title: 'Worker → API 进度与终态回传：绝不能任意！必须命中握着 SSE 长连接的 API-2！',
+        desc: '浏览器的 SSE TCP 长连接只存在 API-2 进程内存里。Worker-1 写完 PG 后发事件到【通道 ③】：没有该连接的 API-1 查本地 subscribers 没找到直接忽略；持有连接的 API-2 精准命中，启动单游标排空泵按 seq 顺序推给浏览器！',
+        rule: `Worker-1 (写 PG + 通知) ──▶ 通道 ③ (agent.stream / NOTIFY run_events)\n                        ├──▶ API-1 (内存无 SSE 连接 → O(1) 忽略)\n                        └──▶ API-2 (🎯 命中内存 SSE res ──▶ 推给 Browser！)`,
+        nodes: { n_w1: 'hl-teal', n_ch3: 'hl-teal', n_api2: 'hl-teal', n_client: 'hl-teal', n_api1: 'hl-muted', n_pg: 'hl-teal' },
+        edges: { e_w1_ch3: 'active active-teal', e_ch3_a2: 'active active-teal', e_a2_c: 'active active-teal', e_ch3_a1: 'active-muted' },
+        edgeMarkers: { e_w1_ch3: 'url(#arr-teal)', e_ch3_a2: 'url(#arr-teal)', e_a2_c: 'url(#arr-teal)', e_ch3_a1: 'url(#arr-gray)' }
+      }
+    ];
+
+    let cur = 0;
+    const tabs = [...document.querySelectorAll('.tab-btn')];
+    const allCards = [...document.querySelectorAll('.card')];
+    const allEdges = [...document.querySelectorAll('.edge')];
+    const insBadge = document.getElementById('insBadge');
+    const insTitle = document.getElementById('insTitle');
+    const insDesc = document.getElementById('insDesc');
+    const insRule = document.getElementById('insRule');
+
+    function render(idx) {
+      cur = idx;
+      const sc = scenes[idx];
+      tabs.forEach((b, i) => b.classList.toggle('active', i === idx));
+
+      insBadge.textContent = sc.badge;
+      insBadge.className = 'ins-badge' + (sc.badgeCls ? ' ' + sc.badgeCls : '');
+      insTitle.textContent = sc.title;
+      insDesc.textContent = sc.desc;
+      insRule.textContent = sc.rule;
+
+      if (sc.overview) {
+        allCards.forEach(c => { c.className.baseVal = 'card'; });
+        allEdges.forEach(e => {
+          e.className.baseVal = 'edge';
+          e.setAttribute('marker-end', 'url(#arr-gray)');
+        });
+        return;
+      }
+
+      allCards.forEach(c => {
+        const cls = sc.nodes[c.id];
+        c.className.baseVal = cls ? `card ${cls}` : 'card dim';
+      });
+
+      allEdges.forEach(e => {
+        const cls = sc.edges[e.id];
+        if (cls) {
+          e.className.baseVal = `edge ${cls}`;
+          const m = (sc.edgeMarkers && sc.edgeMarkers[e.id]) || sc.marker || 'url(#arr-gray)';
+          e.setAttribute('marker-end', m);
+        } else {
+          e.className.baseVal = 'edge dim';
+          e.setAttribute('marker-end', 'url(#arr-gray)');
+        }
+      });
+    }
+
+    tabs.forEach(btn => {
+      btn.addEventListener('click', () => render(Number(btn.dataset.scene)));
+    });
+
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight') render((cur + 1) % scenes.length);
+      else if (e.key === 'ArrowLeft') render((cur - 1 + scenes.length) % scenes.length);
+      else if (e.key === 'Escape') render(0);
+    });
+
+    render(0);
+  </script>
+</body>
+</html>

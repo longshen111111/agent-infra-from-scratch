@@ -1,0 +1,672 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 4：Mastra 分布式租约、栅栏写保护与跨节点取消核心源码 SVG 流程图</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --border: #e2e8f0;
+      --text: #0f172a;
+      --muted: #475569;
+      --blue: #2563eb;
+      --teal: #0d9488;
+      --purple: #7c3aed;
+      --amber: #d97706;
+      --red: #dc2626;
+      --green: #16a34a;
+      --indigo: #4f46e5;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 12px 16px 14px;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      overflow: hidden;
+    }
+
+    .topbar {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .title-block h1 {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text);
+    }
+
+    .title-block p {
+      font-size: 12px;
+      color: var(--muted);
+      margin-top: 2px;
+    }
+
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .status-pill {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--blue);
+      background: #eff6ff;
+      border: 1px solid #bfdbfe;
+      padding: 4px 10px;
+      border-radius: 999px;
+      margin-right: 4px;
+    }
+
+    .btn {
+      border: 1px solid #cbd5e1;
+      background: #fff;
+      color: var(--text);
+      padding: 5px 11px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+
+    .btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .btn.primary:hover { background: #1d4ed8; }
+
+    .canvas-card {
+      flex: 1;
+      min-height: 0;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+
+    svg#flow {
+      width: 100%;
+      height: 100%;
+      max-height: 100%;
+      display: block;
+    }
+
+    .zone-rect {
+      fill: #f8fafc;
+      stroke: #cbd5e1;
+      stroke-width: 1.5;
+      stroke-dasharray: 6 5;
+      rx: 14;
+    }
+
+    .zone-title {
+      font-size: 12px;
+      font-weight: 700;
+      fill: #334155;
+      letter-spacing: 0.3px;
+    }
+
+    .node-group {
+      cursor: pointer;
+      transition: opacity 0.2s ease, filter 0.2s ease;
+    }
+
+    .node-group.dim { opacity: 0.3; }
+
+    .node-group.active .node-bg {
+      stroke: var(--blue);
+      stroke-width: 2.6;
+      filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.22));
+    }
+
+    .node-group.active .diamond-shape {
+      stroke: var(--blue);
+      stroke-width: 2.8;
+      filter: drop-shadow(0 6px 14px rgba(37, 99, 235, 0.24));
+    }
+
+    .node-bg {
+      fill: #ffffff;
+      stroke: #cbd5e1;
+      stroke-width: 1.4;
+      rx: 10;
+    }
+
+    .node-title { font-size: 13px; font-weight: 700; fill: #0f172a; }
+    .node-file { font-size: 10px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .node-desc { font-size: 11.4px; fill: #475569; }
+    .node-warn { font-size: 11px; font-weight: 600; fill: #b91c1c; }
+
+    .note-box { fill: #fefce8; stroke: #fde047; stroke-width: 1.2; rx: 9; }
+    .note-box-red { fill: #fef2f2; stroke: #fecaca; stroke-width: 1.2; rx: 9; }
+    .note-box-blue { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1.2; rx: 9; }
+    .note-title { font-size: 11.5px; font-weight: 700; fill: #1e293b; }
+    .note-text { font-size: 11px; fill: #475569; }
+
+    .diamond-shape {
+      fill: #fffbeb;
+      stroke: #d97706;
+      stroke-width: 1.8;
+    }
+
+    .edge {
+      fill: none;
+      stroke: #94a3b8;
+      stroke-width: 1.8;
+      stroke-dasharray: 5 4;
+      transition: stroke 0.2s, stroke-width 0.2s, opacity 0.2s;
+    }
+
+    .edge.dim { opacity: 0.22; }
+
+    .edge.active {
+      stroke: var(--blue);
+      stroke-width: 2.5;
+      stroke-dasharray: 7 4;
+      animation: flowDash 0.8s linear infinite;
+    }
+
+    @keyframes flowDash {
+      to { stroke-dashoffset: -22; }
+    }
+
+    .edge-pill-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 9; }
+    .edge-pill-text { font-size: 10.5px; font-weight: 700; fill: #334155; }
+
+    .inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px 16px;
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 14px;
+      align-items: center;
+      flex-shrink: 0;
+      min-height: 100px;
+    }
+
+    .ins-head {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 4px;
+      flex-wrap: wrap;
+    }
+
+    .ins-badge {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: #eff6ff;
+      color: var(--blue);
+      border: 1px solid #bfdbfe;
+    }
+
+    .ins-badge.warn {
+      background: #fef2f2;
+      color: var(--red);
+      border-color: #fecaca;
+    }
+
+    .ins-title { font-size: 14px; font-weight: 700; color: var(--text); }
+    .ins-file { font-size: 11.5px; color: #0d9488; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ins-desc { font-size: 12.3px; color: var(--muted); line-height: 1.5; margin-top: 3px; }
+
+    .ins-code {
+      background: #0f172a;
+      color: #e2e8f0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.2px;
+      line-height: 1.45;
+      padding: 9px 12px;
+      border-radius: 8px;
+      white-space: pre-wrap;
+      overflow: hidden;
+    }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-block">
+      <h1>模块 4 · Mastra 分布式租约、栅栏写保护与跨节点取消核心源码流程图</h1>
+      <p>点击任意节点或按键盘 ← / → 逐步高亮链路 · <a href="/module-04-routing-patterns.html" style="color:#2563eb;font-weight:600;text-decoration:none;">⇄ 查看跨节点路由模式图</a></p>
+    </div>
+    <div class="controls">
+      <span class="status-pill" id="stepCounter">全景模式 (0 / 10)</span>
+      <button class="btn" id="btnPrev">← 上一步</button>
+      <button class="btn primary" id="btnNext">下一步 →</button>
+      <button class="btn" id="btnAll">全景</button>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="flow" viewBox="0 0 1320 620" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#94a3b8" />
+        </marker>
+        <marker id="arrowActive" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#2563eb" />
+        </marker>
+      </defs>
+
+      <!-- ZONES -->
+      <rect class="zone-rect" x="18" y="16" width="388" height="588" />
+      <text class="zone-title" x="34" y="38">ZONE 1 · 总线解耦、事件驱动与跨节点取消 (events / evented)</text>
+
+      <rect class="zone-rect" x="426" y="16" width="432" height="588" />
+      <text class="zone-title" x="442" y="38">ZONE 2 · 运行时心跳、所有权守护与脑裂熔断 (durable agent)</text>
+
+      <rect class="zone-rect" x="878" y="16" width="424" height="588" />
+      <text class="zone-title" x="894" y="38">ZONE 3 · PG 权威时钟、租约表与 FOR SHARE 栅栏 (stores/pg)</text>
+
+      <!-- EDGES -->
+      <!-- Zone 1 vertical -->
+      <path id="e1" class="edge" d="M 212 166 L 212 206" marker-end="url(#arrow)" />
+      <path id="e2" class="edge" d="M 212 322 L 212 364" marker-end="url(#arrow)" />
+      <!-- Zone 1 -> Zone 2 -->
+      <path id="e3" class="edge" d="M 388 264 L 416 264 L 416 110 L 446 110" marker-end="url(#arrow)" />
+      <!-- Zone 2 top -> diamond -->
+      <path id="e4" class="edge" d="M 642 164 L 642 198" marker-end="url(#arrow)" />
+      <!-- Diamond left -> Abort -->
+      <path id="e5" class="edge" d="M 522 254 L 496 254 L 496 360" marker-end="url(#arrow)" />
+      <!-- Diamond right -> Fenced Write -->
+      <path id="e6" class="edge" d="M 762 254 L 788 254 L 788 360" marker-end="url(#arrow)" />
+      <!-- Zone 2 -> Zone 3 (Claim/Renew) -->
+      <path id="e7" class="edge" d="M 838 110 L 868 110 L 868 256 L 898 256" marker-end="url(#arrow)" />
+      <!-- Zone 2 -> Zone 3 (Fenced Write -> assertRunFence) -->
+      <path id="e8" class="edge" d="M 840 442 L 898 442" marker-end="url(#arrow)" />
+      <!-- Zone 3 vertical -->
+      <path id="e9" class="edge" d="M 1090 172 L 1090 208" marker-end="url(#arrow)" />
+      <path id="e10" class="edge" d="M 1090 344 L 1090 380" marker-end="url(#arrow)" />
+
+      <!-- Edge pills -->
+      <g>
+        <rect class="edge-pill-bg" x="442" y="314" width="108" height="20" />
+        <text class="edge-pill-text" x="496" y="328" text-anchor="middle" fill="#dc2626">否 / 失租或超时</text>
+      </g>
+      <g>
+        <rect class="edge-pill-bg" x="734" y="314" width="108" height="20" />
+        <text class="edge-pill-text" x="788" y="328" text-anchor="middle" fill="#16a34a">是 / 仍持代际</text>
+      </g>
+      <g>
+        <rect class="edge-pill-bg" x="845" y="416" width="48" height="20" />
+        <text class="edge-pill-text" x="869" y="430" text-anchor="middle" fill="#2563eb">带栅栏</text>
+      </g>
+
+      <!-- ZONE 1 NODES -->
+      <!-- Node 1 -->
+      <g class="node-group" data-step="1">
+        <rect class="node-bg" x="36" y="56" width="352" height="110" />
+        <rect x="36" y="56" width="352" height="6" rx="3" fill="#2563eb" />
+        <text class="node-title" x="50" y="83">1. PubSub 与 LeaseProvider 双契约分离</text>
+        <text class="node-file" x="50" y="102">packages/core/src/events/pubsub.ts:19-356</text>
+        <text class="node-desc" x="50" y="124">• PubSub 管消息派发 (pull/push)，LeaseProvider 管租约</text>
+        <text class="node-desc" x="50" y="143">• 单机无锁后端自动回退 NoopLeaseProvider (always-win)</text>
+        <text class="node-desc" x="50" y="159">• 契约要求：Broker 失联重投阈值 ≥ 30s (步骤围栏期)</text>
+      </g>
+
+      <!-- Node 2 -->
+      <g class="node-group" data-step="2">
+        <rect class="node-bg" x="36" y="206" width="352" height="116" />
+        <rect x="36" y="206" width="352" height="6" rx="3" fill="#0d9488" />
+        <text class="node-title" x="50" y="233">2. EventedExecutionEngine 订阅先行</text>
+        <text class="node-file" x="50" y="252">workflows/evented/execution-engine.ts:184-262</text>
+        <text class="node-desc" x="50" y="274">• 先 subscribe('workflows-finish', startFrom: 'latest')</text>
+        <text class="node-desc" x="50" y="293">• 再 publish('workflows') 派发执行，杜绝先发后订漏事件</text>
+        <text class="node-desc" x="50" y="312">• 注册 watchExecutionLoss() + isForeignExecution() 过滤</text>
+      </g>
+
+      <!-- Node 3 -->
+      <g class="node-group" data-step="3">
+        <rect class="node-bg" x="36" y="364" width="352" height="126" />
+        <rect x="36" y="364" width="352" height="6" rx="3" fill="#7c3aed" />
+        <text class="node-title" x="50" y="391">3. 跨节点取消广播 + DB 状态兜底</text>
+        <text class="node-file" x="50" y="410">workflow-event-processor/index.ts:512-575</text>
+        <text class="node-desc" x="50" y="432">• workflow.cancel 仅到 1 个节点，由它向控制频道广播</text>
+        <text class="node-desc" x="50" y="451">• 全节点监听 WORKFLOW_CONTROL_TOPIC → 本地 abort()</text>
+        <text class="node-desc" x="50" y="470">• 订阅未就绪/竞态窗口 → abortRunsCanceledInStorage() 回查</text>
+      </g>
+
+      <!-- Zone 1 Note -->
+      <rect class="note-box" x="36" y="512" width="352" height="74" />
+      <text class="note-title" x="50" y="534">⚠️ 架构差异：Mastra 不把 PG 当主任务队列</text>
+      <text class="note-text" x="50" y="554">Mastra 任务派发交给外部 Broker (Redis/SQS/UnixSocket)；</text>
+      <text class="note-text" x="50" y="572">PG 的 SKIP LOCKED 仅用于清理过期记录 (#pruneRunsBatch)。</text>
+
+      <!-- ZONE 2 NODES -->
+      <!-- Node 4 -->
+      <g class="node-group" data-step="4">
+        <rect class="node-bg" x="446" y="56" width="392" height="108" />
+        <rect x="446" y="56" width="392" height="6" rx="3" fill="#4f46e5" />
+        <text class="node-title" x="460" y="83">4. DurableExecutionClaim 与 TTL/3 续约</text>
+        <text class="node-file" x="460" y="102">packages/core/src/agent/durable/execution-fence.ts:44-203</text>
+        <text class="node-desc" x="460" y="124">• Claim 携带 { executionId, generation } 穿透上下文</text>
+        <text class="node-desc" x="460" y="143">• 心跳按 TTL/3 周期续期，并设时钟偏移缓冲与宽限期</text>
+      </g>
+
+      <!-- Node 5 (Diamond) -->
+      <g class="node-group" data-step="5">
+        <polygon class="diamond-shape" points="642,198 762,254 642,310 522,254" />
+        <text class="node-title" x="642" y="248" text-anchor="middle" font-size="12.5">5. 续约 / 边界检查</text>
+        <text class="node-desc" x="642" y="268" text-anchor="middle">当前代际仍合法？</text>
+      </g>
+
+      <!-- Node 6 -->
+      <g class="node-group" data-step="6">
+        <rect class="node-bg" x="444" y="360" width="186" height="134" />
+        <rect x="444" y="360" width="186" height="6" rx="3" fill="#dc2626" />
+        <text class="node-title" x="456" y="387">6. 脑裂熔断与静默自杀</text>
+        <text class="node-file" x="456" y="405">execution-ownership-guard.ts</text>
+        <text class="node-desc" x="456" y="427">• #lose() 触发 AbortSignal</text>
+        <text class="node-desc" x="456" y="446">• 抛 DurableExecutionFence</text>
+        <text class="node-desc" x="456" y="465">• 停止写库，绝不覆盖终态</text>
+        <text class="node-warn" x="456" y="484">✗ 严禁标记 Run failed</text>
+      </g>
+
+      <!-- Node 7 -->
+      <g class="node-group" data-step="7">
+        <rect class="node-bg" x="654" y="360" width="186" height="134" />
+        <rect x="654" y="360" width="186" height="6" rx="3" fill="#16a34a" />
+        <text class="node-title" x="666" y="387">7. 携带 Fence 推进落盘</text>
+        <text class="node-file" x="666" y="405">run-fence-scope.ts + pg</text>
+        <text class="node-desc" x="666" y="427">• 每次写快照/Header/内存</text>
+        <text class="node-desc" x="666" y="446">• 自动附带当前 RunFence</text>
+        <text class="node-desc" x="666" y="465">• 彻底关闭 TOCTOU 窗口</text>
+        <text class="node-desc" x="666" y="484" fill="#15803d">✓ 由存储层最终把关</text>
+      </g>
+
+      <!-- Zone 2 Note -->
+      <rect class="note-box-red" x="444" y="512" width="396" height="74" />
+      <text class="note-title" x="458" y="534">🔴 关键护栏：DurableExecutionFenceError 不可重试</text>
+      <text class="note-text" x="458" y="554">继承自 MastraNonRetryableError，让上层引擎直接停止僵尸执行，</text>
+      <text class="note-text" x="458" y="572">避免已经失租的旧 Worker 在本地原地反复重试干扰继任者。</text>
+
+      <!-- ZONE 3 NODES -->
+      <!-- Node 8 -->
+      <g class="node-group" data-step="8">
+        <rect class="node-bg" x="898" y="56" width="384" height="116" />
+        <rect x="898" y="56" width="384" height="6" rx="3" fill="#0d9488" />
+        <text class="node-title" x="912" y="83">8. 权威实时时钟 DB_NOW_MS</text>
+        <text class="node-file" x="912" y="102">stores/pg/src/storage/db/run-fencing.ts:8-13</text>
+        <text class="node-desc" x="912" y="124">• 用 clock_timestamp() 取代事务起始冻结的 NOW()</text>
+        <text class="node-desc" x="912" y="143">• 即使语句等待行锁数秒，仍按真正执行瞬间判定租约过期</text>
+        <text class="node-desc" x="912" y="162">• 强制走主库读写 (绝不读从库，防复制延迟导致双主)</text>
+      </g>
+
+      <!-- Node 9 -->
+      <g class="node-group" data-step="9">
+        <rect class="node-bg" x="898" y="208" width="384" height="136" />
+        <rect x="898" y="208" width="384" height="6" rx="3" fill="#2563eb" />
+        <text class="node-title" x="912" y="235">9. 独立租约表：Claim / Renew / Release</text>
+        <text class="node-file" x="912" y="254">stores/pg/.../workflows/index.ts:1291-1367</text>
+        <text class="node-desc" x="912" y="276">• claimRunOwnership: FOR UPDATE 锁行 + generation + 1</text>
+        <text class="node-desc" x="912" y="295">• 首次插入以 DB_NOW_MS 播种 generation (防表被清理回绕)</text>
+        <text class="node-desc" x="912" y="314">• renew: WHERE runId=$1 AND generation=$2 AND ownerId=$3</text>
+        <text class="node-desc" x="912" y="333">• release: 同条件将 leaseExpiresAt 置 NULL 优雅放权</text>
+      </g>
+
+      <!-- Node 10 -->
+      <g class="node-group" data-step="10">
+        <rect class="node-bg" x="898" y="380" width="384" height="124" />
+        <rect x="898" y="380" width="384" height="6" rx="3" fill="#d97706" />
+        <text class="node-title" x="912" y="407">10. 事务内栅栏校验 assertRunFence (FOR SHARE)</text>
+        <text class="node-file" x="912" y="426">stores/pg/src/storage/db/run-fencing.ts:21-54</text>
+        <text class="node-desc" x="912" y="448">• 写 runs/entries 前先对 run_owners 行加 FOR SHARE</text>
+        <text class="node-desc" x="912" y="467">• 阻塞并发 claim (FOR UPDATE)，同时允许同代并发子写</text>
+        <text class="node-desc" x="912" y="486">• 校验 generation &amp; ownerId 不符 → 抛 RunFenceConflictError</text>
+      </g>
+
+      <!-- Zone 3 Note -->
+      <rect class="note-box-blue" x="898" y="520" width="384" height="66" />
+      <text class="note-title" x="912" y="541">💡 建模对比：独立租约表 vs 我们合并到 runs 表</text>
+      <text class="note-text" x="912" y="560">Mastra 独立拆表 → 全程 FOR SHARE 零死锁风险；</text>
+      <text class="note-text" x="912" y="576">我们合表省 Join → 改 runs 用 FOR UPDATE，纯写子表用 FOR SHARE。</text>
+    </svg>
+  </div>
+
+  <div class="inspector">
+    <div>
+      <div class="ins-head">
+        <span class="ins-badge" id="insBadge">全景视图</span>
+        <span class="ins-title" id="insTitle">Mastra 分布式租约、栅栏写保护与跨节点取消核心链路</span>
+      </div>
+      <div class="ins-file" id="insFile">packages/core/src/{events,workflows/evented,agent/durable} + stores/pg/src/storage</div>
+      <div class="ins-desc" id="insDesc">点击任意节点或按键盘 ← / → 键逐步跟踪：从 PubSub 与 LeaseProvider 抽象解耦、跨节点取消广播、运行时 TTL/3 续约与脑裂熔断，到 PostgreSQL clock_timestamp() 单一时钟、独立租约表与 FOR SHARE 事务栅栏。</div>
+    </div>
+    <pre class="ins-code" id="insCode">// 核心概念映射速览：
+// 1. PubSub + LeaseProvider     -> 我们的 ClusterEventBus + 双模式接线
+// 2. WORKFLOW_CONTROL_TOPIC     -> 我们的 run_cancel 频道 + DB 状态兜底
+// 3. DurableExecutionFenceError -> 我们的 LeaseLostError (静默中止不标 failed)
+// 4. PG clock_timestamp + Fence -> 我们的权威时钟 + generation/fencing_token</pre>
+  </div>
+
+  <script>
+    const steps = [
+      {
+        id: '1',
+        badge: 'Step 1 / 10 · 双契约分离',
+        title: 'PubSub（消息派发）与 LeaseProvider（分布式租约）解耦',
+        file: 'packages/core/src/events/pubsub.ts:19-356',
+        desc: 'Mastra 明确指出“事件分发”和“分布式排他租约”是两件正交的事：并非所有 MQ/PubSub 都能做分布式锁。能提供锁的后端实现 LeaseProvider；不能的自动回退到 NoopLeaseProvider，无缝保留单机行为。',
+        code: `export abstract class PubSub {\n  abstract publish(topic, event, options?): Promise<void>;\n  abstract subscribe(topic, cb, options?): Promise<void>;\n}\nexport interface LeaseProvider {\n  acquireLease(key, owner, ttlMs): Promise<{ acquired; owner? }>;\n  renewLease(key, owner, ttlMs): Promise<boolean>;\n  transferLease(key, from, to, ttlMs): Promise<boolean>;\n}`,
+        edges: ['e1']
+      },
+      {
+        id: '2',
+        badge: 'Step 2 / 10 · 订阅先行',
+        title: 'EventedExecutionEngine：先订阅终态频道，再发启动消息',
+        file: 'packages/core/src/workflows/evented/execution-engine.ts:184-262',
+        desc: '防止竞态丢结果的经典模式：必须先 await pubsub.subscribe("workflows-finish", cb, { startFrom: "latest" })，再 publish("workflows")。同时通过 isForeignExecution 和 watchExecutionLoss 拒绝失租旧执行或异代结果的干扰。',
+        code: `// CRITICAL: Must subscribe BEFORE publishing events to avoid race\nawait pubsub.subscribe('workflows-finish', finishCb, { startFrom: 'latest' });\nconst stopWatchingLoss = watchExecutionLoss?.(ctx, runId, err => {\n  void pubsub.unsubscribe('workflows-finish', finishCb).finally(() => reject(err));\n});\nawait pubsub.publish('workflows', { type: 'workflow.start', runId, ... });`,
+        edges: ['e1', 'e2', 'e3']
+      },
+      {
+        id: '3',
+        badge: 'Step 3 / 10 · 跨节点取消',
+        title: 'WORKFLOW_CONTROL_TOPIC 全集群广播 + DB 状态兜底',
+        file: 'packages/core/src/workflows/evented/workflow-event-processor/index.ts:512-575, 1060-1102',
+        desc: '消费组里的 workflow.cancel 只会投递给 1 个节点，正在执行该 Run 的步骤可能在别的 Worker 上！所以收到取消的节点必须向无分组广播频道发布 WORKFLOW_CONTROL_ABORT；若订阅尚未就绪则走 abortRunsCanceledInStorage() 回查数据库。',
+        code: `// 1. 广播给所有副本节点，精准匹配 generation 后 abort 本地控制器\nawait this.mastra.pubsub.publish(WORKFLOW_CONTROL_TOPIC, {\n  type: WORKFLOW_CONTROL_ABORT, runId,\n  data: generation === undefined ? {} : { generation },\n});\n// 2. 若订阅建立前存在时间窗，回查存储兜底：\nif (states[i]?.status === 'canceled') this.abortRunFromControl(runId, gen);`,
+        edges: ['e2']
+      },
+      {
+        id: '4',
+        badge: 'Step 4 / 10 · 租约上下文与续约',
+        title: 'DurableExecutionClaim 与 TTL/3 周期心跳',
+        file: 'packages/core/src/agent/durable/execution-fence.ts:44-57, 192-203',
+        desc: '每一次驱动执行都持有 { executionId, generation }，通过 RequestContext 穿透到每一步。心跳按 TTL / 3 周期续约，并且额外考虑了时钟偏移缓冲 STORE_CLOCK_SKEW_MS 和在途续约宽限期。',
+        code: `export const EXECUTION_LEASE_TTL_MS = AGENT_LEASE_TTL_MS;\nexport const EXECUTION_LEASE_RENEW_INTERVAL_MS = AGENT_LEASE_RENEW_INTERVAL_MS;\nexport interface DurableExecutionClaim {\n  executionId: string;\n  generation?: number;   // 对应我们的 fencing_token\n  memoryFenced?: boolean;\n}`,
+        edges: ['e3', 'e4', 'e7']
+      },
+      {
+        id: '5',
+        badge: 'Step 5 / 10 · 所有权判定',
+        title: '决策点：心跳续约与步骤边界检查是否仍持有合法代际？',
+        file: 'packages/core/src/agent/durable/execution-ownership-guard.ts:40-108',
+        desc: '在每个步骤边界以及后台心跳轮询中持续核验当前执行是否仍握有最新 generation：若成功则重置本地死线并允许带栅栏落盘；若失败或超出 TTL 死线，立即触发熔断。',
+        code: `// ExecutionOwnershipGuard 定时观察 + 步骤边界强检查\nawait this.#bounded(this.#observe());\nthis.throwIfLost();\nif (this.#remote) this.#armDeadline(); // 校验通过，重置本地超时死线`,
+        edges: ['e4', 'e5', 'e6']
+      },
+      {
+        id: '6',
+        badge: 'Step 6 / 10 · 脑裂自杀护栏',
+        title: 'ExecutionOwnershipGuard 熔断与 DurableExecutionFenceError',
+        file: 'packages/core/src/agent/durable/execution-ownership-guard.ts:52-65 + execution-fence.ts:77-104',
+        warn: true,
+        desc: '一旦失租（被新 Worker 接管或心跳超时无法证明存活），立刻 abort 本地 AbortController 并抛出不可重试的 DurableExecutionFenceError，静默退出且严禁写库或覆盖终态为 failed。',
+        code: `#lose(error: DurableExecutionFenceError): void {\n  if (this.#disposed || this.isLost()) return;\n  this.#controller.abort(error); // 级联中断正在执行的步骤/LLM调用\n  this.#stopTimers();\n}\n// 错误信息："lost its execution lease ... stopped without writing."`,
+        edges: ['e5']
+      },
+      {
+        id: '7',
+        badge: 'Step 7 / 10 · 透传栅栏',
+        title: '携带 RunFence 推进每一步存储写入（关闭 TOCTOU 窗口）',
+        file: 'packages/core/src/agent/durable/execution-fence.ts:14-18',
+        desc: '光靠内存检查不够——检查通过到真正写库之间有毫秒级 TOCTOU 缝隙！因此必须把当前 { runId, generation, ownerId } 透传进每一次 PG 写事务，由数据库锁与栅栏做最终裁决。',
+        code: `// 注释直击痛点：\n// "Writes that carry the claim's fence are rejected by storage once\n//  a newer claim exists, which closes the gap between a check and\n//  the write it guards."`,
+        edges: ['e6', 'e8']
+      },
+      {
+        id: '8',
+        badge: 'Step 8 / 10 · PG 权威实时时钟',
+        title: 'DB_NOW_MS = clock_timestamp()（比 NOW() 更精准）',
+        file: 'stores/pg/src/storage/db/run-fencing.ts:8-13',
+        desc: '生产级细节：PostgreSQL 的 NOW() 冻结在事务开始时刻；若语句在等待行锁时卡了几秒，用 NOW() 算租约就会失真！Mastra 特意用 clock_timestamp() 获取语句真正执行那一毫秒的实时数据库时钟，且所有所有权读写强制走主库。',
+        code: `/** clock_timestamp() rather than now(): a statement can wait on a\n *  row lock, and lease math must use the time it actually runs. */\nexport const DB_NOW_MS =\n  \`(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint\`;`,
+        edges: ['e9']
+      },
+      {
+        id: '9',
+        badge: 'Step 9 / 10 · 独立租约表 SQL',
+        title: 'claimRunOwnership / renewRunOwnership / releaseRunOwnership',
+        file: 'stores/pg/src/storage/domains/workflows/index.ts:1291-1367',
+        desc: '抢占：事务内先 SELECT ... FOR UPDATE 锁行，再用 UPDATE SET generation = generation + 1 WHERE leaseExpiresAt IS NULL OR leaseExpiresAt <= DB_NOW_MS。首抢以 DB_NOW_MS 播种 generation，防止旧行被 prune 后代际回绕！',
+        code: `UPDATE mastra_workflow_run_owners\nSET generation = generation + 1, "ownerId" = $2,\n    "leaseExpiresAt" = DB_NOW_MS + $3, "updatedAt" = DB_NOW_MS\nWHERE "runId" = $1\n  AND ($4::bigint IS NULL OR generation = $4)\n  AND ($5::boolean OR "leaseExpiresAt" IS NULL OR "leaseExpiresAt" <= DB_NOW_MS)\nRETURNING generation, "ownerId", "leaseExpiresAt", DB_NOW_MS AS "nowMs"`,
+        edges: ['e7', 'e9', 'e10']
+      },
+      {
+        id: '10',
+        badge: 'Step 10 / 10 · FOR SHARE 写栅栏',
+        title: 'assertRunFence (FOR SHARE) + withRunFence 事务原子拦截',
+        file: 'stores/pg/src/storage/db/run-fencing.ts:21-54',
+        desc: '在写 runs/entries/memory 的同一事务开头，对独立 run_owners 表执行 SELECT ... FOR SHARE 并核对 generation & ownerId：既阻塞新 Worker 的 FOR UPDATE 抢占，又允许当前代际的多个子写并发执行且绝无锁升级死锁！',
+        code: `export async function assertRunFence(t, claimsTable, fence, op) {\n  const row = await t.oneOrNone(\n    \`SELECT generation, "ownerId" FROM \${claimsTable}\n     WHERE "runId" = $1 FOR SHARE\`, [fence.runId]\n  );\n  if (!matchesRunFence(current, fence)) {\n    throw new RunFenceConflictError(fence, op);\n  }\n}`,
+        edges: ['e8', 'e10']
+      }
+    ];
+
+    const stepOrder = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '10'];
+    let currentIndex = -1;
+
+    const nodes = [...document.querySelectorAll('.node-group')].filter(g => stepOrder.includes(g.dataset.step));
+    const edges = [...document.querySelectorAll('.edge')];
+    const counterEl = document.getElementById('stepCounter');
+    const insBadge = document.getElementById('insBadge');
+    const insTitle = document.getElementById('insTitle');
+    const insFile = document.getElementById('insFile');
+    const insDesc = document.getElementById('insDesc');
+    const insCode = document.getElementById('insCode');
+
+    const defaultInfo = {
+      badge: '全景视图',
+      title: 'Mastra 分布式租约、栅栏写保护与跨节点取消核心链路',
+      file: 'packages/core/src/{events,workflows/evented,agent/durable} + stores/pg/src/storage',
+      desc: '点击任意节点或按键盘 ← / → 键逐步跟踪：从 PubSub 与 LeaseProvider 抽象解耦、跨节点取消广播、运行时 TTL/3 续约与脑裂熔断，到 PostgreSQL clock_timestamp() 单一时钟、独立租约表与 FOR SHARE 事务栅栏。',
+      code: `// 核心概念映射速览：\n// 1. PubSub + LeaseProvider     -> 我们的 ClusterEventBus + 双模式接线\n// 2. WORKFLOW_CONTROL_TOPIC     -> 我们的 run_cancel 频道 + DB 状态兜底\n// 3. DurableExecutionFenceError -> 我们的 LeaseLostError (静默中止不标 failed)\n// 4. PG clock_timestamp + Fence -> 我们的权威时钟 + generation/fencing_token`,
+      warn: false
+    };
+
+    function applyState() {
+      if (currentIndex < 0) {
+        counterEl.textContent = `全景模式 (0 / ${stepOrder.length})`;
+        nodes.forEach(n => n.classList.remove('active', 'dim'));
+        edges.forEach(e => {
+          e.classList.remove('active', 'dim');
+          e.setAttribute('marker-end', 'url(#arrow)');
+        });
+        insBadge.textContent = defaultInfo.badge;
+        insBadge.className = 'ins-badge';
+        insTitle.textContent = defaultInfo.title;
+        insFile.textContent = defaultInfo.file;
+        insDesc.textContent = defaultInfo.desc;
+        insCode.textContent = defaultInfo.code;
+        return;
+      }
+
+      const stepId = stepOrder[currentIndex];
+      const info = steps.find(s => s.id === stepId);
+      counterEl.textContent = `步骤 ${currentIndex + 1} / ${stepOrder.length}`;
+
+      nodes.forEach(n => {
+        if (n.dataset.step === stepId) {
+          n.classList.add('active');
+          n.classList.remove('dim');
+        } else {
+          n.classList.remove('active');
+          n.classList.add('dim');
+        }
+      });
+
+      edges.forEach(e => {
+        if (info.edges.includes(e.id)) {
+          e.classList.add('active');
+          e.classList.remove('dim');
+          e.setAttribute('marker-end', 'url(#arrowActive)');
+        } else {
+          e.classList.remove('active');
+          e.classList.add('dim');
+          e.setAttribute('marker-end', 'url(#arrow)');
+        }
+      });
+
+      insBadge.textContent = info.badge;
+      insBadge.className = info.warn ? 'ins-badge warn' : 'ins-badge';
+      insTitle.textContent = info.title;
+      insFile.textContent = info.file;
+      insDesc.textContent = info.desc;
+      insCode.textContent = info.code;
+    }
+
+    nodes.forEach(n => {
+      n.addEventListener('click', () => {
+        currentIndex = stepOrder.indexOf(n.dataset.step);
+        applyState();
+      });
+    });
+
+    document.getElementById('btnPrev').addEventListener('click', () => {
+      currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1;
+      applyState();
+    });
+
+    document.getElementById('btnNext').addEventListener('click', () => {
+      currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1;
+      applyState();
+    });
+
+    document.getElementById('btnAll').addEventListener('click', () => {
+      currentIndex = -1;
+      applyState();
+    });
+
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight') {
+        currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1;
+        applyState();
+      } else if (e.key === 'ArrowLeft') {
+        currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1;
+        applyState();
+      } else if (e.key === 'Escape') {
+        currentIndex = -1;
+        applyState();
+      }
+    });
+
+    applyState();
+  </script>
+</body>
+</html>

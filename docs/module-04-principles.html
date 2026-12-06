@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 4：分布式调度与故障转移 — 原理白板图</title>
+  <style>
+    :root {
+      --bg: #ffffff;
+      --bar-bg: #f8fafc;
+      --border: #e5e7eb;
+      --text: #1f2937;
+      --muted: #6b7280;
+      --primary: #2563eb;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+
+    header {
+      background: var(--bar-bg);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #111827;
+      white-space: nowrap;
+    }
+
+    .pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: nowrap;
+    }
+
+    .pill {
+      border: 1px solid var(--border);
+      background: #fff;
+      color: var(--muted);
+      padding: 5px 11px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+
+    .pill:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .pill.active {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #fff;
+    }
+
+    main {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+      min-height: 0;
+      overflow: auto;
+      background: #ffffff;
+    }
+
+    .diagram-stage {
+      position: relative;
+      max-width: 100%;
+      max-height: 100%;
+      display: inline-block;
+    }
+
+    .diagram-stage img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100vh - 84px);
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      border-radius: 8px;
+    }
+
+    .spotlight-layer {
+      position: absolute;
+      inset: 0;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.25s ease;
+      overflow: hidden;
+      border-radius: 8px;
+    }
+
+    .spotlight-box {
+      position: absolute;
+      border: 3px solid var(--primary);
+      border-radius: 12px;
+      box-shadow: 0 0 0 9999px rgba(15, 23, 42, 0.25);
+      transition: all 0.3s cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .spotlight-label {
+      position: absolute;
+      top: -26px;
+      left: 0;
+      background: var(--primary);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 6px;
+      white-space: nowrap;
+      box-shadow: 0 2px 6px rgba(0, 0, 0, 0.15);
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title">模块 4：分布式调度与故障转移</div>
+    <div class="pills" id="pills"></div>
+  </header>
+
+  <main>
+    <div class="diagram-stage">
+      <img src="./assets/module4-distributed-arch.jpg?v=3" alt="模块 4 分布式调度与故障转移完整原理白板图（含入口网络层）" />
+      <div class="spotlight-layer" id="spotlightLayer">
+        <div class="spotlight-box" id="spotlightBox">
+          <span class="spotlight-label" id="spotlightLabel"></span>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const regions = [
+      { name: "全景", spotlight: null },
+      { name: "⓪ 入口网络层", spotlight: { top: "12.2%", left: "0.7%", width: "18.2%", height: "80.2%", label: "⓪ 入口网络：Browser ⇄ Nginx L7 LB（无 Sticky Session + SSE 透传）" } },
+      { name: "① 无状态 API", spotlight: { top: "12.2%", left: "22.2%", width: "21.2%", height: "80.2%", label: "① 无状态 API 层：接命令写库 + 挂 SSE 监听门铃与单游标排空泵" } },
+      { name: "② PG 中枢", spotlight: { top: "12.2%", left: "46.8%", width: "27.4%", height: "80.2%", label: "② PostgreSQL：队列/租约/令牌 + 账本子表 + 三频道门铃" } },
+      { name: "③ Worker 池", spotlight: { top: "12.2%", left: "77.6%", width: "21.8%", height: "80.2%", label: "③ 无状态 Worker 池：槽位领单、心跳续租、拦截僵尸旧令牌", alignRight: true } },
+      { name: "④ 双模式", spotlight: { top: "93.2%", left: "0.5%", width: "99.0%", height: "6.0%", label: "④ 同一套核心代码：single 单机模式 ⇄ distributed 多机模式" } }
+    ];
+
+    let active = 0;
+    const pillsEl = document.getElementById("pills");
+    const layer = document.getElementById("spotlightLayer");
+    const box = document.getElementById("spotlightBox");
+    const label = document.getElementById("spotlightLabel");
+
+    function render() {
+      pillsEl.innerHTML = regions
+        .map((r, i) => `<button class="pill ${i === active ? "active" : ""}" data-i="${i}">${r.name}</button>`)
+        .join("");
+      pillsEl.querySelectorAll(".pill").forEach(btn => {
+        btn.addEventListener("click", () => {
+          active = Number(btn.dataset.i);
+          render();
+        });
+      });
+
+      const s = regions[active].spotlight;
+      if (s) {
+        layer.style.opacity = "1";
+        box.style.top = s.top;
+        box.style.left = s.left;
+        box.style.width = s.width;
+        box.style.height = s.height;
+        label.style.left = s.alignRight ? "auto" : "0";
+        label.style.right = s.alignRight ? "0" : "auto";
+        label.textContent = s.label;
+      } else {
+        layer.style.opacity = "0";
+      }
+    }
+
+    render();
+  </script>
+</body>
+</html>
