@@ -18,33 +18,12 @@
 
 ## 整体架构概览
 
-```text
-Client (curl / Browser EventSource)
-  │  POST /runs (202) · GET /runs/:id · GET /runs/:id/events (SSE) · POST /runs/:id/cancel
-  ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│  Node.js 单进程 Runtime (apps/api · :3000)                                  │
-│  ├─ HTTP & SSE 接入层 (server.ts / sse.ts)                                  │
-│  │    └─ Zod 校验 · Last-Event-ID 断线续传 · liveBuffer 去重 · : ping 保活    │
-│  ├─ 生命周期编排层 (run-manager.ts / state-machine.ts)                       │
-│  │    └─ 6 态 FSM · activeControllers 急停索引 · recoverIncompleteRuns()    │
-│  ├─ 核心执行引擎 (packages/core/src)                                         │
-│  │    └─ runAgentLoop · 5 道安全护栏 · 三分类可中断重试 · 确定性幂等闸门        │
-│  └─ 存储抽象层 (RunStore: InMemoryRunStore / PgRunStore)                    │
-│       └─ 短事务 FOR UPDATE 发号 · Post-Commit EventEmitter 广播              │
-└──────────────────────────────────┬─────────────────────────────────────────┘
-                                   │ TCP (pg Pool)
-                                   ▼
-┌────────────────────────────────────────────────────────────────────────────┐
-│  PostgreSQL 16 持久化账本 (docker-compose.yml · :5432 · 6 表 O(N) Schema)   │
-│  ├─ runs            父表 / 行锁锚点 / last_seq 发号器 / 崩溃恢复扫描入口       │
-│  ├─ run_events      Append-Only SSE 事件与审计账本 · UNIQUE(run_id, seq)    │
-│  ├─ run_messages    Append-Only 模型对话历史 · UNIQUE(run_id, msg_seq)      │
-│  ├─ checkpoints     轻量步骤书签（last_msg_seq / usage / observedLogLines） │
-│  ├─ action_drafts   事务型本地副作用去重 · UNIQUE(idempotency_key)           │
-│  └─ side_effects    非事务外部工具意图与回执 · PK(idempotency_key)           │
-└────────────────────────────────────────────────────────────────────────────┘
-```
+![agent-infra-from-scratch Overall Architecture (Modules 1–3)](./docs/assets/overall-architecture.jpg)
+
+> **架构边界速览**：
+> - **Node.js 单进程 Runtime（`:3000`）**：负责非阻塞 HTTP/SSE 接入（`server.ts` / `sse.ts`）、6 态任务生命周期与急停取消（`run-manager.ts`）、受控推理循环与 5 道安全护栏（`packages/core`），以及通过 `RunStore` 实现的短事务 `FOR UPDATE` 发号与 **Post-Commit Broadcast**。
+> - **外部系统调用边界**：LLM 推理与外部工单写操作严格位于 PostgreSQL 事务之外，经由三分类可中断重试（`retry.ts`）与确定性幂等闸门（`Idempotency-Key` 透传 / 只读 `GET` 对账）保护。
+> - **PostgreSQL 16 持久化账本（`:5432`，6 表 $O(N)$ Schema）**：`runs`（父表与行锁锚点）、`run_events`（SSE 审计账本）、`run_messages`（$O(N)$ 对话历史）、`checkpoints`（步骤书签）、`action_drafts`（事务去重）与 `side_effects`（外部写意图账本），确保进程遭 `SIGKILL` 后仍可无损续跑。
 
 ---
 
