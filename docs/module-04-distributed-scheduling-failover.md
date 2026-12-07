@@ -1,4 +1,4 @@
-# 模块 4：分布式调度与故障转移 — 学习笔记与架构设计（持续更新）
+# 模块 4：分布式调度与故障转移 — 学习笔记与架构设计
 
 ## 0. 配套可视化文档索引
 
@@ -8,6 +8,7 @@
 | 架构原理原图（JPG） | [module4-distributed-arch.jpg](./assets/module4-distributed-arch.jpg) | 阶段二原始白板图（v3 完整版） |
 | PG `LISTEN / NOTIFY` 原理图 | [pg-listen-notify.html](./pg-listen-notify.html) | 阶段一门铃总线专题图（长连接、事务提交语义、8KB 上限与防丢设计） |
 | 跨节点路由与广播模式（SVG） | [module-04-routing-patterns.html](./module-04-routing-patterns.html) | 5 大跨节点通信场景交互图（派单、Mastra 两跳取消、模块 4 一跳广播、SSE 命中） |
+| Mastra 源码白板对照图（HTML 预览） | [http://127.0.0.1:4173/module-04-mastra-whiteboard.html](http://127.0.0.1:4173/module-04-mastra-whiteboard.html)（本地：[module-04-mastra-whiteboard.html](./module-04-mastra-whiteboard.html) · 原图：[module4-mastra-whiteboard.jpg](./assets/module4-mastra-whiteboard.jpg)） | 阶段三 Mastra 分布式归属权、围栏与防僵尸手绘白板对照图 |
 | Mastra 源码交互流程图（SVG） | [module-04-mastra-source-map.html](./module-04-mastra-source-map.html) | 阶段三全画布 SVG 源码流程图（`run-fencing.ts` / `claimRunOwnership` / `ExecutionOwnershipGuard` / `PubSub`） |
 
 ---
@@ -254,12 +255,118 @@ Worker-1 执行 pg_notify('run_events', 'r1') 并 COMMIT
 
 ---
 
-## 5. Mastra 核心源码对照（进行中）
+## 5. 阶段三：Mastra 分布式归属权与围栏核心源码对照
 
-- **已完成**：源码背景上下文与模块概念全局映射（详见交互式 SVG 流程图 [module-04-mastra-source-map.html](./module-04-mastra-source-map.html)）。
-- **待补充精讲笔记**：
-  - [ ] 源码块 1：`stores/pg/src/storage/db/run-fencing.ts`（`clock_timestamp()` 与 `FOR SHARE` 围栏机制）
-  - [ ] 源码块 2：`stores/pg/src/storage/domains/workflows/index.ts`（`claimRunOwnership` / `renewRunOwnership` / `releaseRunOwnership`）
-  - [ ] 源码块 3：`packages/core/src/agent/durable/execution-fence.ts` & `execution-ownership-guard.ts`
-  - [ ] 源码块 4：`packages/core/src/events/pubsub.ts` & `workflow-event-processor/index.ts` + 框架边界树状总结
-- **阶段四（关键边界自检）与阶段五（从零实现、验收测试与实测证据）**：完成后持续沉淀至本笔记。
+配套白板对照图：[http://127.0.0.1:4173/module-04-mastra-whiteboard.html](http://127.0.0.1:4173/module-04-mastra-whiteboard.html)（本地：[module-04-mastra-whiteboard.html](./module-04-mastra-whiteboard.html) · SVG 源码图：[module-04-mastra-source-map.html](./module-04-mastra-source-map.html)）
+
+![模块 4 Mastra 源码对照白板图](./assets/module4-mastra-whiteboard.jpg)
+
+### 5.1 源码块 1：`stores/pg/src/storage/db/run-fencing.ts`（单时钟源、`FOR SHARE` 与 `BIGINT` 解析）
+
+- **单时钟源铁律（`clock_timestamp()`）**：Mastra 在租约校验与到期比较中全部使用 PostgreSQL 的 **`clock_timestamp()`**，而**绝不使用 `NOW()` 或 Node.js `Date.now()`**——`NOW()` 返回的是事务开始时间（等锁期间冻结），而不同宿主机之间的 `Date.now()` 存在时钟漂移风险。
+- **`FOR SHARE` 锁分离模型**：Mastra 将租约元信息拆在独立的归属权表（`mastra_run_ownership`），因此业务写入（如写 `mastra_workflow_entries` / `mastra_messages`）在事务开头对归属权行加 **`SELECT ... FOR SHARE`** 即可安全校验 `owner_id`、`generation`（即 `fencing_token`）与 `lease_expires_at > clock_timestamp()`，不与同执行者的并发写冲突、但与新 Worker 的 `FOR UPDATE` 抢占严格互斥。
+- **`BIGINT` 必须显式转 `Number()`**：`node-postgres`（`pg`）驱动默认将 PostgreSQL `BIGINT` 列以**字符串**（如 `"2"`）返回；若直接用 `===` 与 JS `number` 比较会恒为 `false`，所有读取 `fencing_token` / `generation` 处必须统一 `Number(row.fencing_token)`。
+
+### 5.2 源码块 2：`stores/pg/src/storage/domains/workflows/index.ts`（归属权三原语）
+
+- **`claimRunOwnership`**：单条原子 SQL 完成「首次认领或过期接管」，同时将 `generation = generation + 1` 并推进 `lease_expires_at = clock_timestamp() + interval`。
+- **`renewRunOwnership`**：仅当 `owner_id`、`generation` 全部匹配且租约仍有效时才续租；若受影响行数为 `0`，说明该任务已被其他 Worker 接管或已释放/终结，立刻向上汇报丢租。
+- **`releaseRunOwnership`**：仅将 `lease_expires_at` 置空（或标记释放）而不删除行、更不重置 `generation`，保证历史单调递增令牌链永不断裂，防止迟到僵尸以旧 `token=1` 复生。
+
+### 5.3 源码块 3：`ExecutionOwnershipGuard`（`TTL / 3` 心跳 + 本地 `#armDeadline` + `NonRetryable` 静默退场）
+
+- **双保险防僵尸（心跳 + 本地死线）**：
+  1. 后台心跳以 **`TTL / 3`** 周期批量续租，若远端续租返回值中丢掉某个 `runId`，立刻对其本地 `AbortController` 触发 `abort(new LeaseLostError(...))`；
+  2. 每次抢单或续租成功同时重置本地 **`#armDeadline`** 定时器（时长 ≈ 租约 TTL）：即使 Worker 与 PostgreSQL 之间发生网络黑洞导致续租请求挂死，本地死线到期仍会强制自断，避免僵尸继续白烧 LLM Token 或发起无效外部调用。
+- **静默退场红线**：`LeaseLostError` 标记为 `non_retryable`（0 次重试），外层捕获后**只做本地清理与槽位释放，严禁改写数据库 `runs.status`**，防止误杀已健康接管的继任 Worker。
+
+### 5.4 源码块 4：`WORKFLOW_CONTROL_TOPIC`、`abortRunsCanceledInStorage` 与反面教材 `NoopLeaseProvider`
+
+- **跨节点取消与断线补偿**：Mastra 通过 PubSub 广播 `WORKFLOW_CONTROL_TOPIC` 通知持有任务的 Worker 中断本地 `AbortController`，并配合 **`abortRunsCanceledInStorage`** 在重连/周期扫描时回查存储中已标记 `cancelling` 的任务，修补消息总线瞬断期间的漏通知窗口。
+- **架构反面教材：坚决摒弃 `NoopLeaseProvider` 静默降级**：部分框架在未配置数据库/租约后端时会静默回退到空实现的 `NoopLeaseProvider`，在线上配置漏填环境变量时极易引发“多副本无锁双跑”灾难。模块 4 明确要求 **Fail-Fast 启动校验（`validateRuntimeModeConfig`）**：只要 `MODE=api` 或 `MODE=worker` 缺少 `DATABASE_URL` 立即抛错拒绝启动。
+
+### 5.5 阶段三收束：Mastra 分布式能力与模块 4 落地边界树
+
+```text
+分布式调度与故障转移能力对照（Mastra vs 模块 4 自研实现）
+├─ 归属权与围栏（Ownership & Fencing）
+│  ├─ ✅ Mastra 保：独立 ownership 表 + clock_timestamp() + generation 单调递增 + FOR SHARE 校验
+│  ├─ ✅ 模块 4 落：runs 单表合并租约列 + 写 runs/events/checkpoints 用 FOR UPDATE、纯子表(action_drafts/side_effects)用 FOR SHARE
+│  └─ ⚠️ 关键避坑：所有 BIGINT fencing_token 必须 Number(...) 解析；assertRunFence 须同时校验 lease_expires_at IS NOT NULL
+├─ 心跳与防僵尸（Heartbeat & Zombie Isolation）
+│  ├─ ✅ Mastra 保：ExecutionOwnershipGuard（TTL/3 心跳 + 本地 #armDeadline + NonRetryable 静默退出）
+│  ├─ ✅ 模块 4 落：WorkerRuntime 进程级单次 unnest 批量 renewLeases + 每任务独立 deadlineTimer + 工具包装拦截 LeaseLostError
+│  └─ ❌ 严禁行为：任何 catch 分支遇到 LeaseLostError 都不得调用 transitionRunWithEvent(..., to: 'failed')
+├─ 跨节点取消与进度流（Cancel & SSE）
+│  ├─ ✅ Mastra 保：Redis Streams 载体 + 两跳 WORKFLOW_CONTROL_TOPIC + abortRunsCanceledInStorage 补偿
+│  ├─ ✅ 模块 4 落：PG 独占 pg.Client LISTEN/NOTIFY（run_available/run_cancel/run_events）一跳直达 + SSE Cursor Drain Pump + onReconnect 取消对账
+│  └─ ⚠️ 启动防呆：拒绝 NoopLeaseProvider 静默降级，MODE=api/worker 缺 DATABASE_URL 时启动即 Fail-Fast 抛错
+└─ 毒丸熔断与停机（Reaper & Graceful Shutdown）
+   ├─ ✅ 模块 4 落：reapExpiredRuns() 统一收尾毒丸(attempt_count >= max_attempts → failed)与孤儿 cancelling(→ cancelled)
+   └─ ✅ 模块 4 落：SIGTERM 宽限期内保活心跳排空在途任务，超时后 releaseLease(lease_expires_at=NULL) 并立刻 pg_notify('run_available') 交接
+```
+
+---
+
+## 6. 阶段四：四大关键边界自检结论
+
+围绕分布式调度中最容易引发线上死锁、数据错乱、丢事件或永久僵死的 4 个核心边界，沉淀明确工程红线：
+
+1. **边界一：`FOR UPDATE` vs `FOR SHARE` 锁升级死锁**
+   - **风险**：模块 4 将租约字段合并在 `runs` 表中。若事务先对 `runs` 执行 `SELECT ... FOR SHARE` 校验围栏，随后又在同一事务内 `UPDATE runs`（如递增 `last_seq`、改 `status` 或写 `step_count`），当两个事务同时持有 `FOR SHARE` 并试图升级为排他锁时会立刻触发 PostgreSQL 死锁（`40P01`）。
+   - **铁律**：凡是同一事务内会修改 `runs` 行的写路径（`transitionRunWithEvent`、`appendEvent`、`commitStepCheckpoint`）**一律直接 `FOR UPDATE`**；只有纯粹写子表、绝不触碰 `runs` 行的写路径（`PgActionDraftStore`、`PgSideEffectStore`）才允许使用 **`FOR SHARE`**。
+2. **边界二：僵尸 Worker 围栏截杀 + 确定性 `idempotency_key` 双重兜底**
+   - **风险**：Worker-1 在发出外部工单 HTTP 请求前发生 GC 停顿丢租，Worker-2 以 `token=2` 接管并已建单；随后 Worker-1 苏醒。
+   - **铁律**：内部 PG 写路径靠 `LeaseLostError`（`non_retryable`）瞬间拦截并**静默 `abort()` 退场**（绝不污染 `runs.status`）；对于已经跨出进程边界到达第三方系统的写请求，由模块 3 的**确定性 `idempotency_key`（透传 `Idempotency-Key` / `GET` 对账）**完成端到端去重，构成「内围栏 + 外幂等」双层闭环。
+3. **边界三：SSE 游标排空泵必须在查库前清零 `dirty = false`**
+   - **风险**：若在 `await store.listEventsAfter(...)` 返回之后才执行 `dirty = false`，则在 SQL 查询耗时窗口内新到达的 `NOTIFY run_events` 所置的 `dirty = true` 会被误抹掉，造成事件滞留直至 2 秒兜底轮询才补发。
+   - **铁律**：`while (!closed && dirty)` 循环体首行**必须先 `dirty = false` 再 `await store.listEventsAfter(...)`**，并在 `eventBus.subscribe` 与 `eventBus.onReconnect` 注册完成后再启动首次 `drain()`；遇到终态事件或 `isTerminalStatus(run.status)` 时再做一次尾事件排空并幂等关闭流。
+4. **边界四：Reaper 孤儿 `cancelling` 兜底与单一时钟 `clock_timestamp()`**
+   - **风险**：① 仅用 `NOW()` 在高并发等锁事务中会冻结时间戳导致误判租约未过期；② 若 Worker 在收到 `cancelling` 后被 `SIGKILL`，无人收尾将导致任务永久卡死在 `cancelling`；③ 若 `releaseLease` 将 `lease_expires_at` 置空但 `claimNextRun` / `reapExpiredRuns` 只扫 `lease_expires_at IS NOT NULL`，优雅停机释放的任务会被永久孤立。
+   - **铁律**：全部租约计算统一使用 PG `clock_timestamp()`；Reaper 同时处理超限毒丸（`running` → `failed`）与失联取消任务（`cancelling` → `cancelled`）；将 `(lease_expires_at IS NULL AND lease_owner IS NOT NULL)` 纳入可立即接管/收尾集合（同时保留 `lease_owner IS NULL` 的单机行不受影响），并在 `assertRunFence` 中强制要求 `lease_expires_at IS NOT NULL`。
+
+---
+
+## 7. 阶段五：从零实现、审计加固与真实多进程 PG 16 验收证据
+
+### 7.1 核心交付文件清单
+
+| 层级 | 文件路径 | 核心职责与导出 |
+| :--- | :--- | :--- |
+| **围栏与错误模型** | `apps/api/src/distributed/fencing.ts` | `RunFence`、`LeaseLostError`（`errorCategory = 'non_retryable'`）、`isLeaseLostError` |
+| **集群事件总线** | `apps/api/src/distributed/event-bus.ts` | `ClusterEventBus`、`PgListenEventBus`（独占 `pg.Client`、频道白名单、抖动指数退避重连 + 重 `LISTEN` + `onReconnect`）、`InProcessClusterEventBus` |
+| **分布式 SSE** | `apps/api/src/sse.ts` | 保留无 `eventBus` 单机路径；新增分布式 Cursor Drain Pump（`dirty = false` 先清零、终态尾排空、`fallbackPollMs` + `heartbeatMs` 均 `.unref()`） |
+| **持久化与调度存储** | `apps/api/src/db/schema.ts`<br>`apps/api/src/run-store.ts`<br>`apps/api/src/db/pg-run-store.ts`<br>`apps/api/src/db/pg-side-effects.ts` | 扩展 `runs` 6 个分布式列 + 3 个部分索引；实现 `claimNextRun`（CTE `FOR UPDATE SKIP LOCKED`）、`renewLeases`（`unnest` 批量续租）、`releaseLease`（置空到期时间 + 广播 `run_available`）、`reapExpiredRuns`、事务内 `pg_notify`，以及 `FOR UPDATE` / `FOR SHARE` 围栏与 `withFence(fence)` 包装 |
+| **无状态 API 与 Worker 运行时** | `apps/api/src/distributed/distributed-run-manager.ts`<br>`apps/api/src/distributed/worker-runtime.ts`<br>`apps/api/src/server.ts`<br>`apps/api/src/main.ts`<br>`apps/api/src/index.ts` | `DistributedRunManager`（仅写库发门铃 + CAS 取消）；`WorkerRuntime`（槽位控制、批量心跳 + 本地死线、围栏工具拦截、Reaper、`SIGTERM` 优雅停机）；`validateRuntimeModeConfig`（Fail-Fast 校验 `single` / `api` / `worker`） |
+| **真实多进程验收测试** | `apps/api/src/test-helpers/distributed-worker-proc.ts`<br>`apps/api/src/distributed-scheduling.pg.test.ts` | 真实子进程 `SIGKILL` / `SIGTERM` Worker 脚手架与覆盖 `AC-1` ~ `AC-6` 的真实 PG 16 分布式集成验收套件 |
+
+### 7.2 独立代码审计发现并修复的 4 项生产加固
+
+在阶段五独立审计与真实多进程压测中，捕获并修复了 4 个高价值并发与工程隐患：
+
+1. **封堵 Reaper / `releaseLease` 后的僵尸偷写漏洞**：最初 `assertRunFence`（`pg-run-store.ts`）与 `withFencedChildTransaction`（`pg-side-effects.ts`）仅核对 `lease_owner` 与 `fencing_token`；在 Reaper 终结或 `releaseLease` 将 `lease_expires_at` 置空后，旧 Worker 仍能通过校验。修复为强制校验 **`lease_expires_at IS NOT NULL`**（与 `renewLeases` 对齐，并在 `InMemoryRunStore.assertFence` 同步保持一致）。
+2. **修复 `releaseLease()` 导致在途任务被永久孤立的边界**：当 `WorkerRuntime.stop()` 宽限期超时调用 `releaseLease(fence)` 后，`lease_expires_at` 变为 `NULL` 但 `status` 仍为 `running`/`cancelling`。修复 `claimNextRun()` 与 `reapExpiredRuns()` 同时接管 `(lease_expires_at IS NULL AND lease_owner IS NOT NULL)`（严格不碰单机模式 `lease_owner IS NULL` 的行），并在 `releaseLease()` 事务内对 `running` 任务立即 `pg_notify('run_available', run_id)` 实现毫秒级交接。
+3. **封堵 `run_cancel` 门铃瞬时漏接窗口**：若取消命令恰好落在 `claimNextRun` 提交与 `activeRuns` 登记之间，或落在 `PgListenEventBus` 闪断重连窗口内，Worker 会漏掉取消信号。在 `WorkerRuntime` 中补齐两道保险：① 启动 `runAgentLoop` 前先 `store.getRun(runId)` 复核 `cancelling` 状态并短路收尾；② `onReconnect` 回调新增 `reconcileActiveCancels()` 主动对账所有在途任务。
+4. **修复多 PG 测试文件并行清空表竞态**：根 `package.json` 的 `test` 脚本调整为 `vitest run --no-file-parallelism`，彻底避免 `durable-execution.pg.test.ts` 与 `distributed-scheduling.pg.test.ts` 在共享 PG 16 实例上并行执行 `truncateAllTables` 互相清数据。
+
+### 7.3 真实多进程 + PostgreSQL 16 自动化验收证据（41 / 41 全绿）
+
+执行 `npm run typecheck` 与连续 2 轮 `npm test`（直连本地 Docker `postgres:16-alpine`，0 警告、0 偶发失败、耗时 ~6.4s）：
+
+| 验收项 | 测试文件 / 用例 | 实测结果 |
+| :--- | :--- | :--- |
+| TypeScript 严格类型检查 | `npm run typecheck`（`tsc --noEmit`） | **0 错误** |
+| 模块 1–3 基线回归 | `loop.test.ts` (12) + `retry-idempotency.test.ts` (5) + `run-api.test.ts` (12) + `durable-execution.pg.test.ts` (6) | **35 / 35 通过（0 回归）** |
+| **AC-1** 双模式与 Fail-Fast 配置校验 | `distributed-scheduling.pg.test.ts` | 验证 `single` / `api` / `worker` 与非法 `MODE` 校验；`api`/`worker` 缺失或空白 `DATABASE_URL` 立即抛错拒绝降级 |
+| **AC-2** 多 Worker 并发抢单与槽位上限 | `distributed-scheduling.pg.test.ts` | 2 个并发 `WorkerRuntime`（`maxConcurrency=2`）争抢 6 条 `queued` 任务：0 次重复认领、并发峰值严格不超过槽位上限、6/6 完成且 `fencingToken=1` |
+| **AC-3** 真实 OS `SIGKILL` 故障转移 | `distributed-scheduling.pg.test.ts` + `distributed-worker-proc.ts` | 子进程 Worker-1 完成 Step 1 Checkpoint 后在 Step 2 停顿并遭真实 `SIGKILL` → 租约过期 → 子进程 Worker-2 接管（`fencingToken: 1 → 2`，`isRecovery=true`）、复用 Step 1 书签（`readLogsExecuted === 0`）并顺利完成 |
+| **AC-4** 僵尸围栏截杀 + 外部幂等 + 终态后围栏 | `distributed-scheduling.pg.test.ts` | 失租 Worker-1 被 `renewLeases` 剔除后以 `LeaseLostError` 静默退出、不破坏 Worker-2 状态；`appendEvent` / `commitStepCheckpoint` / `transitionRunWithEvent` / `PgActionDraftStore.withFence` / `PgSideEffectStore.withFence` 全部拦截旧 token 与已释放/已收尾任务；跨故障转移外部工单严格仅创建 **1 张** |
+| **AC-5** 双无状态 API 跨节点 SSE、取消与断点续传 | `distributed-scheduling.pg.test.ts` | 独立双端口 `API-1` / `API-2` + 独立 `PgListenEventBus` + 真实 Worker：`API-1` 提交、`API-2` SSE 顺序推流并终态自动关闭；`API-1` 跨节点取消触发 `API-2` 收到 `run.cancelled`；`API-2` 中途断连后携 `Last-Event-ID` 切至 `API-1` 续传实现 **0 丢失、0 重复** |
+| **AC-6** Reaper 兜底与优雅停机 | `distributed-scheduling.pg.test.ts` + `distributed-worker-proc.ts` | 毒丸任务（`maxAttempts=2`）被 Reaper 终止为 `failed`/`run.failed`；`cancelling` 期间 `SIGKILL` 的孤儿任务收敛为 `cancelled`/`run.cancelled`；真实 `SIGTERM` 优雅排空在途 Run A 且不领新单 Run B；`stop()` 宽限期超时调用 `releaseLease` 后 Worker-2 通过 `run_available` 秒级接管（`token 1 → 2`） |
+
+### 7.4 待演进点（移交模块 5 及后续扩展）
+
+- **人工审批挂起与恢复（Human-in-the-Loop Suspend / Resume）**：在高风险工具执行前支持 `waiting_approval` 挂起释放 Worker 槽位，审批通过后写库发门铃重新入队续跑；
+- **可插拔外部事件总线实现**：基于已抽象的 `ClusterEventBus` 接口，按需扩展 Redis Streams / NATS / Kafka 适配器以突破单 PG 连接数与吞吐上限；
+- **多租户隔离、鉴权与公平调度**：引入 `tenant_id` 级联隔离、FGA 工具策略鉴权及按租户配额/优先级防饿死队列；
+- **生产可观测性（OpenTelemetry / Prometheus）**：为抢单延迟、租约续租耗时、丢租次数、Reaper 回收数与 SSE 活跃连接数补齐指标与分布式 Trace 链路。

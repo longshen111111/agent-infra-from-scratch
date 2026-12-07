@@ -23,14 +23,39 @@ CREATE TABLE IF NOT EXISTS runs (
   report_json   JSONB,
   stop_reason   TEXT,
   error_message TEXT,
-  created_at    TIMESTAMPTZ NOT NULL,
-  updated_at    TIMESTAMPTZ NOT NULL,
-  started_at    TIMESTAMPTZ,
-  finished_at   TIMESTAMPTZ
+  created_at       TIMESTAMPTZ NOT NULL,
+  updated_at       TIMESTAMPTZ NOT NULL,
+  started_at       TIMESTAMPTZ,
+  finished_at      TIMESTAMPTZ,
+  lease_owner      TEXT,
+  lease_expires_at TIMESTAMPTZ,
+  fencing_token    BIGINT NOT NULL DEFAULT 0,
+  attempt_count    INTEGER NOT NULL DEFAULT 0,
+  max_attempts     INTEGER NOT NULL DEFAULT 3,
+  next_attempt_at  TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
 );
+
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_owner TEXT;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_expires_at TIMESTAMPTZ;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS fencing_token BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS attempt_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS max_attempts INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS next_attempt_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp();
 
 CREATE INDEX IF NOT EXISTS idx_runs_status_updated
   ON runs (status, updated_at);
+
+CREATE INDEX IF NOT EXISTS idx_runs_claimable_queued
+  ON runs (next_attempt_at ASC, created_at ASC)
+  WHERE status = 'queued';
+
+CREATE INDEX IF NOT EXISTS idx_runs_running_lease
+  ON runs (lease_expires_at ASC)
+  WHERE status = 'running' AND lease_expires_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_runs_cancelling_lease
+  ON runs (lease_expires_at ASC)
+  WHERE status = 'cancelling' AND lease_expires_at IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS run_events (
   id           BIGSERIAL PRIMARY KEY,

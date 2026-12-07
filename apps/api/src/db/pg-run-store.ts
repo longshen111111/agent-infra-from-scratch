@@ -6,15 +6,21 @@ import type {
   LoopInitialState,
   Message,
   StepCommitData,
-  StopReason,
   TokenUsage,
 } from '@agent-infra/core';
-import { assertValidTransition, type RunStatus } from '../state-machine.js';
+import { assertValidTransition, isTerminalStatus, type RunStatus } from '../state-machine.js';
+import { LeaseLostError, type RunFence } from '../distributed/fencing.js';
 import type {
+  ClaimedRun,
+  ClaimNextRunParams,
+  CreateRunWithEventParams,
+  ReapResult,
+  RenewLeasesParams,
   RunEvent,
   RunEventListener,
   RunEventType,
   RunRecord,
+  RunStopReason,
   RunStore,
   TransitionRunWithEventParams,
   TransitionRunWithEventResult,
@@ -30,12 +36,23 @@ interface RunRow {
   step_count: number;
   usage_json: TokenUsage | null;
   report_json: DiagnosticReport | null;
-  stop_reason: StopReason | null;
+  stop_reason: RunStopReason | null;
   error_message: string | null;
   created_at: Date | string;
   updated_at: Date | string;
   started_at: Date | string | null;
   finished_at: Date | string | null;
+  lease_owner: string | null;
+  lease_expires_at: Date | string | null;
+  /** PostgreSQL BIGINT 由 pg 驱动以 string 返回，必须通过 Number(...) 解析 */
+  fencing_token: string | number;
+  attempt_count: number;
+  max_attempts: number;
+  next_attempt_at: Date | string;
+}
+
+interface ClaimedRunRow extends RunRow {
+  previous_status: RunStatus;
 }
 
 interface RunEventRow {
@@ -57,6 +74,18 @@ interface CheckpointRow {
 interface RunMessageRow {
   msg_seq: number;
   message_json: Message;
+}
+
+interface ReapedPoisonRow {
+  run_id: string;
+  last_seq: number;
+  attempt_count: number;
+  max_attempts: number;
+}
+
+interface ReapedCancellingRow {
+  run_id: string;
+  last_seq: number;
 }
 
 function toIso(value: Date | string): string {
@@ -82,6 +111,24 @@ function rowToRunRecord(row: RunRow): RunRecord {
     record.stepCount = row.step_count;
   }
   if (row.usage_json !== null) record.usage = row.usage_json;
+  if (row.lease_owner !== null && row.lease_owner !== undefined) {
+    record.leaseOwner = row.lease_owner;
+  }
+  if (row.lease_expires_at !== null && row.lease_expires_at !== undefined) {
+    record.leaseExpiresAt = toIso(row.lease_expires_at);
+  }
+  if (row.fencing_token !== null && row.fencing_token !== undefined) {
+    record.fencingToken = Number(row.fencing_token);
+  }
+  if (row.attempt_count !== null && row.attempt_count !== undefined) {
+    record.attemptCount = Number(row.attempt_count);
+  }
+  if (row.max_attempts !== null && row.max_attempts !== undefined) {
+    record.maxAttempts = Number(row.max_attempts);
+  }
+  if (row.next_attempt_at !== null && row.next_attempt_at !== undefined) {
+    record.nextAttemptAt = toIso(row.next_attempt_at);
+  }
   return record;
 }
 
@@ -95,6 +142,29 @@ function rowToRunEvent(row: RunEventRow): RunEvent {
   };
 }
 
+function assertRunFence(
+  runId: string,
+  row: {
+    lease_owner: string | null;
+    fencing_token: string | number;
+    lease_expires_at: Date | string | null;
+  },
+  fence: RunFence,
+): void {
+  const currentToken = Number(row.fencing_token);
+  if (
+    fence.runId !== runId ||
+    row.lease_owner !== fence.ownerId ||
+    currentToken !== fence.fencingToken ||
+    row.lease_expires_at === null
+  ) {
+    throw new LeaseLostError(
+      fence,
+      `Fence mismatch for run "${runId}": expected active lease (${fence.ownerId}, token=${fence.fencingToken}), got (${row.lease_owner ?? 'null'}, token=${currentToken}, leaseExpiresAt=${row.lease_expires_at === null ? 'null' : 'active'})`,
+    );
+  }
+}
+
 export interface PgRunStoreOptions {
   pool: Pool;
   /** 可选测试钩子：在 COMMIT 前注入故障，验证 Post-Commit Broadcast 绝不泄露未提交事件 */
@@ -104,14 +174,14 @@ export interface PgRunStoreOptions {
 }
 
 /**
- * 模块 3：基于真实 PostgreSQL 的持久化 RunStore
+ * 模块 3 + 模块 4：基于真实 PostgreSQL 的持久化与分布式调度 RunStore
  *
  * 核心工程铁律：
  * 1. 短事务原则：数据库事务只包裹元数据/事件/书签写入，绝不跨 LLM 推理或外部 HTTP 调用；
- * 2. 行锁串行化：通过 `SELECT ... FROM runs WHERE run_id = $1 FOR UPDATE` 串行化状态迁移与 `last_seq` 递增，
- *    彻底杜绝 `MAX(seq)+1` 在并发写入下的 `23505` 唯一约束冲突；
- * 3. Post-Commit Broadcast：EventEmitter 广播严格写在 `await client.query('COMMIT')` 成功之后，
- *    若事务 ROLLBACK 或 COMMIT 失败，在线 SSE 客户端绝不会收到任何幻影事件。
+ * 2. 行锁串行化：所有对 `runs` 的围栏写操作统一使用 `SELECT ... FROM runs WHERE run_id = $1 FOR UPDATE`
+ *    （严禁 `FOR SHARE` 升级锁引发死锁），串行化状态迁移、`last_seq` 递增与围栏令牌校验；
+ * 3. 统一时钟基准：全部租约到期/抢占/续约/收割计算严格使用 PostgreSQL `clock_timestamp()`；
+ * 4. 事务内 `pg_notify` + Post-Commit Broadcast：跨节点门铃通知与本地 EventEmitter 均仅在 COMMIT 后生效。
  */
 export class PgRunStore implements RunStore {
   private readonly pool: Pool;
@@ -154,17 +224,38 @@ export class PgRunStore implements RunStore {
 
   async createRunWithEvent(
     record: RunRecord,
-    eventType: RunEventType = 'run.queued',
-    eventPayload: Record<string, unknown> = { status: record.status },
+    eventType?: RunEventType,
+    eventPayload?: Record<string, unknown>,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+  async createRunWithEvent(
+    params: CreateRunWithEventParams,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+  async createRunWithEvent(
+    recordOrParams: RunRecord | CreateRunWithEventParams,
+    eventTypeArg?: RunEventType,
+    eventPayloadArg?: Record<string, unknown>,
   ): Promise<{ run: RunRecord; event: RunEvent }> {
+    const isParamsObj = 'record' in recordOrParams;
+    const record = isParamsObj ? recordOrParams.record : recordOrParams;
+    const eventType = isParamsObj
+      ? (recordOrParams.eventType ?? 'run.queued')
+      : (eventTypeArg ?? 'run.queued');
+    const eventPayload = isParamsObj
+      ? (recordOrParams.eventPayload ?? { status: record.status })
+      : (eventPayloadArg ?? { status: record.status });
+    const maxAttempts = isParamsObj
+      ? (recordOrParams.maxAttempts ?? record.maxAttempts ?? 3)
+      : (record.maxAttempts ?? 3);
+
     const committed = await this.withTransaction('createRunWithEvent', record.runId, async client => {
       const insertRun = await client.query<RunRow>(
         `
         INSERT INTO runs (
           run_id, status, user_prompt, system_prompt, budget_json,
-          last_seq, step_count, created_at, updated_at
+          last_seq, step_count, created_at, updated_at,
+          max_attempts, next_attempt_at
         )
-        VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $7)
+        VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $7, $8, COALESCE($9::timestamptz, clock_timestamp()))
         RETURNING *
         `,
         [
@@ -175,6 +266,8 @@ export class PgRunStore implements RunStore {
           record.budget ? JSON.stringify(record.budget) : null,
           record.createdAt,
           record.updatedAt,
+          maxAttempts,
+          record.nextAttemptAt ?? null,
         ],
       );
 
@@ -187,13 +280,19 @@ export class PgRunStore implements RunStore {
         [record.runId, eventType, JSON.stringify(eventPayload), record.createdAt],
       );
 
+      // 事务内 pg_notify：仅在 COMMIT 成功后对 LISTEN 端可见，ROLLBACK 自动丢弃
+      await client.query(
+        `SELECT pg_notify('run_available', $1), pg_notify('run_events', $1)`,
+        [record.runId],
+      );
+
       return {
         run: rowToRunRecord(insertRun.rows[0]!),
         event: rowToRunEvent(insertEvent.rows[0]!),
       };
     });
 
-    // Post-Commit Broadcast：事务已持久提交后才广播给在线 SSE 订阅者
+    // Post-Commit Broadcast：事务已持久提交后才广播给本地在线 SSE 订阅者
     this.bus.emit(this.channel(record.runId), committed.event);
     return committed;
   }
@@ -225,14 +324,21 @@ export class PgRunStore implements RunStore {
       'transitionRunWithEvent',
       params.runId,
       async client => {
-        // 行级排他锁：锁住本 Run 父行，串行化所有并发状态迁移与事件编号
+        // 行级排他锁 FOR UPDATE：串行化并发状态迁移、事件编号与围栏校验
         const locked = await client.query<RunRow>(
           `SELECT * FROM runs WHERE run_id = $1 FOR UPDATE`,
           [params.runId],
         );
         const current = locked.rows[0];
         if (!current) {
+          if (params.fence) {
+            throw new LeaseLostError(params.fence, `Run "${params.runId}" not found`);
+          }
           return null;
+        }
+
+        if (params.fence) {
+          assertRunFence(params.runId, current, params.fence);
         }
 
         if (params.expectedStatuses && !params.expectedStatuses.includes(current.status)) {
@@ -244,23 +350,27 @@ export class PgRunStore implements RunStore {
 
         assertValidTransition(params.runId, current.status, params.to);
 
-        const now = new Date().toISOString();
         const nextSeq = current.last_seq + 1;
         const patch = params.patch ?? {};
+        const terminal = isTerminalStatus(params.to);
 
         const updatedRun = await client.query<RunRow>(
           `
           UPDATE runs
-          SET status        = $2,
-              last_seq      = $3,
-              updated_at    = $4,
-              started_at    = COALESCE($5, started_at),
-              finished_at   = COALESCE($6, finished_at),
-              report_json   = COALESCE($7::jsonb, report_json),
-              stop_reason   = COALESCE($8, stop_reason),
-              error_message = COALESCE($9, error_message),
-              step_count    = COALESCE($10, step_count),
-              usage_json    = COALESCE($11::jsonb, usage_json)
+          SET status           = $2,
+              last_seq         = $3,
+              updated_at       = clock_timestamp(),
+              started_at       = COALESCE($4::timestamptz, started_at),
+              finished_at      = CASE
+                                   WHEN $11::boolean THEN COALESCE($5::timestamptz, finished_at, clock_timestamp())
+                                   ELSE COALESCE($5::timestamptz, finished_at)
+                                 END,
+              report_json      = COALESCE($6::jsonb, report_json),
+              stop_reason      = COALESCE($7::text, stop_reason),
+              error_message    = COALESCE($8::text, error_message),
+              step_count       = COALESCE($9::integer, step_count),
+              usage_json       = COALESCE($10::jsonb, usage_json),
+              lease_expires_at = CASE WHEN $11::boolean THEN NULL ELSE lease_expires_at END
           WHERE run_id = $1
           RETURNING *
           `,
@@ -268,7 +378,6 @@ export class PgRunStore implements RunStore {
             params.runId,
             params.to,
             nextSeq,
-            now,
             patch.startedAt ?? null,
             patch.finishedAt ?? null,
             patch.report ? JSON.stringify(patch.report) : null,
@@ -276,13 +385,14 @@ export class PgRunStore implements RunStore {
             patch.errorMessage ?? null,
             patch.stepCount ?? null,
             patch.usage ? JSON.stringify(patch.usage) : null,
+            terminal,
           ],
         );
 
         const insertedEvent = await client.query<RunEventRow>(
           `
           INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
-          VALUES ($1, $2, $3, $4, $5)
+          VALUES ($1, $2, $3, $4, clock_timestamp())
           RETURNING run_id, seq, type, payload_json, created_at
           `,
           [
@@ -290,9 +400,17 @@ export class PgRunStore implements RunStore {
             nextSeq,
             params.eventType,
             JSON.stringify(params.eventPayload ?? { status: params.to }),
-            now,
           ],
         );
+
+        if (params.to === 'cancelling') {
+          await client.query(
+            `SELECT pg_notify('run_events', $1), pg_notify('run_cancel', $1)`,
+            [params.runId],
+          );
+        } else {
+          await client.query(`SELECT pg_notify('run_events', $1)`, [params.runId]);
+        }
 
         return {
           applied: true,
@@ -313,32 +431,47 @@ export class PgRunStore implements RunStore {
     runId: string,
     type: RunEventType,
     payload: Record<string, unknown> = {},
+    fence?: RunFence,
   ): Promise<RunEvent> {
     const committedEvent = await this.withTransaction('appendEvent', runId, async client => {
-      const locked = await client.query<{ last_seq: number }>(
-        `SELECT last_seq FROM runs WHERE run_id = $1 FOR UPDATE`,
+      const locked = await client.query<{
+        last_seq: number;
+        lease_owner: string | null;
+        fencing_token: string | number;
+        lease_expires_at: Date | string | null;
+      }>(
+        `SELECT last_seq, lease_owner, fencing_token, lease_expires_at FROM runs WHERE run_id = $1 FOR UPDATE`,
         [runId],
       );
       if (locked.rows.length === 0) {
+        if (fence) {
+          throw new LeaseLostError(fence, `Run "${runId}" not found`);
+        }
         throw new Error(`Run "${runId}" not found`);
       }
 
-      const nextSeq = locked.rows[0]!.last_seq + 1;
-      const now = new Date().toISOString();
+      const row = locked.rows[0]!;
+      if (fence) {
+        assertRunFence(runId, row, fence);
+      }
+
+      const nextSeq = row.last_seq + 1;
 
       await client.query(
-        `UPDATE runs SET last_seq = $2, updated_at = $3 WHERE run_id = $1`,
-        [runId, nextSeq, now],
+        `UPDATE runs SET last_seq = $2, updated_at = clock_timestamp() WHERE run_id = $1`,
+        [runId, nextSeq],
       );
 
       const inserted = await client.query<RunEventRow>(
         `
         INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
-        VALUES ($1, $2, $3, $4, $5)
+        VALUES ($1, $2, $3, $4, clock_timestamp())
         RETURNING run_id, seq, type, payload_json, created_at
         `,
-        [runId, nextSeq, type, JSON.stringify(payload), now],
+        [runId, nextSeq, type, JSON.stringify(payload)],
       );
+
+      await client.query(`SELECT pg_notify('run_events', $1)`, [runId]);
 
       return rowToRunEvent(inserted.rows[0]!);
     });
@@ -348,8 +481,24 @@ export class PgRunStore implements RunStore {
     return committedEvent;
   }
 
-  async commitStepCheckpoint(data: StepCommitData): Promise<void> {
+  async commitStepCheckpoint(data: StepCommitData, fence?: RunFence): Promise<void> {
     await this.withTransaction('commitStepCheckpoint', data.runId, async client => {
+      // 若携带围栏，必须先对 runs 加排他行锁 FOR UPDATE 校验围栏，杜绝 FOR SHARE -> FOR UPDATE 死锁
+      if (fence) {
+        const locked = await client.query<{
+          lease_owner: string | null;
+          fencing_token: string | number;
+          lease_expires_at: Date | string | null;
+        }>(
+          `SELECT lease_owner, fencing_token, lease_expires_at FROM runs WHERE run_id = $1 FOR UPDATE`,
+          [data.runId],
+        );
+        if (locked.rows.length === 0) {
+          throw new LeaseLostError(fence, `Run "${data.runId}" not found`);
+        }
+        assertRunFence(data.runId, locked.rows[0]!, fence);
+      }
+
       // 1. 仅追加本步增量消息到 run_messages（O(1) 写入，彻底告别 O(N^2) 快照复制）
       for (const item of data.newMessages) {
         await client.query(
@@ -392,12 +541,302 @@ export class PgRunStore implements RunStore {
         UPDATE runs
         SET step_count = $2,
             usage_json = $3,
-            updated_at = NOW()
+            updated_at = clock_timestamp()
         WHERE run_id = $1
         `,
         [data.runId, data.checkpoint.step, JSON.stringify(data.checkpoint.usage)],
       );
     });
+  }
+
+  /**
+   * 模块 4：分布式无锁等待抢占下一个可执行任务（FOR UPDATE SKIP LOCKED + 单调 fencing_token）
+   */
+  async claimNextRun({ workerId, leaseMs }: ClaimNextRunParams): Promise<ClaimedRun | null> {
+    if (!(leaseMs > 0)) {
+      throw new Error(`leaseMs must be > 0, got ${leaseMs}`);
+    }
+
+    const committed = await this.withTransaction('claimNextRun', workerId, async client => {
+      const claimedRes = await client.query<ClaimedRunRow>(
+        `
+        WITH candidate AS (
+          SELECT run_id, status
+          FROM runs
+          WHERE (status = 'queued' AND next_attempt_at <= clock_timestamp())
+             OR (
+               status = 'running'
+               AND attempt_count < max_attempts
+               AND (
+                 (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+                 OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
+               )
+             )
+          ORDER BY created_at ASC
+          FOR UPDATE SKIP LOCKED
+          LIMIT 1
+        )
+        UPDATE runs AS r
+        SET status           = 'running',
+            lease_owner      = $1,
+            lease_expires_at = clock_timestamp() + ($2::double precision * interval '1 millisecond'),
+            fencing_token    = r.fencing_token + 1,
+            attempt_count    = r.attempt_count + 1,
+            started_at       = COALESCE(r.started_at, clock_timestamp()),
+            updated_at       = clock_timestamp(),
+            last_seq         = r.last_seq + 1
+        FROM candidate AS c
+        WHERE r.run_id = c.run_id
+        RETURNING r.*, c.status AS previous_status
+        `,
+        [workerId, leaseMs],
+      );
+
+      const row = claimedRes.rows[0];
+      if (!row) {
+        return null;
+      }
+
+      const isRecovery = row.previous_status === 'running';
+      const fencingToken = Number(row.fencing_token);
+      const eventType: RunEventType = isRecovery ? 'run.resumed' : 'run.started';
+      const eventPayload: Record<string, unknown> = {
+        status: 'running',
+        workerId,
+        fencingToken,
+        attemptCount: Number(row.attempt_count),
+        ...(isRecovery ? { recovered: true } : {}),
+      };
+
+      const insertedEvent = await client.query<RunEventRow>(
+        `
+        INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
+        VALUES ($1, $2, $3, $4, clock_timestamp())
+        RETURNING run_id, seq, type, payload_json, created_at
+        `,
+        [row.run_id, row.last_seq, eventType, JSON.stringify(eventPayload)],
+      );
+
+      await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
+
+      const run = rowToRunRecord(row);
+      return {
+        run,
+        fence: {
+          runId: row.run_id,
+          ownerId: workerId,
+          fencingToken,
+        },
+        isRecovery,
+        event: rowToRunEvent(insertedEvent.rows[0]!),
+      } satisfies ClaimedRun;
+    });
+
+    if (committed) {
+      this.bus.emit(this.channel(committed.run.runId), committed.event);
+    }
+    return committed;
+  }
+
+  /**
+   * 模块 4：单条 SQL 批量心跳续约（unnest + 围栏令牌校验 + lease_expires_at IS NOT NULL）
+   */
+  async renewLeases({ workerId, leases, leaseMs }: RenewLeasesParams): Promise<string[]> {
+    if (leases.length === 0) {
+      return [];
+    }
+    if (!(leaseMs > 0)) {
+      throw new Error(`leaseMs must be > 0, got ${leaseMs}`);
+    }
+
+    const runIds = leases.map(l => l.runId);
+    const tokens = leases.map(l => l.fencingToken);
+
+    const res = await this.pool.query<{ run_id: string }>(
+      `
+      UPDATE runs
+      SET lease_expires_at = clock_timestamp() + ($4::double precision * interval '1 millisecond'),
+          updated_at       = clock_timestamp()
+      FROM unnest($2::text[], $3::bigint[]) AS v(run_id, fencing_token)
+      WHERE runs.run_id = v.run_id
+        AND runs.lease_owner = $1
+        AND runs.fencing_token = v.fencing_token
+        AND runs.status IN ('running', 'cancelling')
+        AND runs.lease_expires_at IS NOT NULL
+      RETURNING runs.run_id
+      `,
+      [workerId, runIds, tokens, leaseMs],
+    );
+
+    return res.rows.map(r => r.run_id);
+  }
+
+  /**
+   * 模块 4：优雅停机/退出时主动释放租约（仅清空 lease_expires_at，绝不删行或重置 fencing_token）；
+   * 若任务仍处于 running，事务内发送 pg_notify('run_available') 唤醒其他空闲 Worker 立即接管。
+   */
+  async releaseLease(fence: RunFence): Promise<boolean> {
+    return this.withTransaction('releaseLease', fence.runId, async client => {
+      const res = await client.query<{ run_id: string; status: RunStatus }>(
+        `
+        UPDATE runs
+        SET lease_expires_at = NULL,
+            updated_at       = clock_timestamp()
+        WHERE run_id = $1
+          AND lease_owner = $2
+          AND fencing_token = $3::bigint
+          AND lease_expires_at IS NOT NULL
+        RETURNING run_id, status
+        `,
+        [fence.runId, fence.ownerId, fence.fencingToken],
+      );
+      const row = res.rows[0];
+      if (!row) {
+        return false;
+      }
+      if (row.status === 'running') {
+        await client.query(`SELECT pg_notify('run_available', $1)`, [row.run_id]);
+      }
+      return true;
+    });
+  }
+
+  /**
+   * 模块 4：后台收割器（单事务 FOR UPDATE SKIP LOCKED + clock_timestamp()）
+   * 1. 毒丸任务（running + 租约过期 + attempt_count >= max_attempts）-> failed + run.failed
+   * 2. 孤儿取消任务（cancelling + 租约过期）-> cancelled + run.cancelled
+   */
+  async reapExpiredRuns(params?: { limit?: number }): Promise<ReapResult> {
+    const limit = Math.max(1, Math.floor(params?.limit ?? 50));
+
+    const committed = await this.withTransaction('reapExpiredRuns', 'reaper', async client => {
+      const emittedEvents: Array<{ runId: string; event: RunEvent }> = [];
+      const failedRunIds: string[] = [];
+      const cancelledRunIds: string[] = [];
+
+      // 1. 收割超限毒丸任务
+      const poisonRes = await client.query<ReapedPoisonRow>(
+        `
+        WITH expired_poison AS (
+          SELECT run_id
+          FROM runs
+          WHERE status = 'running'
+            AND attempt_count >= max_attempts
+            AND (
+              (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+              OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
+            )
+          ORDER BY lease_expires_at ASC NULLS FIRST
+          FOR UPDATE SKIP LOCKED
+          LIMIT $1
+        )
+        UPDATE runs AS r
+        SET status           = 'failed',
+            stop_reason      = 'error',
+            error_message    = 'Exceeded max_attempts after worker lease expiry',
+            lease_expires_at = NULL,
+            finished_at      = clock_timestamp(),
+            updated_at       = clock_timestamp(),
+            last_seq         = r.last_seq + 1
+        FROM expired_poison AS e
+        WHERE r.run_id = e.run_id
+        RETURNING r.run_id, r.last_seq, r.attempt_count, r.max_attempts
+        `,
+        [limit],
+      );
+
+      for (const row of poisonRes.rows) {
+        const insertedEvent = await client.query<RunEventRow>(
+          `
+          INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
+          VALUES ($1, $2, 'run.failed', $3, clock_timestamp())
+          RETURNING run_id, seq, type, payload_json, created_at
+          `,
+          [
+            row.run_id,
+            row.last_seq,
+            JSON.stringify({
+              status: 'failed',
+              stopReason: 'error',
+              errorMessage: 'Exceeded max_attempts after worker lease expiry',
+              attemptCount: Number(row.attempt_count),
+              maxAttempts: Number(row.max_attempts),
+            }),
+          ],
+        );
+        await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
+        failedRunIds.push(row.run_id);
+        emittedEvents.push({
+          runId: row.run_id,
+          event: rowToRunEvent(insertedEvent.rows[0]!),
+        });
+      }
+
+      // 2. 收割孤儿取消任务
+      const cancellingRes = await client.query<ReapedCancellingRow>(
+        `
+        WITH expired_cancelling AS (
+          SELECT run_id
+          FROM runs
+          WHERE status = 'cancelling'
+            AND (
+              (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
+              OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
+            )
+          ORDER BY lease_expires_at ASC NULLS FIRST
+          FOR UPDATE SKIP LOCKED
+          LIMIT $1
+        )
+        UPDATE runs AS r
+        SET status           = 'cancelled',
+            stop_reason      = 'cancelled',
+            lease_expires_at = NULL,
+            finished_at      = clock_timestamp(),
+            updated_at       = clock_timestamp(),
+            last_seq         = r.last_seq + 1
+        FROM expired_cancelling AS e
+        WHERE r.run_id = e.run_id
+        RETURNING r.run_id, r.last_seq
+        `,
+        [limit],
+      );
+
+      for (const row of cancellingRes.rows) {
+        const insertedEvent = await client.query<RunEventRow>(
+          `
+          INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
+          VALUES ($1, $2, 'run.cancelled', $3, clock_timestamp())
+          RETURNING run_id, seq, type, payload_json, created_at
+          `,
+          [
+            row.run_id,
+            row.last_seq,
+            JSON.stringify({
+              status: 'cancelled',
+              stopReason: 'cancelled',
+              reason: 'Finalized orphaned cancelling run after worker lease expiry',
+            }),
+          ],
+        );
+        await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
+        cancelledRunIds.push(row.run_id);
+        emittedEvents.push({
+          runId: row.run_id,
+          event: rowToRunEvent(insertedEvent.rows[0]!),
+        });
+      }
+
+      return { failedRunIds, cancelledRunIds, emittedEvents };
+    });
+
+    for (const item of committed.emittedEvents) {
+      this.bus.emit(this.channel(item.runId), item.event);
+    }
+
+    return {
+      failedRunIds: committed.failedRunIds,
+      cancelledRunIds: committed.cancelledRunIds,
+    };
   }
 
   async loadRecoveryState(runId: string): Promise<LoopInitialState | undefined> {

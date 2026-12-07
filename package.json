@@ -9,7 +9,9 @@
   ],
   "scripts": {
     "dev": "vite-node apps/api/src/main.ts",
-    "test": "vitest run",
+    "dev:api": "MODE=api vite-node apps/api/src/main.ts",
+    "dev:worker": "MODE=worker vite-node apps/api/src/main.ts",
+    "test": "vitest run --no-file-parallelism",
     "test:watch": "vitest",
     "typecheck": "tsc --noEmit"
   },

@@ -9,7 +9,11 @@ import type {
   StopReason,
   TokenUsage,
 } from '@agent-infra/core';
-import { assertValidTransition, type RunStatus } from './state-machine.js';
+import { assertValidTransition, isTerminalStatus, type RunStatus } from './state-machine.js';
+import { LeaseLostError, type RunFence } from './distributed/fencing.js';
+
+export type { RunFence } from './distributed/fencing.js';
+export type RunStopReason = StopReason | 'error' | 'cancelled';
 
 export type RunEventType =
   | 'run.queued'
@@ -56,13 +60,27 @@ export interface RunRecord {
   startedAt?: string;
   finishedAt?: string;
   report?: DiagnosticReport;
-  stopReason?: StopReason;
+  stopReason?: RunStopReason;
   errorMessage?: string;
   stepCount?: number;
   usage?: TokenUsage;
+  /** 模块 4：分布式租约与抢占调度元数据 */
+  leaseOwner?: string;
+  leaseExpiresAt?: string;
+  fencingToken?: number;
+  attemptCount?: number;
+  maxAttempts?: number;
+  nextAttemptAt?: string;
 }
 
 export type RunRecordPatch = Partial<Omit<RunRecord, 'runId' | 'status' | 'createdAt'>>;
+
+export interface CreateRunWithEventParams {
+  record: RunRecord;
+  eventType?: RunEventType;
+  eventPayload?: Record<string, unknown>;
+  maxAttempts?: number;
+}
 
 export interface TransitionRunWithEventParams {
   runId: string;
@@ -72,12 +90,37 @@ export interface TransitionRunWithEventParams {
   patch?: RunRecordPatch;
   eventType: RunEventType;
   eventPayload?: Record<string, unknown>;
+  /** 可选分布式围栏：提供时在行锁内校验 lease_owner + fencing_token，不匹配抛出 LeaseLostError */
+  fence?: RunFence;
 }
 
 export interface TransitionRunWithEventResult {
   applied: boolean;
   run: RunRecord;
   event?: RunEvent;
+}
+
+export interface ClaimNextRunParams {
+  workerId: string;
+  leaseMs: number;
+}
+
+export interface ClaimedRun {
+  run: RunRecord;
+  fence: RunFence;
+  isRecovery: boolean;
+  event: RunEvent;
+}
+
+export interface RenewLeasesParams {
+  workerId: string;
+  leases: ReadonlyArray<{ runId: string; fencingToken: number }>;
+  leaseMs: number;
+}
+
+export interface ReapResult {
+  failedRunIds: string[];
+  cancelledRunIds: string[];
 }
 
 export type RunEventListener = (event: RunEvent) => void;
@@ -91,6 +134,9 @@ export interface RunStore {
     record: RunRecord,
     eventType?: RunEventType,
     eventPayload?: Record<string, unknown>,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+  createRunWithEvent(
+    params: CreateRunWithEventParams,
   ): Promise<{ run: RunRecord; event: RunEvent }>;
 
   getRun(runId: string): Promise<RunRecord | undefined>;
@@ -108,10 +154,11 @@ export interface RunStore {
     runId: string,
     type: RunEventType,
     payload?: Record<string, unknown>,
+    fence?: RunFence,
   ): Promise<RunEvent>;
 
   /** 单事务原子提交单步增量消息（run_messages）与轻量书签（checkpoints） */
-  commitStepCheckpoint(data: StepCommitData): Promise<void>;
+  commitStepCheckpoint(data: StepCommitData, fence?: RunFence): Promise<void>;
 
   /** 读取最新 Checkpoint 书签及对应的 run_messages（seq <= lastMsgSeq）用于断点续跑 */
   loadRecoveryState(runId: string): Promise<LoopInitialState | undefined>;
@@ -144,10 +191,33 @@ export class InMemoryRunStore implements RunStore {
 
   async createRunWithEvent(
     record: RunRecord,
-    eventType: RunEventType = 'run.queued',
-    eventPayload: Record<string, unknown> = { status: record.status },
+    eventType?: RunEventType,
+    eventPayload?: Record<string, unknown>,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+  async createRunWithEvent(
+    params: CreateRunWithEventParams,
+  ): Promise<{ run: RunRecord; event: RunEvent }>;
+  async createRunWithEvent(
+    recordOrParams: RunRecord | CreateRunWithEventParams,
+    eventTypeArg?: RunEventType,
+    eventPayloadArg?: Record<string, unknown>,
   ): Promise<{ run: RunRecord; event: RunEvent }> {
-    const copy = { ...record };
+    const isParamsObj = 'record' in recordOrParams;
+    const record = isParamsObj ? recordOrParams.record : recordOrParams;
+    const eventType = isParamsObj
+      ? (recordOrParams.eventType ?? 'run.queued')
+      : (eventTypeArg ?? 'run.queued');
+    const eventPayload = isParamsObj
+      ? (recordOrParams.eventPayload ?? { status: record.status })
+      : (eventPayloadArg ?? { status: record.status });
+    const maxAttempts = isParamsObj
+      ? (recordOrParams.maxAttempts ?? record.maxAttempts)
+      : record.maxAttempts;
+
+    const copy: RunRecord = {
+      ...record,
+      ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+    };
     this.runs.set(record.runId, copy);
     this.eventLogs.set(record.runId, []);
     this.seqCounters.set(record.runId, 0);
@@ -178,7 +248,14 @@ export class InMemoryRunStore implements RunStore {
   ): Promise<TransitionRunWithEventResult | null> {
     const current = this.runs.get(params.runId);
     if (!current) {
+      if (params.fence) {
+        throw new LeaseLostError(params.fence, `Run "${params.runId}" not found`);
+      }
       return null;
+    }
+
+    if (params.fence) {
+      this.assertFence(current, params.fence);
     }
 
     if (params.expectedStatuses && !params.expectedStatuses.includes(current.status)) {
@@ -193,6 +270,9 @@ export class InMemoryRunStore implements RunStore {
       status: params.to,
       updatedAt: new Date().toISOString(),
     };
+    if (isTerminalStatus(params.to)) {
+      delete updated.leaseExpiresAt;
+    }
     this.runs.set(params.runId, updated);
 
     const event = await this.appendEvent(
@@ -208,7 +288,16 @@ export class InMemoryRunStore implements RunStore {
     runId: string,
     type: RunEventType,
     payload: Record<string, unknown> = {},
+    fence?: RunFence,
   ): Promise<RunEvent> {
+    const run = this.runs.get(runId);
+    if (fence) {
+      if (!run) {
+        throw new LeaseLostError(fence, `Run "${runId}" not found`);
+      }
+      this.assertFence(run, fence);
+    }
+
     const log = this.eventLogs.get(runId);
     if (!log) {
       throw new Error(`Event log for run "${runId}" not found`);
@@ -230,10 +319,17 @@ export class InMemoryRunStore implements RunStore {
     return event;
   }
 
-  async commitStepCheckpoint(data: StepCommitData): Promise<void> {
+  async commitStepCheckpoint(data: StepCommitData, fence?: RunFence): Promise<void> {
     const run = this.runs.get(data.runId);
     if (!run) {
+      if (fence) {
+        throw new LeaseLostError(fence, `Run "${data.runId}" not found`);
+      }
       throw new Error(`Run "${data.runId}" not found`);
+    }
+
+    if (fence) {
+      this.assertFence(run, fence);
     }
 
     const msgMap = this.messagesByRun.get(data.runId) ?? new Map<number, Message>();
@@ -311,6 +407,21 @@ export class InMemoryRunStore implements RunStore {
 
   getListenerCount(runId: string): number {
     return this.bus.listenerCount(this.channel(runId));
+  }
+
+  private assertFence(run: RunRecord, fence: RunFence): void {
+    const currentToken = run.fencingToken ?? 0;
+    if (
+      fence.runId !== run.runId ||
+      run.leaseOwner !== fence.ownerId ||
+      currentToken !== fence.fencingToken ||
+      !run.leaseExpiresAt
+    ) {
+      throw new LeaseLostError(
+        fence,
+        `Fence mismatch for run "${run.runId}": expected active lease (${fence.ownerId}, token=${fence.fencingToken}), got (${run.leaseOwner ?? 'null'}, token=${currentToken}, leaseExpiresAt=${run.leaseExpiresAt ?? 'null'})`,
+      );
+    }
   }
 
   private channel(runId: string): string {

@@ -1,6 +1,7 @@
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { z } from 'zod';
-import type { RunManager } from './run-manager.js';
+import type { RunController } from './distributed/distributed-run-manager.js';
+import type { ClusterEventBus } from './distributed/event-bus.js';
 import type { RunStore } from './run-store.js';
 import { handleSseStream, parseAfterSeq } from './sse.js';
 
@@ -14,12 +15,15 @@ const CreateRunBodySchema = z.object({
       maxRepeatedToolCalls: z.number().int().min(1).optional(),
     })
     .optional(),
+  maxAttempts: z.number().int().min(1).optional(),
 });
 
 export interface CreateRunServerOptions {
   store: RunStore;
-  manager: RunManager;
+  manager: RunController;
   heartbeatMs?: number;
+  eventBus?: ClusterEventBus;
+  sseFallbackPollMs?: number;
 }
 
 function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
@@ -51,7 +55,7 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
  *   POST /runs/:id/cancel  -> 200 OK + 取消结果（遵循状态机与终态幂等保护）
  */
 export function createRunServer(options: CreateRunServerOptions): Server {
-  const { store, manager, heartbeatMs } = options;
+  const { store, manager, heartbeatMs, eventBus, sseFallbackPollMs } = options;
 
   return http.createServer(async (req, res) => {
     try {
@@ -104,6 +108,8 @@ export function createRunServer(options: CreateRunServerOptions): Server {
           runId,
           afterSeq,
           heartbeatMs,
+          eventBus,
+          fallbackPollMs: sseFallbackPollMs,
         });
         return;
       }

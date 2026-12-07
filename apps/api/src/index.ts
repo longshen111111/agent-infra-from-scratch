@@ -7,3 +7,8 @@ export * from './db/schema.js';
 export * from './db/pg-run-store.js';
 export * from './db/pg-side-effects.js';
 export * from './tools/durable-tools.js';
+export * from './distributed/fencing.js';
+export * from './distributed/event-bus.js';
+export * from './distributed/distributed-run-manager.js';
+export * from './distributed/worker-runtime.js';
+export { validateRuntimeModeConfig, type RuntimeMode, type RuntimeModeConfig } from './main.js';
