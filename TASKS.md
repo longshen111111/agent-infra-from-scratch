@@ -73,12 +73,12 @@
   - 预计改动文件：`apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-distributed-flow.pg.test.ts`, `apps/api/src/hitl-distributed-faults.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-distributed-flow.pg.test.ts apps/api/src/hitl-distributed-faults.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PostgreSQL 16 上全量通过 AC-3、AC-4、AC-5、AC-6，且全部改动文件均 ≤ 1000 行。
 
-- [>] **T9** 补齐单文件 ≤ 1000 行与未使用代码机械检查并接入 `verify`（`dev-1`）
+- [x] **T9** 补齐单文件 ≤ 1000 行与未使用代码机械检查并接入 `verify`（`dev-1`，`7df6c8c`）
   - 依赖：T1, T8
   - 预计改动文件：`tsconfig.base.json`, `packages/core/src/stable-json.ts`, `scripts/verify.mjs`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，输出包含 `noUnusedLocals`/`noUnusedParameters` 类型检查通过与手写源码单文件 ≤ 1000 行检查通过（排除 `node_modules/` 与 `.cindy-worktrees/`），模块 1–4 既有 41 项测试零回归。
 
-- [ ] **T10** 跨平台测试兼容改造与「一次真实运行（Smoke Run）」接入 `verify`
+- [>] **T10** 跨平台测试兼容改造与「一次真实运行（Smoke Run）」接入 `verify`（`dev-3`）
   - 依赖：T1, T7, T9
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/test-helpers/distributed-worker-proc.ts`, `apps/api/src/durable-execution.pg.test.ts`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`, `scripts/smoke-run.mjs`, `scripts/verify.mjs`
   - 完成标准：`node scripts/smoke-run.mjs` 与 `node scripts/verify.mjs` 退出码均为 0；移除测试与脚本中 Unix 专属 `vite-node` 路径和 `SIGKILL`/`SIGTERM` 平台假设，`main.ts` 支持 `PORT=0` 输出实际绑定地址与跨平台优雅关停，`smoke-run.mjs` 真实启动本地服务走通 `POST /runs` -> SSE `run.completed` 并干净退出。
