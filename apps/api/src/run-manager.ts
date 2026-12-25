@@ -2,21 +2,38 @@ import crypto from 'node:crypto';
 import {
   runAgentLoop,
   type BudgetConfig,
+  type CompactionState,
+  type ContextCompactor,
+  type ContextPolicy,
   type LanguageModel,
   type LoopInitialState,
   type LoopOutcome,
   type LoopProgressEvent,
+  type Message,
+  type RecalledMemory,
   type RetryPolicy,
   type SandboxExecutionAuditInput,
   type StepCommitData,
   type ToolDefinition,
   type ToolSandboxBackend,
 } from '@agent-infra/core';
+import {
+  AsyncThreadCompactionRunner,
+  assembleRunContext,
+  buildTurnAssistantSummary,
+  finalizeRunThreadAndMemory,
+  type AssembledRunContext,
+  type ContextEventEmitter,
+  type ThreadSummaryMode,
+} from './context-assembly.js';
+import type { CreateRunOptions, RunController } from './distributed/distributed-run-manager.js';
 import { mapLoopEvent } from './loop-events.js';
 import type { DecideApprovalParams, DecideApprovalResult } from './approvals.js';
+import type { MemoryStore } from './memory-store.js';
 import { isTerminalStatus } from './state-machine.js';
 import type { RunRecord, RunStore } from './run-store.js';
 import type { SandboxAuditStore } from './sandbox-audit.js';
+import type { ThreadStore } from './thread-store.js';
 
 export interface CreateRunInput {
   userPrompt: string;
@@ -40,6 +57,15 @@ export interface RunExecutionFactoryParams {
   onCheckpoint: (data: StepCommitData) => Promise<void>;
   sandboxBackend?: ToolSandboxBackend;
   onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void>;
+  threadId?: string;
+  priorMessages?: readonly Message[];
+  threadSummary?: string;
+  recalledMemories?: readonly RecalledMemory[];
+  contextPolicy?: ContextPolicy;
+  compactionModel?: LanguageModel;
+  contextCompactor?: ContextCompactor;
+  initialCompactionState?: CompactionState;
+  onCompaction?: (state: CompactionState, step: number) => Promise<void> | void;
 }
 
 export type RunExecutor = (params: RunExecutionFactoryParams) => Promise<LoopOutcome>;
@@ -56,6 +82,16 @@ export interface RunManagerOptions {
   defaultApprovalTimeoutMs?: number;
   sandboxBackend?: ToolSandboxBackend;
   sandboxAuditStore?: SandboxAuditStore;
+  threadStore?: ThreadStore;
+  memoryStore?: MemoryStore;
+  contextPolicy?: ContextPolicy;
+  compactionModel?: LanguageModel;
+  contextCompactor?: ContextCompactor;
+  threadSummaryMode?: ThreadSummaryMode;
+  maxHistoryTurns?: number;
+  memoryTopK?: number;
+  memoryMinScore?: number;
+  onThreadCompactionError?: (err: Error, threadId: string) => void;
 }
 
 const DEFAULT_BUDGET: BudgetConfig = {
@@ -74,22 +110,55 @@ const DEFAULT_BUDGET: BudgetConfig = {
  * 3. recoverIncompleteRuns：进程重启后扫描 queued / running / cancelling 任务，自动收敛或断点续跑。
  * 4. cancelRun：单事务行锁保护下的状态迁移 + AbortSignal 注入 + 终态幂等保护。
  */
-export class RunManager {
+export class RunManager implements RunController {
   private readonly store: RunStore;
   private readonly executor: RunExecutor;
   private readonly defaultApprovalTimeoutMs?: number;
   private readonly sandboxBackend?: ToolSandboxBackend;
   private readonly sandboxAuditStore?: SandboxAuditStore;
+  private readonly threadStore?: ThreadStore;
+  private readonly memoryStore?: MemoryStore;
+  private readonly contextPolicy?: ContextPolicy;
+  private readonly compactionModel?: LanguageModel;
+  private readonly contextCompactor?: ContextCompactor;
+  private readonly threadSummaryMode: ThreadSummaryMode;
+  private readonly maxHistoryTurns?: number;
+  private readonly memoryTopK?: number;
+  private readonly memoryMinScore?: number;
+  private readonly llmRetryPolicy?: Partial<RetryPolicy>;
+  private readonly threadCompactionRunner?: AsyncThreadCompactionRunner;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly inFlightExecutions = new Map<string, Promise<void>>();
+  private readonly deferredRuns = new Map<string, CreateRunInput>();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
     this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
     this.sandboxBackend = options.sandboxBackend;
     this.sandboxAuditStore = options.sandboxAuditStore;
+    this.threadStore = options.threadStore;
+    this.memoryStore = options.memoryStore;
+    this.contextPolicy = options.contextPolicy;
+    this.compactionModel = options.compactionModel;
+    this.contextCompactor = options.contextCompactor;
+    this.threadSummaryMode = options.threadSummaryMode ?? 'async';
+    this.maxHistoryTurns = options.maxHistoryTurns;
+    this.memoryTopK = options.memoryTopK;
+    this.memoryMinScore = options.memoryMinScore;
+    this.llmRetryPolicy = options.llmRetryPolicy;
     const defaultBudget = options.defaultBudget ?? DEFAULT_BUDGET;
     const llmRetryPolicy = options.llmRetryPolicy;
+
+    if (this.threadStore) {
+      this.threadCompactionRunner = new AsyncThreadCompactionRunner({
+        threadStore: this.threadStore,
+        contextCompactor: this.contextCompactor,
+        compactionModel: this.compactionModel,
+        llmRetryPolicy: this.llmRetryPolicy,
+        maxHistoryTurns: this.maxHistoryTurns,
+        onError: options.onThreadCompactionError,
+      });
+    }
 
     if (options.executor) {
       this.executor = options.executor;
@@ -108,6 +177,15 @@ export class RunManager {
         onCheckpoint,
         sandboxBackend,
         onSandboxExecution,
+        threadId,
+        priorMessages,
+        threadSummary,
+        recalledMemories,
+        contextPolicy,
+        compactionModel,
+        contextCompactor,
+        initialCompactionState,
+        onCompaction,
       }) => {
         const budget: BudgetConfig = {
           maxSteps: input.budget?.maxSteps ?? defaultBudget.maxSteps,
@@ -130,6 +208,15 @@ export class RunManager {
           onCheckpoint,
           sandboxBackend,
           onSandboxExecution,
+          threadId,
+          priorMessages,
+          threadSummary,
+          recalledMemories,
+          contextPolicy,
+          compactionModel,
+          contextCompactor,
+          initialCompactionState,
+          onCompaction,
         });
       };
     }
@@ -151,10 +238,22 @@ export class RunManager {
     }
   }
 
-  async createRun(input: CreateRunInput): Promise<RunRecord> {
+  async waitForBackgroundCompactions(): Promise<void> {
+    await this.threadCompactionRunner?.waitForIdle();
+  }
+
+  async close(): Promise<void> {
+    await this.threadCompactionRunner?.close();
+  }
+
+  async createRun(input: CreateRunInput, options?: CreateRunOptions): Promise<RunRecord> {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
     const approvalTimeoutMs = input.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs;
+    const normalizedInput: CreateRunInput = {
+      ...input,
+      ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
+    };
 
     const { run } = await this.store.createRunWithEvent(
       {
@@ -171,19 +270,27 @@ export class RunManager {
       { status: 'queued' },
     );
 
-    // Fire-and-forget 异步调度：HTTP 接口立即返回 202，不阻塞在循环上
+    if (options?.deferStart) {
+      this.deferredRuns.set(runId, normalizedInput);
+      return run;
+    }
+
     setImmediate(() => {
-      void this.launchRun(
-        runId,
-        {
-          ...input,
-          ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
-        },
-        false,
-      );
+      void this.launchRun(runId, normalizedInput, false);
     });
 
     return run;
+  }
+
+  startDeferredRun(runId: string): void {
+    const input = this.deferredRuns.get(runId);
+    if (!input) {
+      return;
+    }
+    this.deferredRuns.delete(runId);
+    setImmediate(() => {
+      void this.launchRun(runId, input, false);
+    });
   }
 
   async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
@@ -222,7 +329,7 @@ export class RunManager {
       }
 
       if (run.status === 'cancelling') {
-        await this.store.transitionRunWithEvent({
+        const res = await this.store.transitionRunWithEvent({
           runId: run.runId,
           expectedStatuses: ['cancelling'],
           to: 'cancelled',
@@ -236,6 +343,17 @@ export class RunManager {
             reason: 'Finalized cancelling run during crash recovery',
           },
         });
+        if (res?.applied && this.threadStore) {
+          await this.threadStore.completeTurn({
+            runId: run.runId,
+            status: 'cancelled',
+            assistantSummary: buildTurnAssistantSummary({
+              status: 'cancelled',
+              stopReason: 'aborted',
+              errorMessage: 'Finalized cancelling run during crash recovery',
+            }),
+          });
+        }
         recoveredIds.push(run.runId);
         continue;
       }
@@ -299,6 +417,18 @@ export class RunManager {
       });
       if (!res) return null;
       if (res.applied) {
+        this.deferredRuns.delete(runId);
+        if (this.threadStore) {
+          await this.threadStore.completeTurn({
+            runId,
+            status: 'cancelled',
+            assistantSummary: buildTurnAssistantSummary({
+              status: 'cancelled',
+              stopReason: 'aborted',
+              errorMessage: 'Cancelled while queued',
+            }),
+          });
+        }
         return { run: res.run, changed: true, alreadyTerminal: false };
       }
       // 并发窗口：期间状态已变，按最新状态重新决策
@@ -323,6 +453,18 @@ export class RunManager {
       });
       if (!res) return null;
       if (res.applied) {
+        this.deferredRuns.delete(runId);
+        if (this.threadStore) {
+          await this.threadStore.completeTurn({
+            runId,
+            status: 'cancelled',
+            assistantSummary: buildTurnAssistantSummary({
+              status: 'cancelled',
+              stopReason: 'aborted',
+              errorMessage: 'Cancelled while waiting for approval',
+            }),
+          });
+        }
         return { run: res.run, changed: true, alreadyTerminal: false };
       }
       return this.cancelRun(runId);
@@ -408,18 +550,35 @@ export class RunManager {
 
     const controller = new AbortController();
     this.activeControllers.set(runId, controller);
+    let assembled: AssembledRunContext | undefined;
+
+    const emitEvent: ContextEventEmitter = async (type, payload) => {
+      const current = await this.store.getRun(runId);
+      if (!current || isTerminalStatus(current.status)) return;
+      await this.store.appendEvent(runId, type, payload);
+    };
 
     try {
+      assembled = await assembleRunContext({
+        runId,
+        userPrompt: input.userPrompt,
+        isRecovery: Boolean(initialState),
+        threadStore: this.threadStore,
+        memoryStore: this.memoryStore,
+        maxHistoryTurns: this.maxHistoryTurns,
+        memoryTopK: this.memoryTopK,
+        memoryMinScore: this.memoryMinScore,
+        emitEvent,
+      });
+
       const outcome = await this.executor({
         runId,
         input,
         abortSignal: controller.signal,
         initialState,
         onEvent: async loopEvent => {
-          const current = await this.store.getRun(runId);
-          if (!current || isTerminalStatus(current.status)) return;
           const mapped = mapLoopEvent(loopEvent);
-          await this.store.appendEvent(runId, mapped.type, mapped.payload);
+          await emitEvent(mapped.type, mapped.payload);
         },
         onCheckpoint: async data => {
           await this.store.commitStepCheckpoint(data);
@@ -432,11 +591,36 @@ export class RunManager {
               },
             }
           : {}),
+        ...(assembled.thread ? { threadId: assembled.thread.threadId } : {}),
+        ...(assembled.priorMessages ? { priorMessages: assembled.priorMessages } : {}),
+        ...(assembled.threadSummary !== undefined
+          ? { threadSummary: assembled.threadSummary }
+          : {}),
+        ...(assembled.recalledMemories ? { recalledMemories: assembled.recalledMemories } : {}),
+        ...(this.contextPolicy ? { contextPolicy: this.contextPolicy } : {}),
+        ...(this.compactionModel ? { compactionModel: this.compactionModel } : {}),
+        ...(this.contextCompactor ? { contextCompactor: this.contextCompactor } : {}),
+        ...(assembled.initialCompactionState
+          ? { initialCompactionState: assembled.initialCompactionState }
+          : {}),
+        ...(this.threadStore
+          ? {
+              onCompaction: async state => {
+                await this.threadStore!.saveRunCompaction(runId, state);
+              },
+            }
+          : {}),
       });
 
-      await this.finalizeFromOutcome(runId, outcome, controller.signal.aborted);
+      await this.finalizeFromOutcome(
+        runId,
+        outcome,
+        controller.signal.aborted,
+        assembled,
+        emitEvent,
+      );
     } catch (err) {
-      await this.finalizeFromError(runId, err, controller.signal.aborted);
+      await this.finalizeFromError(runId, err, controller.signal.aborted, assembled, emitEvent);
     } finally {
       // 无条件清理 AbortController，防止内存泄漏
       this.activeControllers.delete(runId);
@@ -447,6 +631,8 @@ export class RunManager {
     runId: string,
     outcome: LoopOutcome,
     wasAborted: boolean,
+    assembled?: AssembledRunContext,
+    emitEvent?: ContextEventEmitter,
   ): Promise<void> {
     const current = await this.store.getRun(runId);
     if (!current || isTerminalStatus(current.status)) {
@@ -460,6 +646,19 @@ export class RunManager {
       current.status === 'cancelling' ||
       (outcome.status === 'stopped' && outcome.stopReason === 'aborted')
     ) {
+      await finalizeRunThreadAndMemory({
+        runId,
+        userPrompt: current.userPrompt,
+        status: 'cancelled',
+        stopReason: 'aborted',
+        assistantSummary: buildTurnAssistantSummary({
+          status: 'cancelled',
+          stopReason: 'aborted',
+        }),
+        thread: assembled?.thread,
+        threadStore: this.threadStore,
+        emitEvent,
+      });
       await this.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running', 'cancelling'],
@@ -481,7 +680,28 @@ export class RunManager {
     }
 
     if (outcome.status === 'completed') {
-      await this.store.transitionRunWithEvent({
+      const finalized = await finalizeRunThreadAndMemory({
+        runId,
+        userPrompt: current.userPrompt,
+        status: 'completed',
+        report: outcome.report,
+        stopReason: outcome.stopReason,
+        assistantSummary: buildTurnAssistantSummary({
+          status: 'completed',
+          report: outcome.report,
+          stopReason: outcome.stopReason,
+        }),
+        thread: assembled?.thread,
+        threadStore: this.threadStore,
+        memoryStore: this.memoryStore,
+        emitEvent,
+        threadSummaryMode: this.threadSummaryMode,
+        maxHistoryTurns: this.maxHistoryTurns,
+        contextCompactor: this.contextCompactor,
+        compactionModel: this.compactionModel,
+        llmRetryPolicy: this.llmRetryPolicy,
+      });
+      const transitioned = await this.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running'],
         to: 'completed',
@@ -501,6 +721,40 @@ export class RunManager {
           usage: outcome.usage,
         },
       });
+      if (transitioned && !transitioned.applied && transitioned.run.status === 'cancelling') {
+        if (this.threadStore) {
+          await this.threadStore.completeTurn({
+            runId,
+            status: 'cancelled',
+            assistantSummary: buildTurnAssistantSummary({
+              status: 'cancelled',
+              stopReason: 'aborted',
+              errorMessage: 'Cancelled during completion finalization',
+            }),
+          });
+        }
+        await this.store.transitionRunWithEvent({
+          runId,
+          expectedStatuses: ['cancelling'],
+          to: 'cancelled',
+          patch: {
+            stopReason: 'aborted',
+            stepCount: outcome.stepCount,
+            usage: outcome.usage,
+            finishedAt,
+          },
+          eventType: 'run.cancelled',
+          eventPayload: {
+            status: 'cancelled',
+            stopReason: 'aborted',
+            stepCount: outcome.stepCount,
+          },
+        });
+        return;
+      }
+      if (transitioned?.applied && finalized.needsAsyncRollingSummary && finalized.threadId) {
+        this.threadCompactionRunner?.schedule(finalized.threadId);
+      }
       return;
     }
 
@@ -522,6 +776,21 @@ export class RunManager {
     }
 
     if (outcome.status === 'stopped') {
+      await finalizeRunThreadAndMemory({
+        runId,
+        userPrompt: current.userPrompt,
+        status: 'failed',
+        stopReason: outcome.stopReason,
+        errorMessage: outcome.reasonDetail,
+        assistantSummary: buildTurnAssistantSummary({
+          status: 'failed',
+          stopReason: outcome.stopReason,
+          errorMessage: outcome.reasonDetail,
+        }),
+        thread: assembled?.thread,
+        threadStore: this.threadStore,
+        emitEvent,
+      });
       await this.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running', 'cancelling'],
@@ -549,6 +818,8 @@ export class RunManager {
     runId: string,
     err: unknown,
     wasAborted: boolean,
+    assembled?: AssembledRunContext,
+    emitEvent?: ContextEventEmitter,
   ): Promise<void> {
     const current = await this.store.getRun(runId);
     if (!current || isTerminalStatus(current.status)) {
@@ -559,6 +830,21 @@ export class RunManager {
     const message = err instanceof Error ? err.message : String(err);
 
     if (wasAborted || current.status === 'cancelling') {
+      await finalizeRunThreadAndMemory({
+        runId,
+        userPrompt: current.userPrompt,
+        status: 'cancelled',
+        stopReason: 'aborted',
+        errorMessage: message,
+        assistantSummary: buildTurnAssistantSummary({
+          status: 'cancelled',
+          stopReason: 'aborted',
+          errorMessage: message,
+        }),
+        thread: assembled?.thread,
+        threadStore: this.threadStore,
+        emitEvent,
+      });
       await this.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running', 'cancelling'],
@@ -578,6 +864,19 @@ export class RunManager {
       return;
     }
 
+    await finalizeRunThreadAndMemory({
+      runId,
+      userPrompt: current.userPrompt,
+      status: 'failed',
+      errorMessage: message,
+      assistantSummary: buildTurnAssistantSummary({
+        status: 'failed',
+        errorMessage: message,
+      }),
+      thread: assembled?.thread,
+      threadStore: this.threadStore,
+      emitEvent,
+    });
     await this.store.transitionRunWithEvent({
       runId,
       expectedStatuses: ['running', 'cancelling'],
