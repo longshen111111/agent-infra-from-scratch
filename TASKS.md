@@ -43,14 +43,14 @@
   - 预计改动文件：`packages/core/src/types.ts`, `packages/core/src/tool.ts`, `packages/core/src/loop.ts`, `packages/core/src/approval.test.ts`, `apps/api/src/run-manager.ts`, `apps/api/src/distributed/worker-runtime.ts`
   - 完成标准：`npx vitest run packages/core/src/approval.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；全仓 `tsc --noEmit` 无错误（对 `run-manager.ts` 与 `worker-runtime.ts` 做 `LoopOutcome` 最小类型收窄）；AC-1 覆盖同轮多工具 `[readLogs, createTicket, postNotice]` 挂起、批准后精确执行 1 次且不重跑 LLM/前置工具与零重复计费、拒绝后严格执行 0 次并回注确定性拒绝消息、非法参数不触发审批与恢复参数缺失显式抛错。
 
-- [>] **T3** 扩展 7 态状态机、审批类型契约与 PostgreSQL Schema（`run_approvals` 与 `checkpoints` 演进）（`dev-3`）
+- [x] **T3** 扩展 7 态状态机、审批类型契约与 PostgreSQL Schema（`run_approvals` 与 `checkpoints` 演进）（`dev-3`，`c671cf5`）
   - 依赖：T1（与 T2 并行先开工并 commit，待 T1 合并后 merge 主分支跑 verify）
   - 预计改动文件：`apps/api/src/state-machine.ts`, `apps/api/src/approvals.ts`, `apps/api/src/db/schema.ts`, `apps/api/src/approval-schema.test.ts`
   - 完成标准：`npx vitest run apps/api/src/approval-schema.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 7 态状态机全部合法/非法迁移、`ensureSchema` 幂等升级既有 `runs.status` 约束、`runs.approval_timeout_ms` 列、`checkpoints.pending_approval_json` 列、`run_approvals` 表与唯一约束/部分索引及 `truncateAllTables` 清理生效。
 
-- [ ] **T4** 扩展 `RunStore` 审批契约与 `InMemoryRunStore` 实现
+- [>] **T4** 扩展 `RunStore` 审批契约与 `InMemoryRunStore` 实现（`dev-2`）
   - 依赖：T1, T2, T3
-  - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/index.ts`, `apps/api/src/in-memory-approval-store.test.ts`
+  - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/index.ts`, `apps/api/src/db/pg-run-store.ts`（仅新增接口最小显式抛错占位，待 T5 实现）, `apps/api/src/in-memory-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/in-memory-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖新增事件类型（`approval.requested` / `run.suspended` / `approval.decided`）、`RunRecord`（`pendingApprovalId` / `approvalTimeoutMs`）、`InMemoryRunStore` 的 `suspendRunForApproval`（含 fence 校验与清租约）、`decideApproval`（幂等/冲突/回 `queued`）、`getApproval`、`listApprovalsByRun`、`loadRecoveryState`（含 `pendingApproval` 与 `approvalResolution`）、`waiting_approval -> cancelled` 联动取消及 `reapExpiredApprovals`。
 
 - [ ] **T5** 实现 `PgRunStore` 与 `pg-approval-store.ts` 审批原子事务与恢复判定
