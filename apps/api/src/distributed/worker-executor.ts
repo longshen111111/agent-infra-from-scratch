@@ -10,6 +10,7 @@ import {
 import type { PgRunStore } from '../db/pg-run-store.js';
 import { mapLoopEvent } from '../loop-events.js';
 import type { ClaimedRun, RunRecord } from '../run-store.js';
+import { InvalidRunTransitionError } from '../state-machine.js';
 import { isLeaseLostError, LeaseLostError, type RunFence } from './fencing.js';
 
 export interface WorkerRunContext {
@@ -281,16 +282,39 @@ async function finalizeFromOutcome(
         timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
           ? new Date(Date.now() + timeoutMs).toISOString()
           : undefined;
-      await deps.store.suspendRunForApproval({
-        runId,
-        approvalId: outcome.pendingApproval.approvalId,
-        step: outcome.pendingApproval.step,
-        toolCallId: outcome.pendingApproval.toolCall.id,
-        toolName: outcome.pendingApproval.toolCall.name,
-        arguments: outcome.pendingApproval.toolCall.arguments,
-        ...(expiresAt !== undefined ? { expiresAt } : {}),
-        fence,
-      });
+      try {
+        await deps.store.suspendRunForApproval({
+          runId,
+          approvalId: outcome.pendingApproval.approvalId,
+          step: outcome.pendingApproval.step,
+          toolCallId: outcome.pendingApproval.toolCall.id,
+          toolName: outcome.pendingApproval.toolCall.name,
+          arguments: outcome.pendingApproval.toolCall.arguments,
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
+          fence,
+        });
+      } catch (err) {
+        if (err instanceof InvalidRunTransitionError && err.from === 'cancelling') {
+          await transitionToCancelled(
+            deps,
+            active,
+            {
+              stopReason: 'cancelled',
+              stepCount: outcome.stepCount,
+              usage: outcome.usage,
+              finishedAt,
+            },
+            {
+              status: 'cancelled',
+              stopReason: 'cancelled',
+              stepCount: outcome.stepCount,
+            },
+          );
+          active.finalized = true;
+          return;
+        }
+        throw err;
+      }
       active.finalized = true;
       return;
     }

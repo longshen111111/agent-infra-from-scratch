@@ -518,4 +518,76 @@ describe('Module 5 HITL Distributed Faults (AC-5 & AC-6, Real PG 16)', () => {
     expect(gatedExecuted).toBe(0);
     expect((await store.getRun(created.runId))?.status).toBe('failed');
   });
+
+  it('AC-5c: converges suspended run to cancelled when cancelRun wins the race before suspendRunForApproval locks the row', async () => {
+    const store = new PgRunStore({ pool });
+    const manager = new DistributedRunManager({ store });
+    const bus = await createBus(['run_available', 'run_cancel']);
+    const runtimeErrors: Error[] = [];
+    let cancelledBeforeSuspend = false;
+
+    const origSuspend = store.suspendRunForApproval.bind(store);
+    const racedStore = new Proxy(store, {
+      get(target, prop, receiver) {
+        if (prop === 'suspendRunForApproval') {
+          return async (...args: Parameters<PgRunStore['suspendRunForApproval']>) => {
+            if (!cancelledBeforeSuspend) {
+              cancelledBeforeSuspend = true;
+              const cancelRes = await manager.cancelRun(args[0].runId);
+              expect(cancelRes?.run.status).toBe('cancelling');
+            }
+            return origSuspend(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+
+    let gatedExecuted = 0;
+    const worker = new WorkerRuntime({
+      workerId: 'worker-cancel-race',
+      store: racedStore,
+      eventBus: bus,
+      maxConcurrency: 1,
+      leaseMs: 5_000,
+      minBackoffMs: 20,
+      maxBackoffMs: 100,
+      reaperIntervalMs: 0,
+      toolsFactory: () => [
+        defineTool({
+          name: 'create_ticket',
+          description: 'gated',
+          inputSchema: z.object({ title: z.string() }),
+          requiresApproval: true,
+          execute: () => {
+            gatedExecuted += 1;
+            return { ticketId: 'INC-NEVER' };
+          },
+        }),
+      ],
+      modelFactory: () =>
+        new ScriptedMockModel([
+          {
+            finishReason: 'tool_calls',
+            toolCalls: [{ id: 'tc_race', name: 'create_ticket', arguments: { title: 'race' } }],
+            usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+          },
+        ]),
+      onError: err => runtimeErrors.push(err),
+    });
+    activeWorkers.push(worker);
+    await worker.start();
+
+    const run = await manager.createRun({ userPrompt: 'CANCEL_SUSPEND_RACE' });
+    await waitForCondition(async () => cancelledBeforeSuspend && worker.activeRunCount === 0);
+
+    expect(runtimeErrors).toEqual([]);
+    const finalRun = await store.getRun(run.runId);
+    expect(finalRun?.status).toBe('cancelled');
+    expect(finalRun?.stopReason).toBe('cancelled');
+    expect(await store.listApprovalsByRun(run.runId)).toEqual([]);
+    expect(gatedExecuted).toBe(0);
+    const events = await store.listEventsAfter(run.runId, 0);
+    expect(events.at(-1)?.type).toBe('run.cancelled');
+  });
 });
