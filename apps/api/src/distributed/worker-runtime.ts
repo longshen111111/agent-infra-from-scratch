@@ -1,24 +1,23 @@
 import crypto from 'node:crypto';
-import {
-  runAgentLoop,
-  type BudgetConfig,
-  type LanguageModel,
-  type LoopInitialState,
-  type LoopOutcome,
-  type LoopProgressEvent,
-  type RetryPolicy,
-  type ToolDefinition,
+import type {
+  BudgetConfig,
+  LanguageModel,
+  RetryPolicy,
+  ToolDefinition,
 } from '@agent-infra/core';
 import type { PgRunStore } from '../db/pg-run-store.js';
-import type { ClaimedRun, RunEventType, RunRecord } from '../run-store.js';
+import type { ClaimedRun } from '../run-store.js';
 import type { ClusterEventBus } from './event-bus.js';
-import { isLeaseLostError, LeaseLostError, type RunFence } from './fencing.js';
+import type { LeaseLostError } from './fencing.js';
+import {
+  executeClaimedRun,
+  triggerLeaseLost,
+  type ActiveRunState,
+  type WorkerExecutionDeps,
+  type WorkerRunContext,
+} from './worker-executor.js';
 
-export interface WorkerRunContext {
-  run: RunRecord;
-  fence: RunFence;
-  isRecovery: boolean;
-}
+export type { WorkerRunContext } from './worker-executor.js';
 
 export interface WorkerRuntimeOptions {
   workerId?: string;
@@ -43,83 +42,11 @@ export interface WorkerRuntimeOptions {
   onError?: (err: Error) => void;
 }
 
-interface ActiveRunState {
-  runId: string;
-  fence: RunFence;
-  abortController: AbortController;
-  deadlineTimer: ReturnType<typeof setTimeout> | null;
-  promise: Promise<void>;
-  abortKind: 'none' | 'cancel' | 'lease_lost' | 'shutdown';
-  finalized: boolean;
-  leaseLostNotified: boolean;
-}
-
 const DEFAULT_BUDGET: BudgetConfig = {
   maxSteps: 8,
   maxTotalTokens: 16_000,
   maxRepeatedToolCalls: 2,
 };
-
-function mapLoopEvent(event: LoopProgressEvent): {
-  type: RunEventType;
-  payload: Record<string, unknown>;
-} {
-  switch (event.type) {
-    case 'step_started':
-      return { type: 'step.started', payload: { step: event.step } };
-    case 'llm_finished':
-      return {
-        type: 'llm.finished',
-        payload: {
-          step: event.step,
-          finishReason: event.finishReason,
-          toolCallCount: event.toolCallCount,
-          totalTokens: event.totalTokens,
-        },
-      };
-    case 'retry_scheduled':
-      return {
-        type: 'retry.scheduled',
-        payload: {
-          step: event.step,
-          target: event.target,
-          attempt: event.attempt,
-          maxAttempts: event.maxAttempts,
-          delayMs: event.delayMs,
-          reason: event.reason,
-        },
-      };
-    case 'tool_started':
-      return {
-        type: 'tool.started',
-        payload: {
-          step: event.step,
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-        },
-      };
-    case 'tool_finished':
-      return {
-        type: 'tool.finished',
-        payload: {
-          step: event.step,
-          toolCallId: event.toolCallId,
-          toolName: event.toolName,
-          status: event.status,
-          ...(event.errorCode ? { errorCode: event.errorCode } : {}),
-        },
-      };
-    case 'evidence_gate':
-      return {
-        type: 'evidence.gate',
-        payload: {
-          step: event.step,
-          passed: event.passed,
-          detail: event.detail,
-        },
-      };
-  }
-}
 
 /**
  * 模块 4：分布式 Worker 执行运行时
@@ -136,10 +63,6 @@ export class WorkerRuntime {
   private readonly _workerId: string;
   private readonly store: PgRunStore;
   private readonly eventBus: ClusterEventBus;
-  private readonly model?: LanguageModel;
-  private readonly modelFactory?: (ctx: WorkerRunContext) => LanguageModel;
-  private readonly tools?: ToolDefinition[];
-  private readonly toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   private readonly maxConcurrency: number;
   private readonly leaseMs: number;
   private readonly heartbeatIntervalMs: number;
@@ -147,12 +70,9 @@ export class WorkerRuntime {
   private readonly minBackoffMs: number;
   private readonly maxBackoffMs: number;
   private readonly gracefulShutdownMs: number;
-  private readonly defaultSystemPrompt?: string;
-  private readonly defaultBudget: BudgetConfig;
-  private readonly llmRetryPolicy?: Partial<RetryPolicy>;
-  private readonly onRunClaimed?: (claimed: ClaimedRun) => void;
   private readonly onLeaseLost?: (err: LeaseLostError) => void;
   private readonly onError?: (err: Error) => void;
+  private readonly executionDeps: WorkerExecutionDeps;
 
   private readonly activeRuns = new Map<string, ActiveRunState>();
   private running = false;
@@ -197,10 +117,6 @@ export class WorkerRuntime {
     this._workerId = options.workerId ?? `worker-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
     this.store = options.store;
     this.eventBus = options.eventBus;
-    this.model = options.model;
-    this.modelFactory = options.modelFactory;
-    this.tools = options.tools;
-    this.toolsFactory = options.toolsFactory;
     this.maxConcurrency = maxConcurrency;
     this.leaseMs = leaseMs;
     this.heartbeatIntervalMs =
@@ -210,17 +126,27 @@ export class WorkerRuntime {
     this.minBackoffMs = minBackoffMs;
     this.maxBackoffMs = maxBackoffMs;
     this.gracefulShutdownMs = options.gracefulShutdownMs ?? 10_000;
-    this.defaultSystemPrompt = options.defaultSystemPrompt;
-    this.defaultBudget = {
-      maxSteps: options.defaultBudget?.maxSteps ?? DEFAULT_BUDGET.maxSteps,
-      maxTotalTokens: options.defaultBudget?.maxTotalTokens ?? DEFAULT_BUDGET.maxTotalTokens,
-      maxRepeatedToolCalls:
-        options.defaultBudget?.maxRepeatedToolCalls ?? DEFAULT_BUDGET.maxRepeatedToolCalls,
-    };
-    this.llmRetryPolicy = options.llmRetryPolicy;
-    this.onRunClaimed = options.onRunClaimed;
     this.onLeaseLost = options.onLeaseLost;
     this.onError = options.onError;
+    this.executionDeps = {
+      store: options.store,
+      model: options.model,
+      modelFactory: options.modelFactory,
+      tools: options.tools,
+      toolsFactory: options.toolsFactory,
+      defaultSystemPrompt: options.defaultSystemPrompt,
+      defaultBudget: {
+        maxSteps: options.defaultBudget?.maxSteps ?? DEFAULT_BUDGET.maxSteps,
+        maxTotalTokens: options.defaultBudget?.maxTotalTokens ?? DEFAULT_BUDGET.maxTotalTokens,
+        maxRepeatedToolCalls:
+          options.defaultBudget?.maxRepeatedToolCalls ?? DEFAULT_BUDGET.maxRepeatedToolCalls,
+      },
+      llmRetryPolicy: options.llmRetryPolicy,
+      onRunClaimed: options.onRunClaimed,
+      onLeaseLost: options.onLeaseLost,
+      onCancelSignal: runId => this.handleCancelSignal(runId),
+      reportError: err => this.reportError(err),
+    };
     this.currentBackoffMs = this.minBackoffMs;
   }
 
@@ -564,7 +490,7 @@ export class WorkerRuntime {
     this.activeRuns.set(claimed.run.runId, active);
     this.armDeadline(active);
 
-    active.promise = this.executeClaimedRun(claimed, active).finally(() => {
+    active.promise = executeClaimedRun(this.executionDeps, claimed, active).finally(() => {
       if (active.deadlineTimer !== null) {
         clearTimeout(active.deadlineTimer);
         active.deadlineTimer = null;
@@ -589,38 +515,14 @@ export class WorkerRuntime {
       if (!current || current !== active || current.finalized) {
         return;
       }
-      this.triggerLeaseLost(
+      triggerLeaseLost(
         active,
         `Local lease TTL (${this.leaseMs}ms) expired without renewal`,
+        this.onLeaseLost,
+        err => this.reportError(err),
       );
     }, this.leaseMs);
     active.deadlineTimer.unref?.();
-  }
-
-  private triggerLeaseLost(active: ActiveRunState, detail: string, existingErr?: LeaseLostError): void {
-    if (active.finalized) {
-      return;
-    }
-    const err =
-      existingErr ??
-      new LeaseLostError(active.fence.runId, active.fence.ownerId, active.fence.fencingToken, detail);
-    active.abortKind = 'lease_lost';
-    if (!active.abortController.signal.aborted) {
-      active.abortController.abort(err);
-    }
-    this.notifyLeaseLostOnce(active, err);
-  }
-
-  private notifyLeaseLostOnce(active: ActiveRunState, err: LeaseLostError): void {
-    if (active.leaseLostNotified) {
-      return;
-    }
-    active.leaseLostNotified = true;
-    try {
-      this.onLeaseLost?.(err);
-    } catch (hookErr) {
-      this.reportError(hookErr);
-    }
   }
 
   private runHeartbeatTick(): Promise<void> {
@@ -673,9 +575,11 @@ export class WorkerRuntime {
       if (renewedSet.has(item.runId)) {
         this.armDeadline(active);
       } else {
-        this.triggerLeaseLost(
+        triggerLeaseLost(
           active,
           `Lease renewal rejected for run "${item.runId}" (fencingToken=${item.fencingToken})`,
+          this.onLeaseLost,
+          err => this.reportError(err),
         );
       }
     }
@@ -697,376 +601,6 @@ export class WorkerRuntime {
       });
     this.reaperPromise = tick;
     return tick;
-  }
-
-  private wrapToolsWithFenceGuard(tools: ToolDefinition[], active: ActiveRunState): ToolDefinition[] {
-    return tools.map(tool => ({
-      ...tool,
-      execute: async (args, ctx) => {
-        try {
-          return await tool.execute(args, ctx);
-        } catch (err) {
-          if (isLeaseLostError(err)) {
-            this.triggerLeaseLost(active, err.message, err);
-          }
-          throw err;
-        }
-      },
-    }));
-  }
-
-  private ensureLeaseAlive(active: ActiveRunState): void {
-    if (active.abortKind === 'lease_lost' || isLeaseLostError(active.abortController.signal.reason)) {
-      const reason = active.abortController.signal.reason;
-      throw isLeaseLostError(reason)
-        ? reason
-        : new LeaseLostError(
-            active.fence.runId,
-            active.fence.ownerId,
-            active.fence.fencingToken,
-            'Lease lost during execution',
-          );
-    }
-  }
-
-  private async executeClaimedRun(claimed: ClaimedRun, active: ActiveRunState): Promise<void> {
-    const { run, fence, isRecovery } = claimed;
-
-    try {
-      this.onRunClaimed?.(claimed);
-    } catch (err) {
-      this.reportError(err);
-    }
-
-    try {
-      const initialState = await this.store.loadRecoveryState(run.runId);
-      this.ensureLeaseAlive(active);
-
-      // 补偿窗口校验：防止 API 在 claimNextRun COMMIT 与 activeRuns 注册之间发出 run_cancel 导致漏信号
-      const latest = await this.store.getRun(run.runId);
-      this.ensureLeaseAlive(active);
-      if (latest?.status === 'cancelling') {
-        this.handleCancelSignal(run.runId);
-      }
-      if (active.abortKind === 'cancel') {
-        await this.finalizeCancelledBeforeLoop(active, initialState);
-        return;
-      }
-
-      const ctx: WorkerRunContext = { run, fence, isRecovery };
-      const model = this.modelFactory ? this.modelFactory(ctx) : this.model!;
-      const rawTools = this.toolsFactory ? this.toolsFactory(ctx) : (this.tools ?? []);
-      const tools = this.wrapToolsWithFenceGuard(rawTools, active);
-
-      const budget: BudgetConfig = {
-        maxSteps: run.budget?.maxSteps ?? this.defaultBudget.maxSteps,
-        maxTotalTokens: run.budget?.maxTotalTokens ?? this.defaultBudget.maxTotalTokens,
-        maxRepeatedToolCalls:
-          run.budget?.maxRepeatedToolCalls ?? this.defaultBudget.maxRepeatedToolCalls,
-      };
-
-      const outcome = await runAgentLoop({
-        runId: run.runId,
-        model,
-        tools,
-        systemPrompt: run.systemPrompt ?? this.defaultSystemPrompt,
-        userPrompt: run.userPrompt,
-        budget,
-        abortSignal: active.abortController.signal,
-        initialState,
-        llmRetryPolicy: this.llmRetryPolicy,
-        onEvent: async loopEvent => {
-          this.ensureLeaseAlive(active);
-          const mapped = mapLoopEvent(loopEvent);
-          await this.store.appendEvent(run.runId, mapped.type, mapped.payload, fence);
-        },
-        onCheckpoint: async data => {
-          this.ensureLeaseAlive(active);
-          await this.store.commitStepCheckpoint(data, fence);
-        },
-      });
-
-      await this.finalizeFromOutcome(active, outcome);
-    } catch (err) {
-      await this.finalizeFromError(active, err);
-    }
-  }
-
-  private async finalizeCancelledBeforeLoop(
-    active: ActiveRunState,
-    initialState?: LoopInitialState,
-  ): Promise<void> {
-    if (active.abortKind === 'lease_lost' || isLeaseLostError(active.abortController.signal.reason)) {
-      const reason = active.abortController.signal.reason;
-      const err = isLeaseLostError(reason)
-        ? reason
-        : new LeaseLostError(active.fence, 'Lease lost');
-      this.notifyLeaseLostOnce(active, err);
-      return;
-    }
-    if (active.abortKind === 'shutdown') {
-      return;
-    }
-
-    try {
-      await this.transitionToCancelled(
-        active,
-        {
-          stopReason: 'cancelled',
-          ...(initialState ? { stepCount: initialState.stepCount, usage: initialState.usage } : {}),
-          finishedAt: new Date().toISOString(),
-        },
-        {
-          status: 'cancelled',
-          stopReason: 'cancelled',
-          ...(initialState ? { stepCount: initialState.stepCount } : {}),
-        },
-      );
-      active.finalized = true;
-    } catch (err) {
-      if (isLeaseLostError(err)) {
-        this.notifyLeaseLostOnce(active, err);
-        return;
-      }
-      this.reportError(err);
-    }
-  }
-
-  private async finalizeFromOutcome(active: ActiveRunState, outcome: LoopOutcome): Promise<void> {
-    const { runId, fence } = active;
-
-    // 铁律 1：租约丢失 -> 绝对静默退出，绝不触碰 runs.status
-    if (active.abortKind === 'lease_lost' || isLeaseLostError(active.abortController.signal.reason)) {
-      const reason = active.abortController.signal.reason;
-      const err = isLeaseLostError(reason)
-        ? reason
-        : new LeaseLostError(fence.runId, fence.ownerId, fence.fencingToken, 'Lease lost');
-      this.notifyLeaseLostOnce(active, err);
-      return;
-    }
-
-    // 铁律 2：Worker 优雅停机超时中断 -> 不写 cancelled/failed，由 stop() 统一释放租约
-    if (active.abortKind === 'shutdown') {
-      return;
-    }
-
-    if (outcome.status === 'suspended') {
-      throw new Error('Tool approval suspension is not yet wired in this runtime');
-    }
-
-    const finishedAt = new Date().toISOString();
-
-    try {
-      if (
-        active.abortKind === 'cancel' ||
-        (outcome.status === 'stopped' && outcome.stopReason === 'aborted')
-      ) {
-        await this.transitionToCancelled(
-          active,
-          {
-            stopReason: 'cancelled',
-            stepCount: outcome.stepCount,
-            usage: outcome.usage,
-            finishedAt,
-          },
-          {
-            status: 'cancelled',
-            stopReason: 'cancelled',
-            stepCount: outcome.stepCount,
-          },
-        );
-        active.finalized = true;
-        return;
-      }
-
-      if (outcome.status === 'completed') {
-        const res = await this.store.transitionRunWithEvent({
-          runId,
-          expectedStatuses: ['running'],
-          to: 'completed',
-          fence,
-          patch: {
-            stopReason: outcome.stopReason,
-            report: outcome.report,
-            stepCount: outcome.stepCount,
-            usage: outcome.usage,
-            finishedAt,
-          },
-          eventType: 'run.completed',
-          eventPayload: {
-            status: 'completed',
-            stopReason: outcome.stopReason,
-            report: outcome.report,
-            stepCount: outcome.stepCount,
-            usage: outcome.usage,
-          },
-        });
-        if (res && !res.applied && res.run.status === 'cancelling') {
-          await this.transitionToCancelled(
-            active,
-            {
-              stopReason: 'cancelled',
-              stepCount: outcome.stepCount,
-              usage: outcome.usage,
-              finishedAt,
-            },
-            {
-              status: 'cancelled',
-              stopReason: 'cancelled',
-              stepCount: outcome.stepCount,
-            },
-          );
-        }
-        active.finalized = true;
-        return;
-      }
-
-      if (outcome.status === 'stopped') {
-        await this.store.transitionRunWithEvent({
-          runId,
-          expectedStatuses: ['running', 'cancelling'],
-          to: 'failed',
-          fence,
-          patch: {
-            stopReason: outcome.stopReason,
-            errorMessage: outcome.reasonDetail,
-            stepCount: outcome.stepCount,
-            usage: outcome.usage,
-            finishedAt,
-          },
-          eventType: 'run.failed',
-          eventPayload: {
-            status: 'failed',
-            stopReason: outcome.stopReason,
-            errorMessage: outcome.reasonDetail,
-            stepCount: outcome.stepCount,
-            usage: outcome.usage,
-          },
-        });
-        active.finalized = true;
-      }
-    } catch (err) {
-      if (isLeaseLostError(err)) {
-        this.notifyLeaseLostOnce(active, err);
-        return;
-      }
-      this.reportError(err);
-    }
-  }
-
-  private async finalizeFromError(active: ActiveRunState, err: unknown): Promise<void> {
-    const { runId, fence } = active;
-
-    // 铁律 1：任何 LeaseLostError 均静默退出，绝不触碰 runs.status
-    if (isLeaseLostError(err)) {
-      this.triggerLeaseLost(active, err.message, err);
-      return;
-    }
-    if (active.abortKind === 'lease_lost' || isLeaseLostError(active.abortController.signal.reason)) {
-      const reason = active.abortController.signal.reason;
-      const leaseErr = isLeaseLostError(reason)
-        ? reason
-        : new LeaseLostError(fence.runId, fence.ownerId, fence.fencingToken, 'Lease lost');
-      this.notifyLeaseLostOnce(active, leaseErr);
-      return;
-    }
-
-    // 铁律 2：Worker 优雅停机超时中断 -> 不写终态，交由 stop() 释放租约
-    if (active.abortKind === 'shutdown') {
-      return;
-    }
-
-    const finishedAt = new Date().toISOString();
-    const message = err instanceof Error ? err.message : String(err);
-
-    try {
-      if (active.abortKind === 'cancel') {
-        await this.transitionToCancelled(
-          active,
-          {
-            stopReason: 'cancelled',
-            errorMessage: message,
-            finishedAt,
-          },
-          {
-            status: 'cancelled',
-            stopReason: 'cancelled',
-            reason: message,
-          },
-        );
-        active.finalized = true;
-        return;
-      }
-
-      await this.store.transitionRunWithEvent({
-        runId,
-        expectedStatuses: ['running', 'cancelling'],
-        to: 'failed',
-        fence,
-        patch: {
-          stopReason: 'error',
-          errorMessage: message,
-          finishedAt,
-        },
-        eventType: 'run.failed',
-        eventPayload: {
-          status: 'failed',
-          stopReason: 'error',
-          errorMessage: message,
-        },
-      });
-      active.finalized = true;
-    } catch (transitionErr) {
-      if (isLeaseLostError(transitionErr)) {
-        this.notifyLeaseLostOnce(active, transitionErr);
-        return;
-      }
-      this.reportError(transitionErr);
-    }
-  }
-
-  private async transitionToCancelled(
-    active: ActiveRunState,
-    patch: {
-      stopReason: 'cancelled';
-      stepCount?: number;
-      usage?: LoopOutcome['usage'];
-      errorMessage?: string;
-      finishedAt: string;
-    },
-    eventPayload: Record<string, unknown>,
-  ): Promise<void> {
-    const res = await this.store.transitionRunWithEvent({
-      runId: active.runId,
-      expectedStatuses: ['cancelling'],
-      to: 'cancelled',
-      fence: active.fence,
-      patch,
-      eventType: 'run.cancelled',
-      eventPayload,
-    });
-    if (res && !res.applied && res.run.status === 'running') {
-      // 状态机要求 running -> cancelling -> cancelled 两段合法迁移
-      const toCancelling = await this.store.transitionRunWithEvent({
-        runId: active.runId,
-        expectedStatuses: ['running'],
-        to: 'cancelling',
-        fence: active.fence,
-        eventType: 'run.cancelling',
-        eventPayload: { status: 'cancelling' },
-      });
-      if (toCancelling && (toCancelling.applied || toCancelling.run.status === 'cancelling')) {
-        await this.store.transitionRunWithEvent({
-          runId: active.runId,
-          expectedStatuses: ['cancelling'],
-          to: 'cancelled',
-          fence: active.fence,
-          patch,
-          eventType: 'run.cancelled',
-          eventPayload,
-        });
-      }
-    }
   }
 
   private reportError(err: unknown): void {
