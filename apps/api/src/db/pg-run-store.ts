@@ -5,6 +5,7 @@ import type {
   DiagnosticReport,
   LoopInitialState,
   Message,
+  PendingToolApproval,
   StepCommitData,
   TokenUsage,
 } from '@agent-infra/core';
@@ -18,6 +19,16 @@ import type {
   SuspendRunForApprovalParams,
   SuspendRunForApprovalResult,
 } from '../approvals.js';
+import {
+  cancelPendingApprovalsForRun,
+  decideApproval as decideApprovalTx,
+  getApproval as getApprovalQuery,
+  listApprovalsByRun as listApprovalsByRunQuery,
+  loadApprovalResolutionForPending,
+  reapExpiredApprovals as reapExpiredApprovalsTx,
+  suspendRunForApproval as suspendRunForApprovalTx,
+  type PgApprovalStoreContext,
+} from './pg-approval-store.js';
 import type {
   ClaimedRun,
   ClaimNextRunParams,
@@ -34,7 +45,7 @@ import type {
   TransitionRunWithEventResult,
 } from '../run-store.js';
 
-interface RunRow {
+export interface RunRow {
   run_id: string;
   status: RunStatus;
   user_prompt: string;
@@ -57,13 +68,16 @@ interface RunRow {
   attempt_count: number;
   max_attempts: number;
   next_attempt_at: Date | string;
+  approval_timeout_ms: number | null;
+  pending_approval_id?: string | null;
 }
 
 interface ClaimedRunRow extends RunRow {
   previous_status: RunStatus;
+  previous_started_at: Date | string | null;
 }
 
-interface RunEventRow {
+export interface RunEventRow {
   run_id: string;
   seq: number;
   type: RunEventType;
@@ -77,6 +91,7 @@ interface CheckpointRow {
   usage_json: TokenUsage;
   observed_log_lines_json: number[];
   call_signature_counts_json: Record<string, number>;
+  pending_approval_json: PendingToolApproval | null;
 }
 
 interface RunMessageRow {
@@ -115,28 +130,16 @@ function rowToRunRecord(row: RunRow): RunRecord {
   if (row.report_json !== null) record.report = row.report_json;
   if (row.stop_reason !== null) record.stopReason = row.stop_reason;
   if (row.error_message !== null) record.errorMessage = row.error_message;
-  if (row.step_count > 0 || row.usage_json !== null) {
-    record.stepCount = row.step_count;
-  }
+  if (row.step_count > 0 || row.usage_json !== null) record.stepCount = row.step_count;
   if (row.usage_json !== null) record.usage = row.usage_json;
-  if (row.lease_owner !== null && row.lease_owner !== undefined) {
-    record.leaseOwner = row.lease_owner;
-  }
-  if (row.lease_expires_at !== null && row.lease_expires_at !== undefined) {
-    record.leaseExpiresAt = toIso(row.lease_expires_at);
-  }
-  if (row.fencing_token !== null && row.fencing_token !== undefined) {
-    record.fencingToken = Number(row.fencing_token);
-  }
-  if (row.attempt_count !== null && row.attempt_count !== undefined) {
-    record.attemptCount = Number(row.attempt_count);
-  }
-  if (row.max_attempts !== null && row.max_attempts !== undefined) {
-    record.maxAttempts = Number(row.max_attempts);
-  }
-  if (row.next_attempt_at !== null && row.next_attempt_at !== undefined) {
-    record.nextAttemptAt = toIso(row.next_attempt_at);
-  }
+  if (row.lease_owner !== null && row.lease_owner !== undefined) record.leaseOwner = row.lease_owner;
+  if (row.lease_expires_at !== null && row.lease_expires_at !== undefined) record.leaseExpiresAt = toIso(row.lease_expires_at);
+  if (row.fencing_token !== null && row.fencing_token !== undefined) record.fencingToken = Number(row.fencing_token);
+  if (row.attempt_count !== null && row.attempt_count !== undefined) record.attemptCount = Number(row.attempt_count);
+  if (row.max_attempts !== null && row.max_attempts !== undefined) record.maxAttempts = Number(row.max_attempts);
+  if (row.next_attempt_at !== null && row.next_attempt_at !== undefined) record.nextAttemptAt = toIso(row.next_attempt_at);
+  if (row.approval_timeout_ms !== null && row.approval_timeout_ms !== undefined) record.approvalTimeoutMs = Number(row.approval_timeout_ms);
+  if (row.status === 'waiting_approval' && row.pending_approval_id) record.pendingApprovalId = row.pending_approval_id;
   return record;
 }
 
@@ -196,12 +199,21 @@ export class PgRunStore implements RunStore {
   private readonly bus = new EventEmitter();
   private readonly onBeforeCommit?: (operation: string, runId: string) => Promise<void> | void;
   private readonly onBeforeListEvents?: (runId: string, afterSeq: number) => Promise<void> | void;
+  private readonly approvalCtx: PgApprovalStoreContext;
 
   constructor(options: PgRunStoreOptions) {
     this.pool = options.pool;
     this.bus.setMaxListeners(0);
     this.onBeforeCommit = options.onBeforeCommit;
     this.onBeforeListEvents = options.onBeforeListEvents;
+    this.approvalCtx = {
+      pool: this.pool,
+      withTransaction: (op, runId, fn) => this.withTransaction(op, runId, fn),
+      emitEvent: (runId, event) => this.bus.emit(this.channel(runId), event),
+      rowToRunRecord,
+      rowToRunEvent,
+      assertRunFence,
+    };
   }
 
   private async withTransaction<T>(
@@ -261,9 +273,9 @@ export class PgRunStore implements RunStore {
         INSERT INTO runs (
           run_id, status, user_prompt, system_prompt, budget_json,
           last_seq, step_count, created_at, updated_at,
-          max_attempts, next_attempt_at
+          max_attempts, next_attempt_at, approval_timeout_ms
         )
-        VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $7, $8, COALESCE($9::timestamptz, clock_timestamp()))
+        VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $7, $8, COALESCE($9::timestamptz, clock_timestamp()), $10)
         RETURNING *
         `,
         [
@@ -276,6 +288,7 @@ export class PgRunStore implements RunStore {
           record.updatedAt,
           maxAttempts,
           record.nextAttemptAt ?? null,
+          record.approvalTimeoutMs ?? null,
         ],
       );
 
@@ -307,7 +320,17 @@ export class PgRunStore implements RunStore {
 
   async getRun(runId: string): Promise<RunRecord | undefined> {
     const res = await this.pool.query<RunRow>(
-      `SELECT * FROM runs WHERE run_id = $1`,
+      `
+      SELECT r.*,
+             CASE WHEN r.status = 'waiting_approval' THEN p.approval_id ELSE NULL END AS pending_approval_id
+      FROM runs AS r
+      LEFT JOIN LATERAL (
+        SELECT approval_id FROM run_approvals
+        WHERE run_id = r.run_id AND status = 'pending'
+        ORDER BY created_at ASC LIMIT 1
+      ) AS p ON r.status = 'waiting_approval'
+      WHERE r.run_id = $1
+      `,
       [runId],
     );
     const row = res.rows[0];
@@ -358,7 +381,21 @@ export class PgRunStore implements RunStore {
 
         assertValidTransition(params.runId, current.status, params.to);
 
-        const nextSeq = current.last_seq + 1;
+        const cancelledApprovals =
+          current.status === 'waiting_approval' && params.to === 'cancelled'
+            ? await cancelPendingApprovalsForRun(
+                client,
+                this.approvalCtx,
+                params.runId,
+                current.last_seq + 1,
+                typeof params.eventPayload?.reason === 'string' &&
+                  params.eventPayload.reason.length > 0
+                  ? params.eventPayload.reason
+                  : 'run_cancelled',
+              )
+            : { events: [] as RunEvent[], nextSeq: current.last_seq + 1 };
+
+        const nextSeq = cancelledApprovals.nextSeq;
         const patch = params.patch ?? {};
         const terminal = isTerminalStatus(params.to);
 
@@ -420,17 +457,21 @@ export class PgRunStore implements RunStore {
           await client.query(`SELECT pg_notify('run_events', $1)`, [params.runId]);
         }
 
+        const runEvent = rowToRunEvent(insertedEvent.rows[0]!);
         return {
           applied: true,
           run: rowToRunRecord(updatedRun.rows[0]!),
-          event: rowToRunEvent(insertedEvent.rows[0]!),
-        } satisfies TransitionRunWithEventResult;
+          event: runEvent,
+          emittedEvents: [...cancelledApprovals.events, runEvent],
+        };
       },
     );
 
-    // Post-Commit Broadcast：严格在 COMMIT 成功后推送
-    if (committed?.applied && committed.event) {
-      this.bus.emit(this.channel(params.runId), committed.event);
+    if (committed?.applied) {
+      for (const event of committed.emittedEvents) {
+        this.bus.emit(this.channel(params.runId), event);
+      }
+      return { applied: true, run: committed.run, event: committed.event };
     }
     return committed;
   }
@@ -524,14 +565,15 @@ export class PgRunStore implements RunStore {
         `
         INSERT INTO checkpoints (
           run_id, step, last_msg_seq, usage_json,
-          observed_log_lines_json, call_signature_counts_json
+          observed_log_lines_json, call_signature_counts_json, pending_approval_json
         )
-        VALUES ($1, $2, $3, $4, $5, $6)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         ON CONFLICT (run_id, step) DO UPDATE
         SET last_msg_seq               = EXCLUDED.last_msg_seq,
             usage_json                 = EXCLUDED.usage_json,
             observed_log_lines_json    = EXCLUDED.observed_log_lines_json,
-            call_signature_counts_json = EXCLUDED.call_signature_counts_json
+            call_signature_counts_json = EXCLUDED.call_signature_counts_json,
+            pending_approval_json      = EXCLUDED.pending_approval_json
         `,
         [
           data.runId,
@@ -540,6 +582,7 @@ export class PgRunStore implements RunStore {
           JSON.stringify(data.checkpoint.usage),
           JSON.stringify(data.checkpoint.observedLogLines),
           JSON.stringify(data.checkpoint.callSignatureCounts),
+          data.checkpoint.pendingApproval ? JSON.stringify(data.checkpoint.pendingApproval) : null,
         ],
       );
 
@@ -569,7 +612,7 @@ export class PgRunStore implements RunStore {
       const claimedRes = await client.query<ClaimedRunRow>(
         `
         WITH candidate AS (
-          SELECT run_id, status
+          SELECT run_id, status, started_at
           FROM runs
           WHERE (status = 'queued' AND next_attempt_at <= clock_timestamp())
              OR (
@@ -595,7 +638,7 @@ export class PgRunStore implements RunStore {
             last_seq         = r.last_seq + 1
         FROM candidate AS c
         WHERE r.run_id = c.run_id
-        RETURNING r.*, c.status AS previous_status
+        RETURNING r.*, c.status AS previous_status, c.started_at AS previous_started_at
         `,
         [workerId, leaseMs],
       );
@@ -605,7 +648,7 @@ export class PgRunStore implements RunStore {
         return null;
       }
 
-      const isRecovery = row.previous_status === 'running';
+      const isRecovery = row.previous_status === 'running' || row.previous_started_at !== null;
       const fencingToken = Number(row.fencing_token);
       const eventType: RunEventType = isRecovery ? 'run.resumed' : 'run.started';
       const eventPayload: Record<string, unknown> = {
@@ -851,7 +894,7 @@ export class PgRunStore implements RunStore {
     const cpRes = await this.pool.query<CheckpointRow>(
       `
       SELECT step, last_msg_seq, usage_json,
-             observed_log_lines_json, call_signature_counts_json
+             observed_log_lines_json, call_signature_counts_json, pending_approval_json
       FROM checkpoints
       WHERE run_id = $1
       ORDER BY step DESC
@@ -874,35 +917,45 @@ export class PgRunStore implements RunStore {
       [runId, latest.last_msg_seq],
     );
 
-    return {
+    const state: LoopInitialState = {
       stepCount: latest.step,
       messages: msgRes.rows.map(r => r.message_json),
       usage: latest.usage_json,
       observedLogLines: latest.observed_log_lines_json,
       callSignatureCounts: latest.call_signature_counts_json,
     };
+
+    if (latest.pending_approval_json) {
+      state.pendingApproval = latest.pending_approval_json;
+      const resolution = await loadApprovalResolutionForPending(
+        this.pool,
+        runId,
+        latest.pending_approval_json,
+      );
+      if (resolution) state.approvalResolution = resolution;
+    }
+
+    return state;
   }
 
-  async suspendRunForApproval(
-    _params: SuspendRunForApprovalParams,
-  ): Promise<SuspendRunForApprovalResult> {
-    throw new Error('PgRunStore.suspendRunForApproval is not implemented yet');
+  suspendRunForApproval(params: SuspendRunForApprovalParams): Promise<SuspendRunForApprovalResult> {
+    return suspendRunForApprovalTx(this.approvalCtx, params);
   }
 
-  async decideApproval(_params: DecideApprovalParams): Promise<DecideApprovalResult> {
-    throw new Error('PgRunStore.decideApproval is not implemented yet');
+  decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    return decideApprovalTx(this.approvalCtx, params);
   }
 
-  async getApproval(_approvalId: string): Promise<ApprovalRecord | undefined> {
-    throw new Error('PgRunStore.getApproval is not implemented yet');
+  getApproval(approvalId: string): Promise<ApprovalRecord | undefined> {
+    return getApprovalQuery(this.pool, approvalId);
   }
 
-  async listApprovalsByRun(_runId: string): Promise<ApprovalRecord[]> {
-    throw new Error('PgRunStore.listApprovalsByRun is not implemented yet');
+  listApprovalsByRun(runId: string): Promise<ApprovalRecord[]> {
+    return listApprovalsByRunQuery(this.pool, runId);
   }
 
-  async reapExpiredApprovals(_now?: Date): Promise<ReapExpiredApprovalsResult> {
-    throw new Error('PgRunStore.reapExpiredApprovals is not implemented yet');
+  reapExpiredApprovals(now?: Date): Promise<ReapExpiredApprovalsResult> {
+    return reapExpiredApprovalsTx(this.approvalCtx, now);
   }
 
   async listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]> {
