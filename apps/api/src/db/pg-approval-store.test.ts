@@ -1,4 +1,4 @@
-import { Pool } from 'pg';
+import { Client, Pool } from 'pg';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { LeaseLostError } from '../distributed/fencing.js';
 import type { RunEvent } from '../run-store.js';
@@ -486,5 +486,147 @@ describe('PgRunStore + pg-approval-store (real PostgreSQL)', () => {
     const late = await store.decideApproval({ approvalId: 'apr_exp_1', decision: 'approved' });
     expect(late.kind).toBe('conflict');
     expect((await store.getRun('run_t5_exp'))?.status).toBe('failed');
+  });
+
+  it('reapExpiredApprovals defaults to PostgreSQL clock_timestamp() when now is omitted', async () => {
+    await createQueuedRun('run_t5_pg_clock_exp');
+    const c1 = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+    await store.suspendRunForApproval({
+      runId: 'run_t5_pg_clock_exp',
+      approvalId: 'apr_pg_clock_exp',
+      step: 1,
+      toolCallId: 'tc_clock_exp',
+      toolName: 'create_ticket',
+      arguments: {},
+      fence: c1!.fence,
+    });
+    await pool.query(
+      `UPDATE run_approvals SET expires_at = clock_timestamp() - interval '5 seconds' WHERE approval_id = $1`,
+      ['apr_pg_clock_exp'],
+    );
+
+    await createQueuedRun('run_t5_pg_clock_live');
+    const c2 = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+    await store.suspendRunForApproval({
+      runId: 'run_t5_pg_clock_live',
+      approvalId: 'apr_pg_clock_live',
+      step: 1,
+      toolCallId: 'tc_clock_live',
+      toolName: 'create_ticket',
+      arguments: {},
+      fence: c2!.fence,
+    });
+    await pool.query(
+      `UPDATE run_approvals SET expires_at = clock_timestamp() + interval '60 seconds' WHERE approval_id = $1`,
+      ['apr_pg_clock_live'],
+    );
+
+    const reaped = await store.reapExpiredApprovals();
+    expect(reaped).toEqual({
+      expiredApprovalIds: ['apr_pg_clock_exp'],
+      failedRunIds: ['run_t5_pg_clock_exp'],
+    });
+    expect((await store.getApproval('apr_pg_clock_exp'))?.status).toBe('expired');
+    expect((await store.getRun('run_t5_pg_clock_exp'))?.status).toBe('failed');
+    expect((await store.getRun('run_t5_pg_clock_exp'))?.stopReason).toBe('approval_expired');
+    expect((await store.getApproval('apr_pg_clock_live'))?.status).toBe('pending');
+    expect((await store.getRun('run_t5_pg_clock_live'))?.status).toBe('waiting_approval');
+  });
+
+  it('decideApproval emits run_available and run_events pg_notify only when applied, not on idempotent or conflict paths', async () => {
+    await createQueuedRun('run_t5_notify');
+    const claimed = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+    await store.suspendRunForApproval({
+      runId: 'run_t5_notify',
+      approvalId: 'apr_notify_1',
+      step: 1,
+      toolCallId: 'tc_notify',
+      toolName: 'create_ticket',
+      arguments: {},
+      fence: claimed!.fence,
+    });
+
+    const listener = new Client({ connectionString: DATABASE_URL });
+    await listener.connect();
+    const received: Array<{ channel: string; payload: string | undefined }> = [];
+    let waitForDone: (() => void) | null = null;
+    let stopWhen: ((msg: { channel: string; payload: string | undefined }) => boolean) | null =
+      null;
+
+    listener.on('notification', msg => {
+      received.push({ channel: msg.channel, payload: msg.payload });
+      if (stopWhen && stopWhen({ channel: msg.channel, payload: msg.payload })) {
+        const done = waitForDone;
+        waitForDone = null;
+        stopWhen = null;
+        done?.();
+      }
+    });
+
+    const waitForNotification = (
+      predicate: (msg: { channel: string; payload: string | undefined }) => boolean,
+    ) =>
+      new Promise<void>(resolve => {
+        if (received.some(predicate)) {
+          resolve();
+          return;
+        }
+        stopWhen = predicate;
+        waitForDone = resolve;
+      });
+
+    try {
+      await listener.query('LISTEN run_available');
+      await listener.query('LISTEN run_events');
+
+      const applied = await store.decideApproval({
+        approvalId: 'apr_notify_1',
+        decision: 'approved',
+        decidedBy: 'alice',
+        idempotencyKey: 'idem_notify_1',
+      });
+      expect(applied.kind).toBe('applied');
+
+      const sentinel1 = 'sentinel_after_applied';
+      const sentinel1Seen = waitForNotification(
+        m => m.channel === 'run_events' && m.payload === sentinel1,
+      );
+      await pool.query(`SELECT pg_notify('run_events', $1)`, [sentinel1]);
+      await sentinel1Seen;
+
+      const appliedNotifications = received.filter(m => m.payload === 'run_t5_notify');
+      expect(appliedNotifications).toEqual([
+        { channel: 'run_available', payload: 'run_t5_notify' },
+        { channel: 'run_events', payload: 'run_t5_notify' },
+      ]);
+
+      received.length = 0;
+
+      const replay = await store.decideApproval({
+        approvalId: 'apr_notify_1',
+        decision: 'approved',
+        idempotencyKey: 'idem_notify_1',
+      });
+      expect(replay.kind).toBe('idempotent');
+
+      const conflict = await store.decideApproval({
+        approvalId: 'apr_notify_1',
+        decision: 'rejected',
+        idempotencyKey: 'idem_notify_2',
+      });
+      expect(conflict.kind).toBe('conflict');
+
+      const sentinel2 = 'sentinel_after_noop';
+      const sentinel2Seen = waitForNotification(
+        m => m.channel === 'run_events' && m.payload === sentinel2,
+      );
+      await pool.query(`SELECT pg_notify('run_events', $1)`, [sentinel2]);
+      await sentinel2Seen;
+
+      const noopNotifications = received.filter(m => m.payload === 'run_t5_notify');
+      expect(noopNotifications).toEqual([]);
+    } finally {
+      await listener.end();
+    }
   });
 });

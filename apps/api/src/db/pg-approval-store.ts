@@ -449,23 +449,23 @@ export async function listApprovalsByRun(
 
 export async function reapExpiredApprovals(
   ctx: PgApprovalStoreContext,
-  now: Date = new Date(),
+  now?: Date,
 ): Promise<ReapExpiredApprovalsResult> {
+  const nowIso = now ? now.toISOString() : null;
   const candidates = await ctx.pool.query<{ approval_id: string; run_id: string }>(
     `
     SELECT approval_id, run_id
     FROM run_approvals
     WHERE status = 'pending'
       AND expires_at IS NOT NULL
-      AND expires_at <= $1::timestamptz
+      AND expires_at <= COALESCE($1::timestamptz, clock_timestamp())
     ORDER BY expires_at ASC
     `,
-    [now.toISOString()],
+    [nowIso],
   );
 
   const expiredApprovalIds: string[] = [];
   const failedRunIds: string[] = [];
-  const nowMs = now.getTime();
 
   for (const candidate of candidates.rows) {
     const committed = await ctx.withTransaction(
@@ -482,17 +482,17 @@ export async function reapExpiredApprovals(
           return null;
         }
 
-        const lockedApproval = await client.query<ApprovalRow>(
-          `SELECT * FROM run_approvals WHERE approval_id = $1 FOR UPDATE`,
-          [candidate.approval_id],
+        const lockedApproval = await client.query<ApprovalRow & { is_expired: boolean }>(
+          `
+          SELECT *, (expires_at IS NOT NULL AND expires_at <= COALESCE($2::timestamptz, clock_timestamp())) AS is_expired
+          FROM run_approvals
+          WHERE approval_id = $1
+          FOR UPDATE
+          `,
+          [candidate.approval_id, nowIso],
         );
         const approvalRow = lockedApproval.rows[0];
-        if (
-          !approvalRow ||
-          approvalRow.status !== 'pending' ||
-          approvalRow.expires_at === null ||
-          new Date(approvalRow.expires_at).getTime() > nowMs
-        ) {
+        if (!approvalRow || approvalRow.status !== 'pending' || !approvalRow.is_expired) {
           return null;
         }
 
