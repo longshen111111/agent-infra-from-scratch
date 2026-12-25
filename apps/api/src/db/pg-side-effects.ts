@@ -78,7 +78,7 @@ function rowToActionDraft(row: ActionDraftRow): ActionDraftRecord {
  * 在写事务内对父表 `runs` 加 `FOR SHARE` 锁（绝不修改父表，因此无锁升级死锁风险），
  * 确保校验围栏令牌与写入子表之间不存在 TOCTOU 窗口；若租约已丢失或父行缺失则立即抛 LeaseLostError。
  */
-async function withFencedChildTransaction<T>(
+export async function withFencedChildTransaction<T>(
   pool: Pool,
   fence: RunFence,
   expectedRunId: string | undefined,

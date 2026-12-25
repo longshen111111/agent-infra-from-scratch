@@ -3,6 +3,7 @@ import { z } from 'zod';
 import type { RunController } from './distributed/distributed-run-manager.js';
 import type { ClusterEventBus } from './distributed/event-bus.js';
 import type { RunStore } from './run-store.js';
+import type { SandboxAuditStore } from './sandbox-audit.js';
 import { handleSseStream, parseAfterSeq } from './sse.js';
 
 const CreateRunBodySchema = z.object({
@@ -29,6 +30,7 @@ const DecideApprovalBodySchema = z.object({
 export interface CreateRunServerOptions {
   store: RunStore;
   manager: RunController;
+  sandboxAuditStore?: SandboxAuditStore;
   heartbeatMs?: number;
   eventBus?: ClusterEventBus;
   sseFallbackPollMs?: number;
@@ -62,11 +64,12 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
  *   GET  /runs/:id/events             -> 200 OK (text/event-stream) SSE 进度流与断线续传
  *   POST /runs/:id/cancel             -> 200 OK + 取消结果（遵循状态机与终态幂等保护）
  *   GET  /runs/:id/approvals          -> 200 OK + { runId, approvals }
+ *   GET  /runs/:id/sandbox-executions -> 200 OK + { runId, executions }
  *   GET  /approvals/:approvalId       -> 200 OK + ApprovalRecord 详情
  *   POST /approvals/:approvalId/decision -> 200 OK / 409 Conflict 人工审批决策
  */
 export function createRunServer(options: CreateRunServerOptions): Server {
-  const { store, manager, heartbeatMs, eventBus, sseFallbackPollMs } = options;
+  const { store, manager, sandboxAuditStore, heartbeatMs, eventBus, sseFallbackPollMs } = options;
 
   return http.createServer(async (req, res) => {
     try {
@@ -154,6 +157,22 @@ export function createRunServer(options: CreateRunServerOptions): Server {
         }
         const approvals = await store.listApprovalsByRun(runId);
         sendJson(res, 200, { runId, approvals });
+        return;
+      }
+
+      // 3.55 GET /runs/:id/sandbox-executions -> 查询 Run 关联的脱敏沙箱执行审计记录
+      const sandboxExecutionsMatch = /^\/runs\/([^/]+)\/sandbox-executions$/.exec(pathname);
+      if (method === 'GET' && sandboxExecutionsMatch) {
+        const runId = decodeURIComponent(sandboxExecutionsMatch[1]!);
+        const run = await store.getRun(runId);
+        if (!run) {
+          sendJson(res, 404, { error: `Run "${runId}" not found` });
+          return;
+        }
+        const executions = sandboxAuditStore
+          ? await sandboxAuditStore.listSandboxExecutionsByRun(runId)
+          : [];
+        sendJson(res, 200, { runId, executions });
         return;
       }
 
