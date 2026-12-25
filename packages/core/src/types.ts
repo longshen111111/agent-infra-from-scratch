@@ -63,10 +63,30 @@ export interface ToolDefinition<TInput = any, TOutput = unknown> {
   name: string;
   description: string;
   inputSchema: z.ZodType<TInput>;
+  requiresApproval?: boolean | ((args: TInput, ctx: ToolExecutionContext) => boolean | Promise<boolean>);
   execute: (args: TInput, ctx: ToolExecutionContext) => Promise<TOutput> | TOutput;
 }
 
-export type ToolErrorCode = 'TOOL_NOT_FOUND' | 'INVALID_ARGUMENTS' | 'TOOL_EXECUTION_ERROR';
+export type ToolErrorCode =
+  | 'TOOL_NOT_FOUND'
+  | 'INVALID_ARGUMENTS'
+  | 'TOOL_EXECUTION_ERROR'
+  | 'APPROVAL_REJECTED';
+
+export interface PendingToolApproval {
+  approvalId?: string;
+  step: number;
+  toolCall: ToolCallRequest;
+  remainingToolCalls: ToolCallRequest[];
+}
+
+export interface ApprovalResolution {
+  approvalId: string;
+  toolCallId: string;
+  decision: 'approved' | 'rejected';
+  decidedBy?: string;
+  comment?: string;
+}
 
 /** 可区分联合类型：工具安全执行的 3 种互斥结局（对应 Mastra ExecuteToolOutcome） */
 export type ExecuteToolOutcome<T = unknown> =
@@ -125,11 +145,12 @@ export type StopReason =
   | 'token_budget_exceeded'
   | 'repeated_tool_call_limit'
   | 'aborted'
-  | 'authorization_denied';
+  | 'authorization_denied'
+  | 'approval_expired';
 
 export interface StepTraceEntry {
   step: number;
-  type: 'llm' | 'tool' | 'evidence_gate' | 'stop';
+  type: 'llm' | 'tool' | 'approval' | 'evidence_gate' | 'stop';
   detail: string;
   issuePaths?: string[];
 }
@@ -184,6 +205,7 @@ export interface LoopCheckpoint {
   usage: TokenUsage;
   observedLogLines: number[];
   callSignatureCounts: Record<string, number>;
+  pendingApproval?: PendingToolApproval;
 }
 
 /** 模块 3：从持久化 Checkpoint 恢复执行循环的初始态 */
@@ -193,6 +215,8 @@ export interface LoopInitialState {
   usage: TokenUsage;
   observedLogLines: number[];
   callSignatureCounts: Record<string, number>;
+  pendingApproval?: PendingToolApproval;
+  approvalResolution?: ApprovalResolution;
 }
 
 /** 模块 3：单步完成后提交给持久化层的增量数据包 */
@@ -229,6 +253,16 @@ export type LoopOutcome =
       runId: string;
       stopReason: Exclude<StopReason, 'model_finished'>;
       reasonDetail: string;
+      stepCount: number;
+      usage: TokenUsage;
+      observedLogLines: number[];
+      trace: StepTraceEntry[];
+    }
+  | {
+      status: 'suspended';
+      runId: string;
+      suspendReason: 'tool_approval';
+      pendingApproval: PendingToolApproval;
       stepCount: number;
       usage: TokenUsage;
       observedLogLines: number[];

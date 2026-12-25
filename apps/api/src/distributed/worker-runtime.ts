@@ -850,6 +850,10 @@ export class WorkerRuntime {
       return;
     }
 
+    if (outcome.status === 'suspended') {
+      throw new Error('Tool approval suspension is not yet wired in this runtime');
+    }
+
     const finishedAt = new Date().toISOString();
 
     try {
@@ -917,28 +921,30 @@ export class WorkerRuntime {
         return;
       }
 
-      await this.store.transitionRunWithEvent({
-        runId,
-        expectedStatuses: ['running', 'cancelling'],
-        to: 'failed',
-        fence,
-        patch: {
-          stopReason: outcome.stopReason,
-          errorMessage: outcome.reasonDetail,
-          stepCount: outcome.stepCount,
-          usage: outcome.usage,
-          finishedAt,
-        },
-        eventType: 'run.failed',
-        eventPayload: {
-          status: 'failed',
-          stopReason: outcome.stopReason,
-          errorMessage: outcome.reasonDetail,
-          stepCount: outcome.stepCount,
-          usage: outcome.usage,
-        },
-      });
-      active.finalized = true;
+      if (outcome.status === 'stopped') {
+        await this.store.transitionRunWithEvent({
+          runId,
+          expectedStatuses: ['running', 'cancelling'],
+          to: 'failed',
+          fence,
+          patch: {
+            stopReason: outcome.stopReason,
+            errorMessage: outcome.reasonDetail,
+            stepCount: outcome.stepCount,
+            usage: outcome.usage,
+            finishedAt,
+          },
+          eventType: 'run.failed',
+          eventPayload: {
+            status: 'failed',
+            stopReason: outcome.stopReason,
+            errorMessage: outcome.reasonDetail,
+            stepCount: outcome.stepCount,
+            usage: outcome.usage,
+          },
+        });
+        active.finalized = true;
+      }
     } catch (err) {
       if (isLeaseLostError(err)) {
         this.notifyLeaseLostOnce(active, err);

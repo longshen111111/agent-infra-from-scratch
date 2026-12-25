@@ -467,26 +467,32 @@ export class RunManager {
       return;
     }
 
-    await this.store.transitionRunWithEvent({
-      runId,
-      expectedStatuses: ['running', 'cancelling'],
-      to: 'failed',
-      patch: {
-        stopReason: outcome.stopReason,
-        errorMessage: outcome.reasonDetail,
-        stepCount: outcome.stepCount,
-        usage: outcome.usage,
-        finishedAt,
-      },
-      eventType: 'run.failed',
-      eventPayload: {
-        status: 'failed',
-        stopReason: outcome.stopReason,
-        errorMessage: outcome.reasonDetail,
-        stepCount: outcome.stepCount,
-        usage: outcome.usage,
-      },
-    });
+    if (outcome.status === 'suspended') {
+      throw new Error('Tool approval suspension is not yet wired in this runtime');
+    }
+
+    if (outcome.status === 'stopped') {
+      await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['running', 'cancelling'],
+        to: 'failed',
+        patch: {
+          stopReason: outcome.stopReason,
+          errorMessage: outcome.reasonDetail,
+          stepCount: outcome.stepCount,
+          usage: outcome.usage,
+          finishedAt,
+        },
+        eventType: 'run.failed',
+        eventPayload: {
+          status: 'failed',
+          stopReason: outcome.stopReason,
+          errorMessage: outcome.reasonDetail,
+          stepCount: outcome.stepCount,
+          usage: outcome.usage,
+        },
+      });
+    }
   }
 
   private async finalizeFromError(

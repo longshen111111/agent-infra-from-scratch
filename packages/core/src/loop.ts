@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import { isAbortError, withRetry, type RetryPolicy } from './retry.js';
 import { stableStringify } from './stable-json.js';
-import { executeToolSafely } from './tool.js';
+import { executeValidatedTool, validateToolArguments } from './tool.js';
 import {
   DiagnosticReportSchema,
   FGADeniedError,
+  type ApprovalResolution,
   type BudgetConfig,
   type DiagnosticReport,
   type LanguageModel,
@@ -14,9 +15,12 @@ import {
   type LoopProgressEvent,
   type LoopState,
   type Message,
+  type PendingToolApproval,
   type StepCommitData,
+  type ToolCallRequest,
   type ToolDefinition,
   type ToolDescriptor,
+  type ToolExecutionContext,
 } from './types.js';
 
 export interface RunAgentLoopParams {
@@ -104,7 +108,11 @@ function buildStoppedOutcome(
   };
 }
 
-function buildCheckpointSnapshot(state: LoopState, lastMsgSeq: number): LoopCheckpoint {
+function buildCheckpointSnapshot(
+  state: LoopState,
+  lastMsgSeq: number,
+  pendingApproval?: PendingToolApproval,
+): LoopCheckpoint {
   const callSignatureCounts: Record<string, number> = {};
   for (const [k, v] of state.callSignatureCounts.entries()) {
     callSignatureCounts[k] = v;
@@ -115,7 +123,67 @@ function buildCheckpointSnapshot(state: LoopState, lastMsgSeq: number): LoopChec
     usage: { ...state.usage },
     observedLogLines: [...state.observedLogLines].sort((a, b) => a - b),
     callSignatureCounts,
+    ...(pendingApproval ? { pendingApproval } : {}),
   };
+}
+
+function buildSuspendedOutcome(
+  state: LoopState,
+  pendingApproval: PendingToolApproval,
+): LoopOutcome {
+  return {
+    status: 'suspended',
+    runId: state.runId,
+    suspendReason: 'tool_approval',
+    pendingApproval,
+    stepCount: state.stepCount,
+    usage: { ...state.usage },
+    observedLogLines: [...state.observedLogLines].sort((a, b) => a - b),
+    trace: [...state.trace],
+  };
+}
+
+async function evaluateRequiresApproval(
+  tool: ToolDefinition,
+  args: unknown,
+  ctx: ToolExecutionContext,
+): Promise<{ status: 'ok'; requiresApproval: boolean } | { status: 'aborted' }> {
+  if (ctx.abortSignal?.aborted) {
+    return { status: 'aborted' };
+  }
+  const spec = tool.requiresApproval;
+  if (!spec) {
+    return { status: 'ok', requiresApproval: false };
+  }
+  if (typeof spec === 'boolean') {
+    return { status: 'ok', requiresApproval: spec };
+  }
+
+  const abortedSentinel = Symbol('approval_check_aborted');
+  let onAbort: (() => void) | undefined;
+
+  try {
+    const result = ctx.abortSignal
+      ? await new Promise<boolean>((resolve, reject) => {
+          onAbort = () => reject(abortedSentinel);
+          ctx.abortSignal!.addEventListener('abort', onAbort, { once: true });
+          Promise.resolve(spec(args, ctx)).then(resolve, reject);
+        })
+      : await Promise.resolve(spec(args, ctx));
+    return { status: 'ok', requiresApproval: Boolean(result) };
+  } catch (error) {
+    if (error instanceof FGADeniedError || (error instanceof Error && error.name === 'FGADeniedError')) {
+      throw error;
+    }
+    if (error === abortedSentinel || ctx.abortSignal?.aborted) {
+      return { status: 'aborted' };
+    }
+    throw error;
+  } finally {
+    if (onAbort && ctx.abortSignal) {
+      ctx.abortSignal.removeEventListener('abort', onAbort);
+    }
+  }
 }
 
 /**
@@ -178,7 +246,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     trace: [],
   };
 
-  const commitStep = async (): Promise<void> => {
+  const commitStep = async (pendingApproval?: PendingToolApproval): Promise<void> => {
     if (!onCheckpoint) {
       committedMessageCount = messages.length;
       return;
@@ -190,7 +258,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         message: messages[idx]!,
       });
     }
-    const checkpoint = buildCheckpointSnapshot(state, messages.length);
+    const checkpoint = buildCheckpointSnapshot(state, messages.length, pendingApproval);
     await onCheckpoint({
       runId: state.runId,
       step: state.stepCount,
@@ -199,6 +267,277 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     });
     committedMessageCount = messages.length;
   };
+
+  const processToolCalls = async (
+    calls: ToolCallRequest[],
+    resumedResolution?: ApprovalResolution,
+  ): Promise<LoopOutcome | null> => {
+    for (let idx = 0; idx < calls.length; idx += 1) {
+      const call = calls[idx]!;
+      const resolution = idx === 0 ? resumedResolution : undefined;
+
+      if (abortSignal?.aborted) {
+        return buildStoppedOutcome(
+          state,
+          'aborted',
+          `Tool "${call.name}" skipped because run was aborted`,
+        );
+      }
+
+      const signature = `${call.name}:${stableStringify(call.arguments)}`;
+      const nextCount = (state.callSignatureCounts.get(signature) ?? 0) + 1;
+      if (nextCount > budget.maxRepeatedToolCalls) {
+        return buildStoppedOutcome(
+          state,
+          'repeated_tool_call_limit',
+          `Tool call "${signature}" repeated ${nextCount} times (limit: ${budget.maxRepeatedToolCalls})`,
+        );
+      }
+
+      if (resolution?.decision === 'rejected') {
+        state.callSignatureCounts.set(signature, nextCount);
+        await onEvent?.({
+          type: 'tool_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          status: 'error',
+          errorCode: 'APPROVAL_REJECTED',
+        });
+        state.trace.push({
+          step: state.stepCount,
+          type: 'approval',
+          detail: `${call.name} -> APPROVAL_REJECTED`,
+        });
+        const rejectionPayload: Record<string, unknown> = {
+          ok: false,
+          code: 'APPROVAL_REJECTED',
+          retryable: false,
+          message: `Tool call "${call.name}" was rejected by human approval.`,
+        };
+        if (resolution.decidedBy !== undefined) {
+          rejectionPayload.decidedBy = resolution.decidedBy;
+        }
+        if (resolution.comment !== undefined) {
+          rejectionPayload.comment = resolution.comment;
+        }
+        messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: JSON.stringify(rejectionPayload),
+        });
+        continue;
+      }
+
+      const tool = toolMap.get(call.name);
+      const validation = validateToolArguments({
+        tool,
+        toolName: call.name,
+        rawArgs: call.arguments,
+      });
+
+      if (!validation.ok) {
+        state.callSignatureCounts.set(signature, nextCount);
+        await onEvent?.({
+          type: 'tool_started',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+        });
+        await onEvent?.({
+          type: 'tool_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          status: 'error',
+          errorCode: validation.code,
+        });
+        state.trace.push({
+          step: state.stepCount,
+          type: 'tool',
+          detail: `${call.name} -> ${validation.code}`,
+          issuePaths: validation.issuePaths,
+        });
+        messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: JSON.stringify({
+            ok: false,
+            code: validation.code,
+            retryable: validation.retryable,
+            message: validation.message,
+          }),
+        });
+        continue;
+      }
+
+      const toolCtx: ToolExecutionContext = {
+        runId: state.runId,
+        step: state.stepCount,
+        abortSignal,
+        recordObservedLogLines: lines => {
+          for (const line of lines) state.observedLogLines.add(line);
+        },
+      };
+
+      if (!resolution) {
+        let approvalCheck;
+        try {
+          approvalCheck = await evaluateRequiresApproval(tool!, validation.data, toolCtx);
+        } catch (err) {
+          if (err instanceof FGADeniedError || (err instanceof Error && err.name === 'FGADeniedError')) {
+            return buildStoppedOutcome(state, 'authorization_denied', err.message);
+          }
+          throw err;
+        }
+        if (approvalCheck.status === 'aborted') {
+          return buildStoppedOutcome(
+            state,
+            'aborted',
+            `Tool "${call.name}" approval check interrupted by abort signal`,
+          );
+        }
+        if (approvalCheck.requiresApproval) {
+          const pendingApproval: PendingToolApproval = {
+            step: state.stepCount,
+            toolCall: call,
+            remainingToolCalls: calls.slice(idx + 1),
+          };
+          state.trace.push({
+            step: state.stepCount,
+            type: 'approval',
+            detail: `${call.name} -> suspended (toolCallId=${call.id})`,
+          });
+          await commitStep(pendingApproval);
+          return buildSuspendedOutcome(state, pendingApproval);
+        }
+      }
+
+      if (abortSignal?.aborted) {
+        return buildStoppedOutcome(
+          state,
+          'aborted',
+          `Tool "${call.name}" skipped because run was aborted`,
+        );
+      }
+
+      state.callSignatureCounts.set(signature, nextCount);
+      await onEvent?.({
+        type: 'tool_started',
+        step: state.stepCount,
+        toolCallId: call.id,
+        toolName: call.name,
+      });
+      let outcome;
+      try {
+        outcome = await executeValidatedTool({
+          tool: tool!,
+          toolName: call.name,
+          args: validation.data,
+          ctx: toolCtx,
+        });
+      } catch (err) {
+        if (err instanceof FGADeniedError || (err instanceof Error && err.name === 'FGADeniedError')) {
+          return buildStoppedOutcome(state, 'authorization_denied', err.message);
+        }
+        throw err;
+      }
+
+      if (outcome.status === 'aborted') {
+        await onEvent?.({
+          type: 'tool_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          status: 'aborted',
+        });
+        return buildStoppedOutcome(
+          state,
+          'aborted',
+          `Tool "${call.name}" interrupted by abort signal; call left incomplete`,
+        );
+      }
+
+      if (outcome.status === 'error') {
+        await onEvent?.({
+          type: 'tool_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          status: 'error',
+          errorCode: outcome.code,
+        });
+        state.trace.push({
+          step: state.stepCount,
+          type: 'tool',
+          detail: `${call.name} -> ${outcome.code}`,
+          issuePaths: outcome.issuePaths,
+        });
+        messages.push({
+          role: 'tool',
+          toolCallId: call.id,
+          toolName: call.name,
+          content: JSON.stringify({
+            ok: false,
+            code: outcome.code,
+            retryable: outcome.retryable,
+            message: outcome.message,
+          }),
+        });
+        continue;
+      }
+
+      await onEvent?.({
+        type: 'tool_finished',
+        step: state.stepCount,
+        toolCallId: call.id,
+        toolName: call.name,
+        status: 'success',
+      });
+      state.trace.push({
+        step: state.stepCount,
+        type: 'tool',
+        detail: `${call.name} -> success`,
+      });
+      messages.push({
+        role: 'tool',
+        toolCallId: call.id,
+        toolName: call.name,
+        content: JSON.stringify({ ok: true, data: outcome.data }),
+      });
+    }
+
+    await commitStep();
+    return null;
+  };
+
+  if (initialState?.pendingApproval) {
+    const { pendingApproval, approvalResolution } = initialState;
+    if (!approvalResolution) {
+      throw new Error(
+        `Cannot resume pending approval for tool call "${pendingApproval.toolCall.id}": missing approvalResolution`,
+      );
+    }
+    if (approvalResolution.toolCallId !== pendingApproval.toolCall.id) {
+      throw new Error(
+        `Approval resolution toolCallId mismatch: expected "${pendingApproval.toolCall.id}", got "${approvalResolution.toolCallId}"`,
+      );
+    }
+    if (pendingApproval.approvalId && approvalResolution.approvalId !== pendingApproval.approvalId) {
+      throw new Error(
+        `Approval resolution approvalId mismatch: expected "${pendingApproval.approvalId}", got "${approvalResolution.approvalId}"`,
+      );
+    }
+    const resumedOutcome = await processToolCalls(
+      [pendingApproval.toolCall, ...pendingApproval.remainingToolCalls],
+      approvalResolution,
+    );
+    if (resumedOutcome) {
+      return resumedOutcome;
+    }
+  }
 
   while (true) {
     // 取消前置检查
@@ -293,115 +632,10 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         toolCalls: response.toolCalls,
       });
 
-      for (const call of response.toolCalls) {
-        // 【护栏 3：重复调用熔断（必须排在 Zod 参数校验之前，拦住重复非法参数与幻觉工具）】
-        const signature = `${call.name}:${stableStringify(call.arguments)}`;
-        const count = (state.callSignatureCounts.get(signature) ?? 0) + 1;
-        state.callSignatureCounts.set(signature, count);
-
-        if (count > budget.maxRepeatedToolCalls) {
-          return buildStoppedOutcome(
-            state,
-            'repeated_tool_call_limit',
-            `Tool call "${signature}" repeated ${count} times (limit: ${budget.maxRepeatedToolCalls})`,
-          );
-        }
-
-        // 【护栏 4：工具契约防火墙 + 安全执行】
-        await onEvent?.({
-          type: 'tool_started',
-          step: state.stepCount,
-          toolCallId: call.id,
-          toolName: call.name,
-        });
-        let outcome;
-        try {
-          outcome = await executeToolSafely({
-            tool: toolMap.get(call.name),
-            toolName: call.name,
-            rawArgs: call.arguments,
-            ctx: {
-              runId: state.runId,
-              step: state.stepCount,
-              abortSignal,
-              recordObservedLogLines: lines => {
-                for (const line of lines) state.observedLogLines.add(line);
-              },
-            },
-          });
-        } catch (err) {
-          if (err instanceof FGADeniedError || (err instanceof Error && err.name === 'FGADeniedError')) {
-            return buildStoppedOutcome(state, 'authorization_denied', err.message);
-          }
-          throw err;
-        }
-
-        if (outcome.status === 'aborted') {
-          await onEvent?.({
-            type: 'tool_finished',
-            step: state.stepCount,
-            toolCallId: call.id,
-            toolName: call.name,
-            status: 'aborted',
-          });
-          return buildStoppedOutcome(
-            state,
-            'aborted',
-            `Tool "${call.name}" interrupted by abort signal; call left incomplete`,
-          );
-        }
-
-        if (outcome.status === 'error') {
-          await onEvent?.({
-            type: 'tool_finished',
-            step: state.stepCount,
-            toolCallId: call.id,
-            toolName: call.name,
-            status: 'error',
-            errorCode: outcome.code,
-          });
-          state.trace.push({
-            step: state.stepCount,
-            type: 'tool',
-            detail: `${call.name} -> ${outcome.code}`,
-            issuePaths: outcome.issuePaths,
-          });
-          messages.push({
-            role: 'tool',
-            toolCallId: call.id,
-            toolName: call.name,
-            content: JSON.stringify({
-              ok: false,
-              code: outcome.code,
-              retryable: outcome.retryable,
-              message: outcome.message,
-            }),
-          });
-          continue;
-        }
-
-        await onEvent?.({
-          type: 'tool_finished',
-          step: state.stepCount,
-          toolCallId: call.id,
-          toolName: call.name,
-          status: 'success',
-        });
-        state.trace.push({
-          step: state.stepCount,
-          type: 'tool',
-          detail: `${call.name} -> success`,
-        });
-        messages.push({
-          role: 'tool',
-          toolCallId: call.id,
-          toolName: call.name,
-          content: JSON.stringify({ ok: true, data: outcome.data }),
-        });
+      const toolOutcome = await processToolCalls(response.toolCalls);
+      if (toolOutcome) {
+        return toolOutcome;
       }
-
-      // 所有本轮工具结果均已按 toolCallId 写回 -> 提交本步增量 Checkpoint，进入下一轮
-      await commitStep();
       continue;
     }
 
