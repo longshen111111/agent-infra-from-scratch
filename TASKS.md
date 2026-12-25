@@ -53,7 +53,7 @@
   - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/index.ts`, `apps/api/src/db/pg-run-store.ts`（仅新增接口最小显式抛错占位，待 T5 实现）, `apps/api/src/in-memory-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/in-memory-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖新增事件类型（`approval.requested` / `run.suspended` / `approval.decided`）、`RunRecord`（`pendingApprovalId` / `approvalTimeoutMs`）、`InMemoryRunStore` 的 `suspendRunForApproval`（含 fence 校验与清租约）、`decideApproval`（幂等/冲突/回 `queued`）、`getApproval`、`listApprovalsByRun`、`loadRecoveryState`（含 `pendingApproval` 与 `approvalResolution`）、`waiting_approval -> cancelled` 联动取消及 `reapExpiredApprovals`。
 
-- [>] **T5** 实现 `PgRunStore` 与 `pg-approval-store.ts` 审批原子事务与恢复判定（`dev-1`）
+- [x] **T5** 实现 `PgRunStore` 与 `pg-approval-store.ts` 审批原子事务与恢复判定（`dev-1`，`70fe525`）
   - 依赖：T1, T4
   - 预计改动文件：`apps/api/src/db/pg-run-store.ts`, `apps/api/src/db/pg-approval-store.ts`, `apps/api/src/db/pg-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/db/pg-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；PG 实现 `approval_timeout_ms` 持久化、`getRun` 返回 `pendingApprovalId`、`commitStepCheckpoint` 同 step `DO UPDATE`、`loadRecoveryState` 关联恢复 `approvalResolution`、`claimNextRun` 对已开始过的 `queued` 任务（`started_at IS NOT NULL`）置 `isRecovery=true` 并发出 `run.resumed`、`suspendRunForApproval` 校验 fence/清租约/回退 `attempt_count`、`decideApproval` 固定锁序（先 `runs` 后 `run_approvals`）并发送 `run_available`/`run_events`、`waiting_approval -> cancelled` 联动取消、`reapExpiredApprovals` 超时收敛，且改动文件均 ≤ 1000 行。
@@ -68,9 +68,9 @@
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/server.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；贯通 `POST /runs` 可选 `approvalTimeoutMs`、`GET /runs/:id` 返回 `pendingApprovalId`、`GET /runs/:id/approvals`、`GET /approvals/:approvalId`、`POST /approvals/:approvalId/decision` 与 `waiting_approval` 直接取消；完整通过 AC-2（单机 HTTP/SSE 闭环、并发 `approved`/`rejected` 严格 1 个 200 与 1 个 409、相同 `idempotencyKey` 幂等返回 `changed: false, alreadyDecided: true`、400/404 边界与挂起期取消）。
 
-- [ ] **T8** 分布式 `WorkerRuntime` 接入 HITL 挂起、跨 Worker 接管与 Reaper 超时收敛（AC-3 ~ AC-6）
+- [>] **T8** 分布式 `WorkerRuntime` 接入 HITL 挂起、跨 Worker 接管与 Reaper 超时收敛（AC-3 ~ AC-6）（`dev-2`）
   - 依赖：T1, T5, T6, T7
-  - 预计改动文件：`apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/hitl-distributed-flow.pg.test.ts`, `apps/api/src/hitl-distributed-faults.pg.test.ts`
+  - 预计改动文件：`apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-distributed-flow.pg.test.ts`, `apps/api/src/hitl-distributed-faults.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-distributed-flow.pg.test.ts apps/api/src/hitl-distributed-faults.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PostgreSQL 16 上全量通过 AC-3、AC-4、AC-5、AC-6，且全部改动文件均 ≤ 1000 行。
 
 - [ ] **T9** 补齐单文件 ≤ 1000 行与未使用代码机械检查并接入 `verify`
