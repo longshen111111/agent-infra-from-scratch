@@ -5,22 +5,27 @@ import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { z } from 'zod';
 import {
+  DeterministicHashEmbeddingProvider,
   defineSandboxedTool,
   ProcessSandboxBackend,
   type LanguageModel,
   type ToolDefinition,
 } from '@agent-infra/core';
 import { ensureSchema } from './db/schema.js';
+import { PgMemoryStore } from './db/pg-memory-store.js';
 import { PgRunStore } from './db/pg-run-store.js';
 import { PgSandboxAuditStore } from './db/pg-sandbox-audit-store.js';
 import { PgActionDraftStore, PgSideEffectStore } from './db/pg-side-effects.js';
+import { PgThreadStore } from './db/pg-thread-store.js';
 import { DistributedRunManager } from './distributed/distributed-run-manager.js';
 import { PgListenEventBus } from './distributed/event-bus.js';
 import { WorkerRuntime } from './distributed/worker-runtime.js';
+import { InMemoryMemoryStore, type MemoryStore } from './memory-store.js';
 import { InMemoryRunStore, type RunStore } from './run-store.js';
 import { RunManager } from './run-manager.js';
 import { InMemorySandboxAuditStore, type SandboxAuditStore } from './sandbox-audit.js';
 import { createRunServer } from './server.js';
+import { InMemoryThreadStore, type ThreadStore } from './thread-store.js';
 import { createActionDraftTool, createExternalTicketTool } from './tools/durable-tools.js';
 
 export type RuntimeMode = 'single' | 'api' | 'worker';
@@ -197,6 +202,43 @@ function createDemoModel(stepDelayMs: number): LanguageModel {
   };
 }
 
+function createDemoCompactionModel(): LanguageModel {
+  return {
+    generate: async ({ messages, abortSignal }) => {
+      if (abortSignal?.aborted) {
+        const err = new Error('Aborted');
+        err.name = 'AbortError';
+        throw err;
+      }
+
+      const contentParts = messages
+        .filter(msg => msg.role !== 'system')
+        .map(msg => (msg.role === 'tool' ? `${msg.toolName}: ${msg.content}` : (msg.content ?? '')))
+        .map(text => text.replace(/\s+/g, ' ').trim())
+        .filter(text => text.length > 0);
+      const joined = contentParts.join(' | ');
+      const text =
+        joined.length > 0
+          ? `Summary: ${joined.slice(0, 600)}`
+          : 'Summary: no prior conversation content.';
+      const inputTokens = Math.max(
+        1,
+        Math.ceil(Buffer.byteLength(JSON.stringify(messages), 'utf8') / 4),
+      );
+      const outputTokens = Math.max(1, Math.ceil(Buffer.byteLength(text, 'utf8') / 4));
+      return {
+        finishReason: 'stop',
+        text,
+        usage: {
+          inputTokens,
+          outputTokens,
+          totalTokens: inputTokens + outputTokens,
+        },
+      };
+    },
+  };
+}
+
 function registerSignalHandlers(shutdown: () => Promise<void>): void {
   let shuttingDown = false;
   const trigger = () => {
@@ -228,6 +270,15 @@ function logRoutes(host: string, actualPort: number): void {
   console.log(`  GET  http://${host}:${actualPort}/runs/:id/sandbox-executions`);
   console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
   console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
+  console.log(`  POST http://${host}:${actualPort}/threads`);
+  console.log(`  GET  http://${host}:${actualPort}/threads/:threadId`);
+  console.log(`  GET  http://${host}:${actualPort}/threads/:threadId/runs`);
+  console.log(`  POST http://${host}:${actualPort}/threads/:threadId/runs`);
+  console.log(`  POST http://${host}:${actualPort}/threads/:threadId/archive`);
+  console.log(`  POST http://${host}:${actualPort}/memories`);
+  console.log(`  POST http://${host}:${actualPort}/memories/search`);
+  console.log(`  GET  http://${host}:${actualPort}/memories`);
+  console.log(`  DELETE http://${host}:${actualPort}/memories/:memoryId`);
 }
 
 function listenServer(
@@ -280,7 +331,12 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
   if (mode === 'single') {
     let store: RunStore;
     let sandboxAuditStore: SandboxAuditStore;
+    let threadStore: ThreadStore;
+    let memoryStore: MemoryStore;
+    let manager: RunManager | undefined;
     let pool: Pool | undefined;
+    const embeddingProvider = new DeterministicHashEmbeddingProvider();
+    const compactionModel = createDemoCompactionModel();
     const sandboxBackend = new ProcessSandboxBackend();
 
     try {
@@ -289,14 +345,18 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         await ensureSchema(pool);
         store = new PgRunStore({ pool });
         sandboxAuditStore = new PgSandboxAuditStore({ pool });
+        threadStore = new PgThreadStore({ pool });
+        memoryStore = new PgMemoryStore({ pool, embeddingProvider });
         console.log('[agent-infra-api] mode=single, storage=PostgreSQL (6-table durable mode)');
       } else {
         store = new InMemoryRunStore();
         sandboxAuditStore = new InMemorySandboxAuditStore();
+        threadStore = new InMemoryThreadStore({ runStore: store });
+        memoryStore = new InMemoryMemoryStore({ embeddingProvider });
         console.log('[agent-infra-api] mode=single, storage=InMemory (set DATABASE_URL for PostgreSQL durable mode)');
       }
 
-      const manager = new RunManager({
+      manager = new RunManager({
         store,
         createModel: () => createDemoModel(stepDelayMs),
         createTools: () => createDemoTools(stepDelayMs, demoSandbox),
@@ -304,6 +364,9 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         defaultApprovalTimeoutMs,
         sandboxBackend,
         sandboxAuditStore,
+        threadStore,
+        memoryStore,
+        compactionModel,
       });
 
       if (databaseUrl) {
@@ -317,6 +380,8 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         store,
         manager,
         sandboxAuditStore,
+        threadStore,
+        memoryStore,
         heartbeatMs: 10_000,
       });
 
@@ -324,11 +389,13 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       console.log(`[agent-infra-api] listening on ${address}`);
       logRoutes(host, actualPort);
 
+      const startedManager = manager;
       return {
         mode,
         address,
         close: makeIdempotentClose(async () => {
           await closeServer(server);
+          await startedManager.close();
           await sandboxBackend.dispose();
           if (pool) {
             await pool.end();
@@ -336,6 +403,9 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         }),
       };
     } catch (err) {
+      if (manager) {
+        await manager.close().catch(() => {});
+      }
       await sandboxBackend.dispose().catch(() => {});
       if (pool) {
         await pool.end().catch(() => {});
@@ -349,8 +419,11 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
     let eventBus: PgListenEventBus | undefined;
     try {
       await ensureSchema(pool);
+      const embeddingProvider = new DeterministicHashEmbeddingProvider();
       const store = new PgRunStore({ pool });
       const sandboxAuditStore = new PgSandboxAuditStore({ pool });
+      const threadStore = new PgThreadStore({ pool });
+      const memoryStore = new PgMemoryStore({ pool, embeddingProvider });
       eventBus = new PgListenEventBus({
         connectionString: databaseUrl!,
         channels: ['run_events'],
@@ -363,6 +436,8 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         store,
         manager,
         sandboxAuditStore,
+        threadStore,
+        memoryStore,
         eventBus,
         heartbeatMs: 10_000,
         sseFallbackPollMs: parsePositiveInt(env.SSE_FALLBACK_POLL_MS, 2_000),
@@ -397,8 +472,12 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
   let eventBus: PgListenEventBus | undefined;
   try {
     await ensureSchema(pool);
+    const embeddingProvider = new DeterministicHashEmbeddingProvider();
+    const compactionModel = createDemoCompactionModel();
     const store = new PgRunStore({ pool });
     const sandboxAuditStore = new PgSandboxAuditStore({ pool });
+    const threadStore = new PgThreadStore({ pool });
+    const memoryStore = new PgMemoryStore({ pool, embeddingProvider });
     const draftStore = new PgActionDraftStore(pool);
     const sideEffectStore = new PgSideEffectStore(pool);
     const externalTicketBaseUrl = env.EXTERNAL_TICKET_BASE_URL?.trim();
@@ -416,6 +495,9 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       eventBus,
       sandboxBackend,
       sandboxAuditStore,
+      threadStore,
+      memoryStore,
+      compactionModel,
       maxConcurrency: parsePositiveInt(env.WORKER_MAX_CONCURRENCY, 4),
       leaseMs: parsePositiveInt(env.WORKER_LEASE_MS, 15_000),
       reaperIntervalMs: parsePositiveInt(env.WORKER_REAPER_INTERVAL_MS, 5_000),
