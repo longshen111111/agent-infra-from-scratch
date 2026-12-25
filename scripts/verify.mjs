@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -9,6 +10,16 @@ const { Client } = pg;
 const DEFAULT_DATABASE_URL =
   'postgresql://agent_infra:agent_infra_dev@127.0.0.1:5432/agent_infra';
 const DB_NAME_PATTERN = /^[a-z0-9_]+$/;
+const MAX_SOURCE_LINES = 1000;
+const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  '.cindy-worktrees',
+  'dist',
+  'build',
+  'coverage',
+]);
 
 const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
@@ -114,8 +125,68 @@ async function runTestsWithTempDatabase() {
   return testExitCode;
 }
 
+function countLines(content) {
+  if (content.length === 0) return 0;
+  const normalized = content.endsWith('\n') ? content.slice(0, -1) : content;
+  if (normalized.length === 0) return 0;
+  return normalized.split(/\r?\n/).length;
+}
+
+function collectSourceFiles(dir, out) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    if (entry.isDirectory()) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      collectSourceFiles(path.join(dir, entry.name), out);
+      continue;
+    }
+    if (entry.isFile() && SOURCE_EXTENSIONS.has(path.extname(entry.name))) {
+      out.push(path.join(dir, entry.name));
+    }
+  }
+}
+
+function checkFileLineLimits() {
+  const label = `file line limit (<= ${MAX_SOURCE_LINES} lines)`;
+  console.log(`[verify] Starting ${label}...`);
+  const files = [];
+  collectSourceFiles(repoRoot, files);
+  files.sort();
+
+  const violations = [];
+  for (const filePath of files) {
+    const content = fs.readFileSync(filePath, 'utf8');
+    const lines = countLines(content);
+    if (lines > MAX_SOURCE_LINES) {
+      violations.push({ file: path.relative(repoRoot, filePath), lines });
+    }
+  }
+
+  if (violations.length > 0) {
+    for (const v of violations) {
+      console.error(`[verify] Line limit exceeded: ${v.file} (${v.lines} > ${MAX_SOURCE_LINES})`);
+    }
+    return 1;
+  }
+
+  console.log(`[verify] Passed ${label} (${files.length} files checked).`);
+  return 0;
+}
+
 async function main() {
-  const typecheckExit = runNodeScript('typecheck (tsc --noEmit)', tscBin, ['--noEmit'], process.env);
+  const lineLimitExit = checkFileLineLimits();
+  if (lineLimitExit !== 0) {
+    console.error(`[verify] FAILED at file line limit (exit code ${lineLimitExit}).`);
+    process.exitCode = lineLimitExit;
+    return;
+  }
+
+  const typecheckExit = runNodeScript(
+    'typecheck (tsc --noEmit, including noUnusedLocals & noUnusedParameters)',
+    tscBin,
+    ['--noEmit'],
+    process.env,
+  );
   if (typecheckExit !== 0) {
     console.error(`[verify] FAILED at typecheck (exit code ${typecheckExit}).`);
     process.exitCode = typecheckExit;
@@ -129,7 +200,7 @@ async function main() {
     return;
   }
 
-  console.log('[verify] All checks passed (typecheck, tests).');
+  console.log('[verify] All checks passed (file line limit, typecheck, tests).');
 }
 
 main().catch(err => {
