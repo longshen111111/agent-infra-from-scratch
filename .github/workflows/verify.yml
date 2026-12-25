@@ -43,7 +43,7 @@ jobs:
             -p 5432:5432 \
             postgres:16-alpine
           for i in $(seq 1 30); do
-            if docker exec pg16 pg_isready -U agent_infra -d agent_infra >/dev/null 2>&1; then
+            if docker exec pg16 pg_isready -h 127.0.0.1 -p 5432 -U agent_infra -d agent_infra >/dev/null 2>&1; then
               echo "PostgreSQL 16 is ready."
               exit 0
             fi
@@ -86,14 +86,15 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $pgBin = if ($env:PGBIN -and (Test-Path $env:PGBIN)) {
-            $env:PGBIN
+          $pgBin = $null
+          if ($env:PGBIN -and (Test-Path $env:PGBIN)) {
+            $pgBin = $env:PGBIN
           } elseif (Test-Path 'C:\Program Files\PostgreSQL\16\bin') {
-            'C:\Program Files\PostgreSQL\16\bin'
+            $pgBin = 'C:\Program Files\PostgreSQL\16\bin'
           } else {
-            choco install postgresql16 --params '/Password:agent_infra_dev' --no-progress -y
+            choco install postgresql16 --params '/Password:agent_infra_dev' --no-progress -y | Out-Host
             if ($LASTEXITCODE -ne 0) { throw "choco install postgresql16 failed with exit code $LASTEXITCODE" }
-            'C:\Program Files\PostgreSQL\16\bin'
+            $pgBin = 'C:\Program Files\PostgreSQL\16\bin'
           }
           if (-not (Test-Path (Join-Path $pgBin 'initdb.exe'))) {
             throw "PostgreSQL 16 binaries not found at $pgBin"
