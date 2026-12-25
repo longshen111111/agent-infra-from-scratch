@@ -13,16 +13,6 @@ export type SandboxExecutionStatus =
 
 export type SandboxKillReason = 'timeout' | 'aborted' | 'output_limit' | 'oom_or_signal';
 
-export const DEFAULT_SANDBOX_MAX_MEMORY_MB = 128;
-export const DEFAULT_SANDBOX_MAX_OUTPUT_BYTES = 262_144;
-export const DEFAULT_SANDBOX_FS_MODE: SandboxFsMode = 'readwrite_workspace';
-
-const VALID_SANDBOX_FS_MODES: ReadonlySet<SandboxFsMode> = new Set<SandboxFsMode>([
-  'none',
-  'readonly_workspace',
-  'readwrite_workspace',
-]);
-
 export interface ToolSandboxPolicy {
   /** 单次执行墙钟超时（毫秒，正整数） */
   timeoutMs: number;
@@ -105,61 +95,4 @@ export interface ToolSandboxBackend {
   execute(request: SandboxExecutionRequest): Promise<SandboxExecutionResult>;
   /** 幂等清理钩子：强杀当前 backend 名下全部在途沙箱进程树并清理临时工作区 */
   dispose?(): Promise<void>;
-}
-
-function assertPositiveInteger(fieldName: string, value: number): number {
-  if (!Number.isInteger(value) || value <= 0) {
-    throw new Error(
-      `Invalid sandbox policy "${fieldName}": expected a positive integer, got ${String(value)}`,
-    );
-  }
-  return value;
-}
-
-/** 校验并归一化沙箱策略（非法数值、模式或白名单立即抛错） */
-export function resolveToolSandboxPolicy(
-  policy: ToolSandboxPolicy,
-  defaults?: {
-    defaultMaxMemoryMb?: number;
-    defaultMaxOutputBytes?: number;
-  },
-): ResolvedToolSandboxPolicy {
-  const timeoutMs = assertPositiveInteger('timeoutMs', policy.timeoutMs);
-  const maxMemoryMb = assertPositiveInteger(
-    'maxMemoryMb',
-    policy.maxMemoryMb ?? defaults?.defaultMaxMemoryMb ?? DEFAULT_SANDBOX_MAX_MEMORY_MB,
-  );
-  const maxOutputBytes = assertPositiveInteger(
-    'maxOutputBytes',
-    policy.maxOutputBytes ?? defaults?.defaultMaxOutputBytes ?? DEFAULT_SANDBOX_MAX_OUTPUT_BYTES,
-  );
-
-  const fsMode = policy.fsMode ?? DEFAULT_SANDBOX_FS_MODE;
-  if (!VALID_SANDBOX_FS_MODES.has(fsMode)) {
-    throw new Error(`Invalid sandbox policy "fsMode": ${String(fsMode)}`);
-  }
-
-  const envAllowlist = policy.envAllowlist ?? [];
-  if (
-    !Array.isArray(envAllowlist) ||
-    envAllowlist.some(name => typeof name !== 'string' || name.length === 0)
-  ) {
-    throw new Error('Invalid sandbox policy "envAllowlist": expected an array of non-empty strings');
-  }
-
-  const allowChildProcess = policy.allowChildProcess ?? false;
-  if (typeof allowChildProcess !== 'boolean') {
-    throw new Error(
-      `Invalid sandbox policy "allowChildProcess": expected a boolean, got ${String(allowChildProcess)}`,
-    );
-  }
-
-  return {
-    timeoutMs,
-    maxMemoryMb,
-    maxOutputBytes,
-    envAllowlistCount: envAllowlist.length,
-    fsMode,
-    allowChildProcess,
-  };
 }
