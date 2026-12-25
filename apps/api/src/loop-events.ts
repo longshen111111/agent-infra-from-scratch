@@ -119,5 +119,70 @@ export function mapLoopEvent(event: LoopProgressEvent): {
           detail: event.detail,
         },
       };
+    case 'context_assembled':
+      return {
+        type: 'context.assembled',
+        payload: {
+          ...(event.threadId !== undefined ? { threadId: event.threadId } : {}),
+          historyTurnCount: event.historyTurnCount,
+          recalledMemoryCount: event.recalledMemoryCount,
+          estimatedTokens: event.estimatedTokens,
+        },
+      };
+    case 'context_compaction_started':
+      return {
+        type: 'context.compaction_started',
+        payload: {
+          step: event.step,
+          mode: event.mode,
+          candidateMessageCount: event.candidateMessageCount,
+          estimatedTokens: event.estimatedTokens,
+        },
+      };
+    case 'context_compacted':
+      return {
+        type: 'context.compacted',
+        payload: {
+          step: event.step,
+          mode: event.mode,
+          beforeMessageCount: event.beforeMessageCount,
+          afterMessageCount: event.afterMessageCount,
+          beforeEstimatedTokens: event.beforeEstimatedTokens,
+          afterEstimatedTokens: event.afterEstimatedTokens,
+          droppedGroupCount: event.droppedGroupCount,
+          summaryChars: event.summaryChars,
+        },
+      };
+    case 'context_compaction_failed':
+      return {
+        type: 'context.compaction_failed',
+        payload: {
+          step: event.step,
+          mode: event.mode,
+          reason: event.reason,
+        },
+      };
+    case 'memory_recalled':
+      return {
+        type: 'memory.recalled',
+        payload: {
+          resourceId: event.resourceId,
+          ...(event.threadId !== undefined ? { threadId: event.threadId } : {}),
+          queryChars: event.queryChars,
+          hitCount: event.hitCount,
+          topScore: event.topScore,
+        },
+      };
+    case 'memory_stored':
+      return {
+        type: 'memory.stored',
+        payload: {
+          memoryId: event.memoryId,
+          resourceId: event.resourceId,
+          ...(event.threadId !== undefined ? { threadId: event.threadId } : {}),
+          kind: event.kind,
+          deduplicated: event.deduplicated,
+        },
+      };
   }
 }

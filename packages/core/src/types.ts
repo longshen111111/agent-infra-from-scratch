@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { MemoryKind } from './memory.js';
 import type {
   SandboxExecutionStatus,
   SandboxFsMode,
@@ -159,6 +160,13 @@ export type StopReason =
   | 'authorization_denied'
   | 'approval_expired';
 
+export type CompactionMode = 'sync' | 'async';
+
+export interface CompactionState {
+  compactedThroughMsgIndex: number;
+  summary: string;
+}
+
 export interface StepTraceEntry {
   step: number;
   type: 'llm' | 'tool' | 'approval' | 'evidence_gate' | 'stop';
@@ -254,6 +262,53 @@ export type LoopProgressEvent =
       maxAttempts: number;
       delayMs: number;
       reason: string;
+    }
+  | {
+      type: 'context_assembled';
+      threadId?: string;
+      historyTurnCount: number;
+      recalledMemoryCount: number;
+      estimatedTokens: number;
+    }
+  | {
+      type: 'context_compaction_started';
+      step: number;
+      mode: CompactionMode;
+      candidateMessageCount: number;
+      estimatedTokens: number;
+    }
+  | {
+      type: 'context_compacted';
+      step: number;
+      mode: CompactionMode;
+      beforeMessageCount: number;
+      afterMessageCount: number;
+      beforeEstimatedTokens: number;
+      afterEstimatedTokens: number;
+      droppedGroupCount: number;
+      summaryChars: number;
+    }
+  | {
+      type: 'context_compaction_failed';
+      step: number;
+      mode: CompactionMode;
+      reason: string;
+    }
+  | {
+      type: 'memory_recalled';
+      resourceId: string;
+      threadId?: string;
+      queryChars: number;
+      hitCount: number;
+      topScore: number;
+    }
+  | {
+      type: 'memory_stored';
+      memoryId: string;
+      resourceId: string;
+      threadId?: string;
+      kind: MemoryKind;
+      deduplicated: boolean;
     };
 
 /** 模块 3：轻量级步骤书签（与 run_messages 表分离，实现 O(N) 增量持久执行） */

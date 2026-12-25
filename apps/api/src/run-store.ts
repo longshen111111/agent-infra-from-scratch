@@ -44,7 +44,13 @@ export type RunEventType =
   | 'run.cancelling'
   | 'run.cancelled'
   | 'run.completed'
-  | 'run.failed';
+  | 'run.failed'
+  | 'context.assembled'
+  | 'context.compaction_started'
+  | 'context.compacted'
+  | 'context.compaction_failed'
+  | 'memory.recalled'
+  | 'memory.stored';
 
 export const TERMINAL_EVENT_TYPES: ReadonlySet<RunEventType> = new Set<RunEventType>([
   'run.completed',

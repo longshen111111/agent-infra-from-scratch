@@ -6,4 +6,5 @@ export * from './retry.js';
 export * from './idempotency.js';
 export * from './tool.js';
 export * from './loop.js';
+export * from './memory.js';
 export * from './mock-model.js';

@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
 
 /**
- * 模块 3 / 模块 5 / 模块 6：八表 PostgreSQL 持久化 Schema（方案 3 —— 真正的 O(N) 增量存储）
+ * 模块 3 / 模块 5 / 模块 6 / 模块 7：十二表 PostgreSQL 持久化 Schema（方案 3 —— 真正的 O(N) 增量存储）
  *
  * 1. runs               — 任务权威父表（行锁锚点 FOR UPDATE + 崩溃恢复扫描索引）
  * 2. run_events         — 纯 Append-Only SSE 进度流与审计账本（UNIQUE(run_id, seq)）
@@ -11,6 +11,10 @@ import type { Pool } from 'pg';
  * 6. side_effects       — 非事务外部工具幂等账本（Write-Ahead in_progress -> succeeded/failed）
  * 7. run_approvals      — 人工审批单表（UNIQUE(run_id, step, tool_call_id) + 超时扫描部分索引）
  * 8. sandbox_executions — 沙箱工具脱敏执行审计表（按 (run_id, started_at ASC, seq_id ASC) 有序查询）
+ * 9. threads            — 多轮会话容器表（active_run_id 串行互斥与滚动摘要状态）
+ * 10. thread_turns      — 多轮会话轮次表（UNIQUE(thread_id, turn_seq) 与 UNIQUE(run_id)）
+ * 11. memory_items      — 长期记忆表（embedding_json + tsvector GIN + idempotency 部分唯一索引）
+ * 12. run_compactions   — 单 Run 压缩水位锚点表（崩溃/HITL 恢复前缀复用）
  */
 export const MODULE_3_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -214,6 +218,77 @@ CREATE TABLE IF NOT EXISTS sandbox_executions (
 
 CREATE INDEX IF NOT EXISTS idx_sandbox_executions_run_order
   ON sandbox_executions (run_id, started_at ASC, seq_id ASC);
+
+CREATE TABLE IF NOT EXISTS threads (
+  thread_id                TEXT PRIMARY KEY,
+  resource_id              TEXT NOT NULL,
+  title                    TEXT,
+  status                   TEXT NOT NULL CHECK (status IN ('active', 'archived')),
+  active_run_id            TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+  summary_text             TEXT,
+  summary_through_turn_seq INTEGER NOT NULL DEFAULT 0,
+  summary_status           TEXT NOT NULL DEFAULT 'idle' CHECK (summary_status IN ('idle', 'running', 'failed')),
+  summary_error            TEXT,
+  turn_count               INTEGER NOT NULL DEFAULT 0,
+  metadata_json            JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at               TIMESTAMPTZ NOT NULL,
+  updated_at               TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_threads_resource_updated
+  ON threads (resource_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS thread_turns (
+  seq_id            BIGSERIAL NOT NULL,
+  thread_id         TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+  turn_seq          INTEGER NOT NULL,
+  run_id            TEXT NOT NULL UNIQUE REFERENCES runs(run_id) ON DELETE CASCADE,
+  user_prompt       TEXT NOT NULL,
+  assistant_summary TEXT,
+  report_json       JSONB,
+  status            TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed', 'cancelled')),
+  created_at        TIMESTAMPTZ NOT NULL,
+  completed_at      TIMESTAMPTZ,
+  CONSTRAINT uq_thread_turns_thread_seq UNIQUE (thread_id, turn_seq)
+);
+
+CREATE INDEX IF NOT EXISTS idx_thread_turns_thread_seq
+  ON thread_turns (thread_id, turn_seq ASC);
+
+CREATE TABLE IF NOT EXISTS memory_items (
+  seq_id          BIGSERIAL NOT NULL,
+  memory_id       TEXT PRIMARY KEY,
+  resource_id     TEXT NOT NULL,
+  thread_id       TEXT REFERENCES threads(thread_id) ON DELETE SET NULL,
+  source_run_id   TEXT REFERENCES runs(run_id) ON DELETE SET NULL,
+  kind            TEXT NOT NULL CHECK (kind IN ('episodic', 'semantic', 'summary')),
+  content         TEXT NOT NULL,
+  content_tsv     TSVECTOR GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED,
+  embedding_json  JSONB NOT NULL,
+  embedding_dim   INTEGER NOT NULL,
+  importance      DOUBLE PRECISION NOT NULL DEFAULT 0.5 CHECK (importance >= 0 AND importance <= 1),
+  idempotency_key TEXT,
+  created_at      TIMESTAMPTZ NOT NULL,
+  updated_at      TIMESTAMPTZ NOT NULL,
+  expires_at      TIMESTAMPTZ
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_memory_items_resource_idempotency
+  ON memory_items (resource_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_memory_items_resource_created
+  ON memory_items (resource_id, created_at DESC, seq_id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_memory_items_content_tsv
+  ON memory_items USING GIN (content_tsv);
+
+CREATE TABLE IF NOT EXISTS run_compactions (
+  run_id                     TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+  compacted_through_msg_index INTEGER NOT NULL CHECK (compacted_through_msg_index >= 1),
+  summary_text               TEXT NOT NULL,
+  updated_at                 TIMESTAMPTZ NOT NULL
+);
 `;
 
 export async function ensureSchema(pool: Pool): Promise<void> {
@@ -223,6 +298,10 @@ export async function ensureSchema(pool: Pool): Promise<void> {
 export async function truncateAllTables(pool: Pool): Promise<void> {
   await pool.query(`
     TRUNCATE TABLE
+      run_compactions,
+      memory_items,
+      thread_turns,
+      threads,
       sandbox_executions,
       run_approvals,
       side_effects,
