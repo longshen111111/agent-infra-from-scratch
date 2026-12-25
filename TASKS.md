@@ -30,7 +30,7 @@
 
 ## 任务清单
 
-- [ ] **T1** 定义 `@agent-infra/core` 沙箱策略/后端契约、错误码与 `@agent-infra/api` 事件映射
+- [x] **T1** 定义 `@agent-infra/core` 沙箱策略/后端契约、错误码与 `@agent-infra/api` 事件映射（`dev-1`，`0e8a5e3`）
   - 依赖：无
   - 预计改动文件：`packages/core/src/sandbox.ts`, `packages/core/src/types.ts`, `packages/core/src/tool.ts`, `packages/core/src/index.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0；严格按 `PRD.md` §3.1 与 §3.5 实现全部类型契约（`SandboxFsMode`、`SandboxExecutionStatus`、`SandboxKillReason`、`ToolSandboxPolicy`、`ResolvedToolSandboxPolicy`、`ToolSandboxEntrypoint`、`ToolSandboxSpec`、`SandboxExecutionRequest`、`SandboxExecutionTelemetry`、`SandboxExecutionResult`、`SandboxExecutionAuditInput`、`ToolSandboxBackend`、`defineSandboxedTool`）、`ToolDefinition.sandbox`、4 个新 `ToolErrorCode`、4 个新 `LoopProgressEvent`、4 个新 `RunEventType` 及 `mapLoopEvent` 穷尽映射，既有 84 项测试零回归。
