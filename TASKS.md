@@ -57,7 +57,7 @@
   - 预计改动文件：`apps/api/src/thread-store.ts`, `apps/api/src/db/pg-thread-store.ts`, `apps/api/src/thread-store.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现（`InMemoryThreadStore` 构造接收可选 `{ runStore?: Pick<RunStore, 'getRun'> }`）上验证 `ensureSchema` 12 表幂等、`truncateAllTables` 清空、同 Thread 并发 2 次 `reserveAndCreateRun` 及并发 `reserveAndCreateRun` 与 `archiveThread` 共享同一 per-thread 锁（PG `pg_advisory_lock` / 内存 mutex）严格互斥且 0 孤儿 Run（含激活延迟 `next_attempt_at`）、`reserveAndCreateRun` 与 `archiveThread` 对终态遗留 `active_run_id` 自动自愈、`completeTurn` 条件清空 `active_run_id`（仅当 `active_run_id = runId`）并允许同 `runId` 轮次从 `completed` 回补为 `cancelled`、`run_compactions` 读写与 `updateRollingSummaryCas` 单调 CAS 并发防覆盖及 `summary_status`/`summary_error` 追踪，以及旧 `fencing_token` 在 `completeTurn`（锁序 `runs FOR SHARE -> threads FOR UPDATE -> thread_turns UPDATE`）与 `saveRunCompaction` 上均抛 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
 
-- [>] **T3b** 实现 `MemoryStore` 契约、`InMemoryMemoryStore` 与 `PgMemoryStore`（AC-2 Memory 部分）（`dev-3`）
+- [x] **T3b** 实现 `MemoryStore` 契约、`InMemoryMemoryStore` 与 `PgMemoryStore`（AC-2 Memory 部分）（`dev-3`，`f196390`）
   - 依赖：T1（与 T2a、T3a 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/memory-store.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现上验证 `0.65 * vectorScore + 0.25 * lexicalScore + 0.10 * importance` 混合打分排序（含 PG `content_tsv` 词法命中）、`expiresAt <= now` 默认过滤与 `includeExpired: true` 显式放行、`(resourceId, idempotencyKey)` 并发幂等去重返回 `deduplicated: true`、`listMemories` / `deleteMemory`，以及 `PgMemoryStore.upsertMemory` 在旧 `fencing_token` 下由 `withFencedChildTransaction` 拦截并抛出 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
@@ -67,12 +67,12 @@
   - 预计改动文件：`packages/core/src/loop.ts`, `packages/core/src/context-loop.test.ts`
   - 完成标准：`npx vitest run packages/core/src/context-loop.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `priorMessages` / `threadSummary` / `recalledMemories` 按序注入且不污染 `observedLogLines` 证据门禁；覆盖 `compactionMode: 'sync'` 与 `'async'` 正常路径（发射 `context_compaction_started` / `context_compacted`、将压缩 LLM `usage` 真实计入 `LoopState.usage` 并受 `maxTotalTokens` 约束、调用 `onCompaction` 持久化水位且 `run_messages` 原始账本无损）及失败路径（同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并 Fail-Closed 终止 Run）；Run 提前结束/取消/挂起时 `finally` 干净 `dispose()` 后台压缩；Checkpoint 与 HITL 恢复时复用 `initialState.messages` + `initialCompactionState`、忽略 `priorMessages`/`threadSummary`/`recalledMemories` 且不重复调 LLM 压缩；`packages/core/src/loop.ts` 行数 `<= 1000`。
 
-- [ ] **T5a** 实现 9 条 Thread & Memory HTTP 路由并接入 `server.ts`（含 `RunController` 零竞态延迟派发契约与失败清理）
+- [>] **T5a** 实现 9 条 Thread & Memory HTTP 路由并接入 `server.ts`（含 `RunController` 零竞态延迟派发契约与失败清理）（`dev-2`）
   - 依赖：T3a, T3b（与 T2b、T4、T5b 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/thread-memory-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/thread-memory-routes.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts apps/api/src/run-api.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖 `PRD.md` §3.4 全部 9 条路由（`/threads`、`/threads/:threadId`、`/threads/:threadId/runs` GET/POST、`/threads/:threadId/archive`、`/memories` POST/GET、`/memories/search`、`/memories/:memoryId` DELETE），全部 400/404/409/501 错误响应严格匹配 `PRD.md` §3.5 原文；扩展 `RunController` 支持可选 `createRun(input, options?: { deferStart?: boolean })` 与可选 `startDeferredRun?(runId: string): void`，`DistributedRunManager` 在 `deferStart: true` 时设置未来 `nextAttemptAt`（30s），且绑定事务在 `createRun` 后异常失败时调用 `cancelRun` 清理孤儿 Run。
 
-- [ ] **T5b** 实现统一上下文组装、终态沉淀与同步/异步 Thread 滚动摘要（`context-assembly.ts`）
+- [>] **T5b** 实现统一上下文组装、终态沉淀与同步/异步 Thread 滚动摘要（`context-assembly.ts`）（`dev-3`）
   - 依赖：T2a, T3a, T3b（与 T2b、T4、T5a 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/context-assembly.ts`, `apps/api/src/context-assembly.test.ts`
   - 完成标准：`npx vitest run apps/api/src/context-assembly.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 Run 前上下文组装（无间隙保留所有 `turnSeq > summaryThroughTurnSeq` 已完成轮次、按 `resourceId` 召回记忆并发射脱敏 `memory.recalled` / `context.assembled`、恢复 Run 仅加载 `run_compactions` 不重召回）、Run 终态轮次同步与 `mem:${runId}:report` 幂等 `episodic` 记忆写入（支持透传 `fence`，且 `completed` 严格先 `upsertMemory` 再 `completeTurn`）、超 `maxHistoryTurns` 时缺 `contextCompactor`/`compactionModel` 按 §3.5 原文 Fail-Closed 抛错、同时覆盖 `threadSummaryMode: 'sync'`（经 `completeTurn(..., { rollingSummary })` 同步推进）与 `'async'`（`AsyncThreadCompactionRunner` 按 `threadId` Single-Flight 推进 `updateRollingSummaryCas`、失败写入 `summary_status='failed'` + `summary_error` 并回调 `onError`、以及 `waitForIdle()` / `close()` 干净取消排空）。
