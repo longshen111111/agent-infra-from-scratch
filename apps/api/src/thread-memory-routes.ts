@@ -1,7 +1,7 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
 import type { RunController } from './distributed/distributed-run-manager.js';
-import type { MemoryStore } from './memory-store.js';
+import { MAX_LIST_LIMIT, type MemoryStore } from './memory-store.js';
 import type { CreateRunInput } from './run-manager.js';
 import type { RunRecord } from './run-store.js';
 import type { ThreadStore } from './thread-store.js';
@@ -274,10 +274,10 @@ export async function handleThreadAndMemoryRoutes(
     if (rawLimit !== null && rawLimit.trim() !== '') {
       const trimmedLimit = rawLimit.trim();
       const parsedLimit = /^\d+$/.test(trimmedLimit) ? Number(trimmedLimit) : NaN;
-      if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1) {
+      if (!Number.isSafeInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > MAX_LIST_LIMIT) {
         sendJson(res, 400, {
           error: 'Invalid request payload',
-          issues: ['limit: must be a positive integer'],
+          issues: [`limit: must be an integer between 1 and ${MAX_LIST_LIMIT}`],
         });
         return true;
       }
