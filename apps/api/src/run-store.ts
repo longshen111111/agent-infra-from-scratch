@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import type {
   BudgetConfig,
@@ -9,6 +10,14 @@ import type {
   StopReason,
   TokenUsage,
 } from '@agent-infra/core';
+import type {
+  ApprovalRecord,
+  DecideApprovalParams,
+  DecideApprovalResult,
+  ReapExpiredApprovalsResult,
+  SuspendRunForApprovalParams,
+  SuspendRunForApprovalResult,
+} from './approvals.js';
 import { assertValidTransition, isTerminalStatus, type RunStatus } from './state-machine.js';
 import { LeaseLostError, type RunFence } from './distributed/fencing.js';
 
@@ -25,6 +34,9 @@ export type RunEventType =
   | 'tool.started'
   | 'tool.finished'
   | 'evidence.gate'
+  | 'approval.requested'
+  | 'run.suspended'
+  | 'approval.decided'
   | 'run.cancelling'
   | 'run.cancelled'
   | 'run.completed'
@@ -64,6 +76,9 @@ export interface RunRecord {
   errorMessage?: string;
   stepCount?: number;
   usage?: TokenUsage;
+  /** 模块 5：人工审批挂起与超时元数据 */
+  pendingApprovalId?: string;
+  approvalTimeoutMs?: number;
   /** 模块 4：分布式租约与抢占调度元数据 */
   leaseOwner?: string;
   leaseExpiresAt?: string;
@@ -163,6 +178,18 @@ export interface RunStore {
   /** 读取最新 Checkpoint 书签及对应的 run_messages（seq <= lastMsgSeq）用于断点续跑 */
   loadRecoveryState(runId: string): Promise<LoopInitialState | undefined>;
 
+  /** 单事务将 running 任务挂起为 waiting_approval，清租约并创建 pending 审批单 */
+  suspendRunForApproval(params: SuspendRunForApprovalParams): Promise<SuspendRunForApprovalResult>;
+
+  /** 单事务提交审批决策（approved / rejected）并在首次生效时重新入队 */
+  decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
+
+  getApproval(approvalId: string): Promise<ApprovalRecord | undefined>;
+  listApprovalsByRun(runId: string): Promise<ApprovalRecord[]>;
+
+  /** 扫描并收敛已过期的 pending 审批单与对应 waiting_approval 任务 */
+  reapExpiredApprovals(now?: Date): Promise<ReapExpiredApprovalsResult>;
+
   listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]>;
   subscribe(runId: string, listener: RunEventListener): () => void;
   getListenerCount(runId: string): number;
@@ -177,6 +204,7 @@ export class InMemoryRunStore implements RunStore {
   private readonly seqCounters = new Map<string, number>();
   private readonly messagesByRun = new Map<string, Map<number, Message>>();
   private readonly checkpointsByRun = new Map<string, LoopCheckpoint[]>();
+  private readonly approvals = new Map<string, ApprovalRecord>();
   private readonly bus = new EventEmitter();
 
   /** 可选钩子：仅用于测试注入 listEventsAfter 异步延迟，验证补发期间新事件通过 liveBuffer 无缝衔接 */
@@ -225,19 +253,19 @@ export class InMemoryRunStore implements RunStore {
     this.checkpointsByRun.set(record.runId, []);
 
     const event = await this.appendEvent(record.runId, eventType, eventPayload);
-    return { run: { ...copy }, event };
+    return { run: this.cloneRunSnapshot(copy), event };
   }
 
   async getRun(runId: string): Promise<RunRecord | undefined> {
     const record = this.runs.get(runId);
-    return record ? { ...record } : undefined;
+    return record ? this.cloneRunSnapshot(record) : undefined;
   }
 
   async listIncompleteRuns(): Promise<RunRecord[]> {
     const result: RunRecord[] = [];
     for (const run of this.runs.values()) {
       if (run.status === 'queued' || run.status === 'running' || run.status === 'cancelling') {
-        result.push({ ...run });
+        result.push(this.cloneRunSnapshot(run));
       }
     }
     return result.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
@@ -259,21 +287,47 @@ export class InMemoryRunStore implements RunStore {
     }
 
     if (params.expectedStatuses && !params.expectedStatuses.includes(current.status)) {
-      return { applied: false, run: { ...current } };
+      return { applied: false, run: this.cloneRunSnapshot(current) };
     }
 
     assertValidTransition(params.runId, current.status, params.to);
 
+    const now = new Date().toISOString();
     const updated: RunRecord = {
       ...current,
       ...params.patch,
       status: params.to,
-      updatedAt: new Date().toISOString(),
+      updatedAt: now,
     };
     if (isTerminalStatus(params.to)) {
       delete updated.leaseExpiresAt;
+      delete updated.pendingApprovalId;
+    } else if (params.to !== 'waiting_approval') {
+      delete updated.pendingApprovalId;
     }
     this.runs.set(params.runId, updated);
+
+    if (current.status === 'waiting_approval' && params.to === 'cancelled') {
+      const reason =
+        typeof params.eventPayload?.reason === 'string' && params.eventPayload.reason.length > 0
+          ? params.eventPayload.reason
+          : 'run_cancelled';
+      for (const approval of this.approvals.values()) {
+        if (approval.runId === params.runId && approval.status === 'pending') {
+          const cancelled: ApprovalRecord = {
+            ...approval,
+            status: 'cancelled',
+            decidedAt: now,
+          };
+          this.approvals.set(approval.approvalId, cancelled);
+          await this.appendEvent(params.runId, 'approval.decided', {
+            approvalId: cancelled.approvalId,
+            decision: 'cancelled',
+            reason,
+          });
+        }
+      }
+    }
 
     const event = await this.appendEvent(
       params.runId,
@@ -281,7 +335,7 @@ export class InMemoryRunStore implements RunStore {
       params.eventPayload ?? { status: params.to },
     );
 
-    return { applied: true, run: { ...updated }, event };
+    return { applied: true, run: this.cloneRunSnapshot(updated), event };
   }
 
   async appendEvent(
@@ -335,7 +389,7 @@ export class InMemoryRunStore implements RunStore {
     const msgMap = this.messagesByRun.get(data.runId) ?? new Map<number, Message>();
     for (const item of data.newMessages) {
       if (!msgMap.has(item.msgSeq)) {
-        msgMap.set(item.msgSeq, { ...item.message });
+        msgMap.set(item.msgSeq, structuredClone(item.message));
       }
     }
     this.messagesByRun.set(data.runId, msgMap);
@@ -343,10 +397,14 @@ export class InMemoryRunStore implements RunStore {
     const cps = this.checkpointsByRun.get(data.runId) ?? [];
     const filtered = cps.filter(cp => cp.step !== data.checkpoint.step);
     filtered.push({
-      ...data.checkpoint,
+      step: data.checkpoint.step,
+      lastMsgSeq: data.checkpoint.lastMsgSeq,
       usage: { ...data.checkpoint.usage },
       observedLogLines: [...data.checkpoint.observedLogLines],
       callSignatureCounts: { ...data.checkpoint.callSignatureCounts },
+      ...(data.checkpoint.pendingApproval
+        ? { pendingApproval: structuredClone(data.checkpoint.pendingApproval) }
+        : {}),
     });
     filtered.sort((a, b) => a.step - b.step);
     this.checkpointsByRun.set(data.runId, filtered);
@@ -371,16 +429,270 @@ export class InMemoryRunStore implements RunStore {
       .filter(seq => seq <= latest.lastMsgSeq)
       .sort((a, b) => a - b);
     for (const seq of sortedSeqs) {
-      messages.push({ ...msgMap.get(seq)! });
+      messages.push(structuredClone(msgMap.get(seq)!));
     }
 
-    return {
+    const state: LoopInitialState = {
       stepCount: latest.step,
       messages,
       usage: { ...latest.usage },
       observedLogLines: [...latest.observedLogLines],
       callSignatureCounts: { ...latest.callSignatureCounts },
     };
+
+    if (latest.pendingApproval) {
+      const pendingApproval = structuredClone(latest.pendingApproval);
+      state.pendingApproval = pendingApproval;
+      const approval = this.findApprovalForPending(runId, pendingApproval);
+      if (approval && (approval.status === 'approved' || approval.status === 'rejected')) {
+        state.approvalResolution = {
+          approvalId: approval.approvalId,
+          toolCallId: approval.toolCallId,
+          decision: approval.status,
+          ...(approval.decidedBy !== undefined ? { decidedBy: approval.decidedBy } : {}),
+          ...(approval.decisionComment !== undefined ? { comment: approval.decisionComment } : {}),
+        };
+      }
+    }
+
+    return state;
+  }
+
+  async suspendRunForApproval(
+    params: SuspendRunForApprovalParams,
+  ): Promise<SuspendRunForApprovalResult> {
+    const current = this.runs.get(params.runId);
+    if (!current) {
+      if (params.fence) {
+        throw new LeaseLostError(params.fence, `Run "${params.runId}" not found`);
+      }
+      throw new Error(`Run "${params.runId}" not found`);
+    }
+
+    if (params.fence) {
+      this.assertFence(current, params.fence);
+    }
+
+    assertValidTransition(params.runId, current.status, 'waiting_approval');
+
+    for (const existing of this.approvals.values()) {
+      if (
+        existing.runId === params.runId &&
+        existing.step === params.step &&
+        existing.toolCallId === params.toolCallId
+      ) {
+        throw new Error(
+          `Approval already exists for run "${params.runId}" step ${params.step} toolCallId "${params.toolCallId}"`,
+        );
+      }
+    }
+
+    const approvalId =
+      params.approvalId ?? `apr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    if (this.approvals.has(approvalId)) {
+      throw new Error(`Approval "${approvalId}" already exists`);
+    }
+
+    const now = new Date().toISOString();
+    const approval: ApprovalRecord = {
+      approvalId,
+      runId: params.runId,
+      step: params.step,
+      toolCallId: params.toolCallId,
+      toolName: params.toolName,
+      arguments: structuredClone(params.arguments),
+      status: 'pending',
+      ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
+      createdAt: now,
+    };
+
+    const updated: RunRecord = {
+      ...current,
+      status: 'waiting_approval',
+      pendingApprovalId: approvalId,
+      updatedAt: now,
+      ...(current.attemptCount !== undefined
+        ? { attemptCount: Math.max(current.attemptCount - 1, 0) }
+        : {}),
+    };
+    delete updated.leaseOwner;
+    delete updated.leaseExpiresAt;
+
+    this.approvals.set(approvalId, approval);
+    this.runs.set(params.runId, updated);
+
+    await this.appendEvent(params.runId, 'approval.requested', {
+      approvalId,
+      step: params.step,
+      toolCallId: params.toolCallId,
+      toolName: params.toolName,
+      arguments: structuredClone(params.arguments),
+      ...(params.expiresAt !== undefined ? { expiresAt: params.expiresAt } : {}),
+    });
+    await this.appendEvent(params.runId, 'run.suspended', {
+      status: 'waiting_approval',
+      approvalId,
+      reason: 'tool_approval',
+    });
+
+    return {
+      approval: this.cloneApproval(approval),
+      run: this.cloneRunSnapshot(updated),
+    };
+  }
+
+  async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    const approval = this.approvals.get(params.approvalId);
+    if (!approval) {
+      return { kind: 'not_found' };
+    }
+    const run = this.runs.get(approval.runId);
+    if (!run) {
+      return { kind: 'not_found' };
+    }
+
+    if (approval.status !== 'pending') {
+      if (
+        params.idempotencyKey &&
+        params.idempotencyKey.length > 0 &&
+        params.idempotencyKey === approval.decisionIdempotencyKey &&
+        params.decision === approval.status
+      ) {
+        return {
+          kind: 'idempotent',
+          approval: this.cloneApproval(approval),
+          run: this.cloneRunSnapshot(run),
+        };
+      }
+      return {
+        kind: 'conflict',
+        approval: this.cloneApproval(approval),
+        run: this.cloneRunSnapshot(run),
+      };
+    }
+
+    if (run.status !== 'waiting_approval') {
+      return {
+        kind: 'conflict',
+        approval: this.cloneApproval(approval),
+        run: this.cloneRunSnapshot(run),
+      };
+    }
+
+    const now = new Date().toISOString();
+    const updatedApproval: ApprovalRecord = {
+      ...approval,
+      status: params.decision,
+      ...(params.decidedBy !== undefined ? { decidedBy: params.decidedBy } : {}),
+      ...(params.comment !== undefined ? { decisionComment: params.comment } : {}),
+      ...(params.idempotencyKey !== undefined
+        ? { decisionIdempotencyKey: params.idempotencyKey }
+        : {}),
+      decidedAt: now,
+    };
+    this.approvals.set(approval.approvalId, updatedApproval);
+
+    const updatedRun: RunRecord = {
+      ...run,
+      status: 'queued',
+      nextAttemptAt: now,
+      updatedAt: now,
+    };
+    delete updatedRun.pendingApprovalId;
+    this.runs.set(run.runId, updatedRun);
+
+    await this.appendEvent(run.runId, 'approval.decided', {
+      approvalId: updatedApproval.approvalId,
+      decision: params.decision,
+      ...(params.decidedBy ? { decidedBy: params.decidedBy } : {}),
+      ...(params.comment ? { comment: params.comment } : {}),
+    });
+    await this.appendEvent(run.runId, 'run.queued', {
+      status: 'queued',
+      reason: 'approval_decided',
+      approvalId: updatedApproval.approvalId,
+    });
+
+    return {
+      kind: 'applied',
+      approval: this.cloneApproval(updatedApproval),
+      run: this.cloneRunSnapshot(updatedRun),
+    };
+  }
+
+  async getApproval(approvalId: string): Promise<ApprovalRecord | undefined> {
+    const approval = this.approvals.get(approvalId);
+    return approval ? this.cloneApproval(approval) : undefined;
+  }
+
+  async listApprovalsByRun(runId: string): Promise<ApprovalRecord[]> {
+    const list: ApprovalRecord[] = [];
+    for (const approval of this.approvals.values()) {
+      if (approval.runId === runId) {
+        list.push(this.cloneApproval(approval));
+      }
+    }
+    return list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+  }
+
+  async reapExpiredApprovals(now: Date = new Date()): Promise<ReapExpiredApprovalsResult> {
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const expiredApprovalIds: string[] = [];
+    const failedRunIds: string[] = [];
+
+    for (const approval of this.approvals.values()) {
+      if (approval.status !== 'pending' || !approval.expiresAt) {
+        continue;
+      }
+      const expiresMs = Date.parse(approval.expiresAt);
+      if (Number.isNaN(expiresMs) || expiresMs > nowMs) {
+        continue;
+      }
+
+      const expired: ApprovalRecord = {
+        ...approval,
+        status: 'expired',
+        decidedAt: nowIso,
+      };
+      this.approvals.set(approval.approvalId, expired);
+      expiredApprovalIds.push(expired.approvalId);
+
+      const run = this.runs.get(expired.runId);
+      const shouldFailRun = Boolean(run && run.status === 'waiting_approval');
+      const errorMessage = `Approval "${expired.approvalId}" expired`;
+      if (shouldFailRun && run) {
+        const failedRun: RunRecord = {
+          ...run,
+          status: 'failed',
+          stopReason: 'approval_expired',
+          errorMessage,
+          finishedAt: nowIso,
+          updatedAt: nowIso,
+        };
+        delete failedRun.pendingApprovalId;
+        delete failedRun.leaseExpiresAt;
+        this.runs.set(run.runId, failedRun);
+        failedRunIds.push(run.runId);
+      }
+
+      await this.appendEvent(expired.runId, 'approval.decided', {
+        approvalId: expired.approvalId,
+        decision: 'expired',
+        reason: 'approval_expired',
+      });
+
+      if (shouldFailRun && run) {
+        await this.appendEvent(run.runId, 'run.failed', {
+          status: 'failed',
+          stopReason: 'approval_expired',
+          approvalId: expired.approvalId,
+          errorMessage,
+        });
+      }
+    }
+
+    return { expiredApprovalIds, failedRunIds };
   }
 
   async listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]> {
@@ -407,6 +719,53 @@ export class InMemoryRunStore implements RunStore {
 
   getListenerCount(runId: string): number {
     return this.bus.listenerCount(this.channel(runId));
+  }
+
+  private cloneApproval(approval: ApprovalRecord): ApprovalRecord {
+    return {
+      ...approval,
+      arguments: structuredClone(approval.arguments),
+    };
+  }
+
+  private cloneRunSnapshot(run: RunRecord): RunRecord {
+    const snapshot: RunRecord = { ...run };
+    if (run.status === 'waiting_approval') {
+      let pendingId: string | undefined;
+      for (const approval of this.approvals.values()) {
+        if (approval.runId === run.runId && approval.status === 'pending') {
+          pendingId = approval.approvalId;
+          break;
+        }
+      }
+      if (pendingId !== undefined) {
+        snapshot.pendingApprovalId = pendingId;
+      } else {
+        delete snapshot.pendingApprovalId;
+      }
+    } else {
+      delete snapshot.pendingApprovalId;
+    }
+    return snapshot;
+  }
+
+  private findApprovalForPending(
+    runId: string,
+    pending: NonNullable<LoopCheckpoint['pendingApproval']>,
+  ): ApprovalRecord | undefined {
+    if (pending.approvalId) {
+      return this.approvals.get(pending.approvalId);
+    }
+    for (const approval of this.approvals.values()) {
+      if (
+        approval.runId === runId &&
+        approval.step === pending.step &&
+        approval.toolCallId === pending.toolCall.id
+      ) {
+        return approval;
+      }
+    }
+    return undefined;
   }
 
   private assertFence(run: RunRecord, fence: RunFence): void {
