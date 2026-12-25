@@ -37,12 +37,12 @@
 
 ## 任务清单
 
-- [>] **T1** 实现 `@agent-infra/core` 记忆向量契约、上下文/事件类型映射与 PG 12 表 Schema（`dev-1`）
+- [x] **T1** 实现 `@agent-infra/core` 记忆向量契约、上下文/事件类型映射与 PG 12 表 Schema（`dev-1`，`b3042e5`）
   - 依赖：无
   - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/types.ts`, `packages/core/src/index.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`, `apps/api/src/loop-events.test.ts`, `apps/api/src/db/schema.ts`
   - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/loop-events.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1 与 §3.3 实现 `MemoryKind`、`EmbeddingProvider`、`RecalledMemory`、`cosineSimilarity`（维度不等抛错、零向量返回 0）、`DeterministicHashEmbeddingProvider`（ASCII + CJK 1/2-gram，中英文相似文本余弦显著高于无关文本）、`CompactionMode`、`CompactionState`、6 类新 `LoopProgressEvent` 与 6 类新 `RunEventType` 穷尽映射（零敏感正文泄露），以及 `schema.ts` 新增 4 表（`threads`、`thread_turns`、`memory_items`、`run_compactions`）与索引并更新 `truncateAllTables`（`ensureSchema` 幂等，不触碰 `pg-run-store.ts`）。
 
-- [ ] **T2a** 实现原子分组、本地超长工具返回裁剪、`LlmContextCompactor` 与同步水位压缩 `prepareModelContext`（AC-1 同步部分）
+- [>] **T2a** 实现原子分组、本地超长工具返回裁剪、`LlmContextCompactor` 与同步水位压缩 `prepareModelContext`（AC-1 同步部分）（`dev-1`）
   - 依赖：T1
   - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/index.ts`, `packages/core/src/context-manager.test.ts`
   - 完成标准：`npx vitest run packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1/§3.2/§3.5 实现 `estimateMessageTokens`、`truncateToolMessageContent`（仅裁历史 `role: 'tool'` 返回，不裁 `user`/`assistant`）、`groupMessagesAtomically`（绝不拆散 `assistant(toolCalls)` 与匹配 `tool`）、`LlmContextCompactor`（基于 `LanguageModel`、受 `withRetry` 与 `AbortSignal` 保护、返回真实 `usage`、空摘要按 §3.5 原文 Fail-Closed 抛错）、`prepareModelContext`（水位锚点复用、未再超限时 0 次重复调 LLM、§3.5 `[CONTEXT_SUMMARY]` 原文前缀）及初始系统上下文区块构建辅助函数（含 §3.5 `[THREAD_SUMMARY]` 与 `[RECALLED_LONG_TERM_MEMORIES]` 原文块头）。
@@ -52,12 +52,12 @@
   - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/async-compaction.test.ts`
   - 完成标准：`npx vitest run packages/core/src/async-compaction.test.ts packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证软阈值 `[asyncTriggerRatio * maxContextTokens, maxContextTokens]` 触发后台预压缩不阻塞主推理、完成后下一步零延迟换入并推进水位、超硬上限遇在途后台走 Single-Flight 合流（压缩 LLM 精确调用 1 次）、同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并在需要压缩时 Fail-Closed 抛出原错（不吞错、不降级本地拼接）、`AbortSignal` 秒断与 `dispose()` 取消并干净收敛在途任务（0 悬挂 Promise），`context-manager.ts` 行数 `<= 1000`。
 
-- [ ] **T3a** 实现 `ThreadStore` 契约、`InMemoryThreadStore` 与 `PgThreadStore`（AC-2 Thread 部分）
+- [>] **T3a** 实现 `ThreadStore` 契约、`InMemoryThreadStore` 与 `PgThreadStore`（AC-2 Thread 部分）（`dev-2`）
   - 依赖：T1（与 T2a、T3b 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/thread-store.ts`, `apps/api/src/db/pg-thread-store.ts`, `apps/api/src/thread-store.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现（`InMemoryThreadStore` 构造接收可选 `{ runStore?: Pick<RunStore, 'getRun'> }`）上验证 `ensureSchema` 12 表幂等、`truncateAllTables` 清空、同 Thread 并发 2 次 `reserveAndCreateRun` 及并发 `reserveAndCreateRun` 与 `archiveThread` 共享同一 per-thread 锁（PG `pg_advisory_lock` / 内存 mutex）严格互斥且 0 孤儿 Run（含激活延迟 `next_attempt_at`）、`reserveAndCreateRun` 与 `archiveThread` 对终态遗留 `active_run_id` 自动自愈、`completeTurn` 条件清空 `active_run_id`（仅当 `active_run_id = runId`）并允许同 `runId` 轮次从 `completed` 回补为 `cancelled`、`run_compactions` 读写与 `updateRollingSummaryCas` 单调 CAS 并发防覆盖及 `summary_status`/`summary_error` 追踪，以及旧 `fencing_token` 在 `completeTurn`（锁序 `runs FOR SHARE -> threads FOR UPDATE -> thread_turns UPDATE`）与 `saveRunCompaction` 上均抛 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
 
-- [ ] **T3b** 实现 `MemoryStore` 契约、`InMemoryMemoryStore` 与 `PgMemoryStore`（AC-2 Memory 部分）
+- [>] **T3b** 实现 `MemoryStore` 契约、`InMemoryMemoryStore` 与 `PgMemoryStore`（AC-2 Memory 部分）（`dev-3`）
   - 依赖：T1（与 T2a、T3a 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/memory-store.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现上验证 `0.65 * vectorScore + 0.25 * lexicalScore + 0.10 * importance` 混合打分排序（含 PG `content_tsv` 词法命中）、`expiresAt <= now` 默认过滤与 `includeExpired: true` 显式放行、`(resourceId, idempotencyKey)` 并发幂等去重返回 `deduplicated: true`、`listMemories` / `deleteMemory`，以及 `PgMemoryStore.upsertMemory` 在旧 `fencing_token` 下由 `withFencedChildTransaction` 拦截并抛出 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
