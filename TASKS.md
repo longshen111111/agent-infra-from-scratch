@@ -72,17 +72,17 @@
   - 预计改动文件：`apps/api/src/thread-memory-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/thread-memory-routes.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts apps/api/src/run-api.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖 `PRD.md` §3.4 全部 9 条路由（`/threads`、`/threads/:threadId`、`/threads/:threadId/runs` GET/POST、`/threads/:threadId/archive`、`/memories` POST/GET、`/memories/search`、`/memories/:memoryId` DELETE），全部 400/404/409/501 错误响应严格匹配 `PRD.md` §3.5 原文；扩展 `RunController` 支持可选 `createRun(input, options?: { deferStart?: boolean })` 与可选 `startDeferredRun?(runId: string): void`，`DistributedRunManager` 在 `deferStart: true` 时设置未来 `nextAttemptAt`（30s），且绑定事务在 `createRun` 后异常失败时调用 `cancelRun` 清理孤儿 Run。
 
-- [>] **T5b** 实现统一上下文组装、终态沉淀与同步/异步 Thread 滚动摘要（`context-assembly.ts`）（`dev-3`）
+- [x] **T5b** 实现统一上下文组装、终态沉淀与同步/异步 Thread 滚动摘要（`context-assembly.ts`）（`dev-3`，`cfe9510`）
   - 依赖：T2a, T3a, T3b（与 T2b、T4、T5a 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/context-assembly.ts`, `apps/api/src/context-assembly.test.ts`
   - 完成标准：`npx vitest run apps/api/src/context-assembly.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 Run 前上下文组装（无间隙保留所有 `turnSeq > summaryThroughTurnSeq` 已完成轮次、按 `resourceId` 召回记忆并发射脱敏 `memory.recalled` / `context.assembled`、恢复 Run 仅加载 `run_compactions` 不重召回）、Run 终态轮次同步与 `mem:${runId}:report` 幂等 `episodic` 记忆写入（支持透传 `fence`，且 `completed` 严格先 `upsertMemory` 再 `completeTurn`）、超 `maxHistoryTurns` 时缺 `contextCompactor`/`compactionModel` 按 §3.5 原文 Fail-Closed 抛错、同时覆盖 `threadSummaryMode: 'sync'`（经 `completeTurn(..., { rollingSummary })` 同步推进）与 `'async'`（`AsyncThreadCompactionRunner` 按 `threadId` Single-Flight 推进 `updateRollingSummaryCas`、失败写入 `summary_status='failed'` + `summary_error` 并回调 `onError`、以及 `waitForIdle()` / `close()` 干净取消排空）。
 
-- [ ] **T6** 单机 `RunManager` 接入 Thread / Memory / 上下文压缩与单机 HTTP/SSE 全链路验收（AC-4）
+- [>] **T6** 单机 `RunManager` 接入 Thread / Memory / 上下文压缩与单机 HTTP/SSE 全链路验收（AC-4）（`dev-1`）
   - 依赖：T4, T5a, T5b
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/thread-memory-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖 `RunManager` 零竞态延迟派发（`createRun(..., { deferStart })` + `startDeferredRun` + `cancelRun` 清理待启动缓存）、上下文组装与恢复加载 `run_compactions`、`contextPolicy` / `compactionModel` / `contextCompactor` / `threadSummaryMode`（同步与异步）接入、全终态路径（含排队/等待审批取消与崩溃恢复取消）释放 `active_run_id`、`close()` 排空后台滚动摘要，以及完整 AC-4 端到端测试（多轮继承、异步滚动摘要不阻塞 `run.completed`、异步未完成前新 Run 无间隙保留历史、异步失败暴露 `summaryStatus='failed'` + `summaryError`、跨 Thread 同 `resourceId` 记忆召回、并发 `409`、归档 `409` 与 `/memories` CRUD/search）。
 
-- [ ] **T7** 分布式 `WorkerRuntime` / `WorkerExecutor` 接入 Thread / Memory / 围栏终态沉淀与 PG 16 多节点验收（AC-5）
+- [>] **T7** 分布式 `WorkerRuntime` / `WorkerExecutor` 接入 Thread / Memory / 围栏终态沉淀与 PG 16 多节点验收（AC-5）（`dev-2`）
   - 依赖：T4, T5a, T5b（与 T6 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/thread-memory-distributed.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 在 `runs` 迁入终态**之前**完成带 `fence` 的 `saveRunCompaction` / `upsertMemory` + `memory.stored` 事件 / `completeTurn`（`completed` 路径先核对非 `cancelling`、先写记忆与事件再 `completeTurn` 再迁终态；若 `transitionRunWithEvent` 遭遇并发 `cancelling` 则在 `transitionToCancelled` 前用活跃 `fence` 回补 `completeTurn(cancelled, fence)`；覆盖 `completed`/`failed`/`cancelled` 含 `finalizeCancelledBeforeLoop` 与 `finalizeFromError` 全部非 `lease_lost`/非 `shutdown` 路径），终态后派发异步滚动摘要且 `WorkerRuntime.stop()` 排空取消后台任务；真实 PG 16 + 双无状态 API + 多 Worker 验收覆盖跨节点查询/SSE/搜索、跨 API 并发提交同 Thread 严格 1 `202` + 1 `409`、失租僵尸 Worker-1 零脏写 `thread_turns`/`memory_items`、Worker-2 接管精确沉淀 1 条 `mem:${runId}:report`，以及真实子进程 `SIGKILL` + Reaper 收敛后 Thread 自动自愈接受新一轮 Run（含归档自愈）。
