@@ -62,7 +62,7 @@
   - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/memory-store.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现上验证 `0.65 * vectorScore + 0.25 * lexicalScore + 0.10 * importance` 混合打分排序（含 PG `content_tsv` 词法命中）、`expiresAt <= now` 默认过滤与 `includeExpired: true` 显式放行、`(resourceId, idempotencyKey)` 并发幂等去重返回 `deduplicated: true`、`listMemories` / `deleteMemory`，以及 `PgMemoryStore.upsertMemory` 在旧 `fencing_token` 下由 `withFencedChildTransaction` 拦截并抛出 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
 
-- [>] **T4** 在 `runAgentLoop` 中集成跨轮上下文注入、同步/异步双轨 LLM 压缩计账与恢复一致性（AC-3）（`dev-1`）
+- [x] **T4** 在 `runAgentLoop` 中集成跨轮上下文注入、同步/异步双轨 LLM 压缩计账与恢复一致性（AC-3）（`dev-1`，`02d124f`）
   - 依赖：T2b
   - 预计改动文件：`packages/core/src/loop.ts`, `packages/core/src/context-loop.test.ts`
   - 完成标准：`npx vitest run packages/core/src/context-loop.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `priorMessages` / `threadSummary` / `recalledMemories` 按序注入且不污染 `observedLogLines` 证据门禁；覆盖 `compactionMode: 'sync'` 与 `'async'` 正常路径（发射 `context_compaction_started` / `context_compacted`、将压缩 LLM `usage` 真实计入 `LoopState.usage` 并受 `maxTotalTokens` 约束、调用 `onCompaction` 持久化水位且 `run_messages` 原始账本无损）及失败路径（同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并 Fail-Closed 终止 Run）；Run 提前结束/取消/挂起时 `finally` 干净 `dispose()` 后台压缩；Checkpoint 与 HITL 恢复时复用 `initialState.messages` + `initialCompactionState`、忽略 `priorMessages`/`threadSummary`/`recalledMemories` 且不重复调 LLM 压缩；`packages/core/src/loop.ts` 行数 `<= 1000`。
