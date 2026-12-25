@@ -366,6 +366,13 @@ describe('Thread & Memory HTTP routes', () => {
     const zeroLimit = await fetch(`${baseUrl}/memories?resourceId=tenant_m&limit=0`);
     expect(zeroLimit.status).toBe(400);
 
+    const overMaxLimit = await fetch(`${baseUrl}/memories?resourceId=tenant_m&limit=201`);
+    expect(overMaxLimit.status).toBe(400);
+    expect((await overMaxLimit.json()).error).toBe('Invalid request payload');
+
+    const maxLimitOk = await fetch(`${baseUrl}/memories?resourceId=tenant_m&limit=200`);
+    expect(maxLimitOk.status).toBe(200);
+
     // 201 POST /memories & idempotent deduplication
     const upsert1 = await fetch(`${baseUrl}/memories`, {
       method: 'POST',

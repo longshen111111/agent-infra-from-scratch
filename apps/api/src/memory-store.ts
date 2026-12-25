@@ -112,7 +112,7 @@ const DEFAULT_TOP_K = 5;
 const MAX_TOP_K = 50;
 const DEFAULT_MIN_SCORE = 0.05;
 const DEFAULT_LIST_LIMIT = 50;
-const MAX_LIST_LIMIT = 200;
+export const MAX_LIST_LIMIT = 200;
 
 /** 计算查询词元在文档中的归一化覆盖率（小写 ASCII + CJK 1/2-gram 去重集合）。 */
 export function computeLexicalScore(query: string, content: string): number {
