@@ -65,7 +65,7 @@
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/sandbox-distributed.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/sandbox-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PostgreSQL 16 上覆盖分布式沙箱工具执行、`sandbox_executions` 落盘与跨节点 API `GET /runs/:id/sandbox-executions` + SSE 观测、跨节点 `cancel` 立即物理强杀非合作死循环沙箱进程树（验证子进程退出且 Run 收敛为 `cancelled`）、失租僵尸 Worker-1 沙箱进程树被本地 TTL 死线物理强杀且 `sandbox_executions` 无旧 token 脏行、Worker-2 干净接管完成任务（验证停 Worker-1 不误杀共享或独立的 Worker-2 沙箱），以及 `WorkerRuntime.stop()` 仅终止本 Worker 在途沙箱。
 
-- [>] **T7** `main.ts` 抽出 `startRuntime` 贯通三模式沙箱/审计与停机清理并完成全量门禁验收（AC-6）（`dev-2`）
+- [x] **T7** `main.ts` 抽出 `startRuntime` 贯通三模式沙箱/审计与停机清理并完成全量门禁验收（AC-6）（`dev-2`，`57294a6`）
   - 依赖：T5, T6
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/sandbox-main.test.ts`
   - 完成标准：`npx vitest run apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `startRuntime` 在 `single`（含 `DEMO_SANDBOX=1` 走完 `POST /runs` -> SSE 沙箱事件 -> `GET /runs/:id/sandbox-executions`）、`api`（仅配 `PgSandboxAuditStore`，不创建 `ProcessSandboxBackend`）、`worker` 三模式下均正常启动且 `close()` 干净释放沙箱与数据库连接；既有 84 项与模块 6 全量测试全绿，所有手写源码文件 `<= 1000` 行，smoke run 通过。
