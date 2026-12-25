@@ -4,76 +4,92 @@
 
 当前 `agent-infra-from-scratch` 已完成模块 1–5（受控执行循环、异步 HTTP/SSE API、PostgreSQL 16 持久执行与副作用幂等、分布式多 Worker 调度与 Fencing 防脑裂、Human-in-the-Loop 人工审批挂起与恢复），基线为 `d5ee00f`（13 个测试文件，**84 / 84** 通过，`node scripts/verify.mjs` 全绿）。
 
-但截至模块 5，所有工具的 `execute()` 仍在主 Worker Node.js 进程内直接执行，存在四类生产隐患（其中模块 2 设计笔记已明确将「非合作工具物理隔离与强杀」移交模块 6）：
-1. **非合作工具无法取消**：若工具内部陷入同步死循环（`while (true) {}`）或忽略 `AbortSignal`，主 Worker 事件循环被锁死，既无法响应 `POST /runs/:id/cancel`，也会阻断心跳续租导致整机失联；
-2. **进程树与孤儿泄漏**：工具若派生孙进程，仅中断父 Promise 无法清理底层子/孙进程；
-3. **宿主机敏感信息与文件系统暴露**：工具与 Worker 共享 `process.env`（含 `DATABASE_URL` 等凭据）及宿主机文件系统读写权限；
-4. **资源失控与输出防爆缺失**：单个失控工具的内存膨胀或海量 stdout/stderr 输出可能直接拖垮同进程内的其他并发 Run。
+但截至模块 5，所有工具的 `execute()` 仍在主 Worker Node.js 进程内直接执行，存在四类生产隐患（模块 2 笔记已明确将「非合作工具物理隔离与强杀」移交模块 6）：
+1. **非合作工具无法取消**：若工具内部陷入同步死循环（`while (true) {}`）或忽略 `AbortSignal`，主 Worker 事件循环会被锁死，无法响应 `POST /runs/:id/cancel`，且会阻断心跳续租导致整机失联；
+2. **进程树清理缺失**：若工具派生了孙进程，仅中断父 Promise 无法清理底层进程树；
+3. **宿主机敏感环境变量与文件系统暴露**：工具与 Worker 共享 `process.env`（含 `DATABASE_URL` 等凭据）及宿主机文件系统读写权限；
+4. **资源与输出失控**：单个失控工具的堆内存膨胀或海量 stdout/stderr 输出可能直接拖垮同进程内的其他并发 Run。
 
-**本阶段目标**：在不破坏模块 1–5 现有架构与 84 项验收基线的前提下，为 `@agent-infra/core` 与 `@agent-infra/api`（单机与分布式多 Worker）补齐**跨平台 OS 子进程树沙箱（默认内置，三平台 CI 真跑）+ 可插拔 `ToolSandboxBackend` 契约 + 审计持久化与 SSE 观测**，实现：
+**本阶段目标**：在不破坏模块 1–5 现有架构与 84 项验收基线的前提下，为 `@agent-infra/core` 与 `@agent-infra/api`（单机与分布式多 Worker）补齐**跨平台 OS 子进程树沙箱（默认内置，三平台 CI 真跑）+ 可插拔 `ToolSandboxBackend` 契约 + 审计持久化与 SSE 观测**：
 - **可插拔沙箱后端**：通过 `ToolSandboxBackend` 抽象隔离执行底座，默认提供零外部依赖、原生兼容 Linux / macOS / Windows 的 `ProcessSandboxBackend`；
-- **非合作工具物理强杀**：超时、Run 取消（`cancel`）、分布式失租（`LeaseLostError`）或 Worker 停机时，操作系统级强杀整棵子进程树（POSIX 进程组 `-pid` `SIGKILL` / Windows `taskkill /T /F`）；
-- **四重隔离护栏**：环境变量白名单剥离（默认空集，零宿主机密钥泄露）、独立临时工作目录与路径穿越/符号链接逃逸拦截（`fsMode`）、V8 堆内存上限（`--max-old-space-size`）、stdout/stderr/IPC 输出字节硬限（`maxOutputBytes`）；
-- **全链路观测与组合兼容**：SSE 实时输出沙箱生命周期事件，PostgreSQL 新增 `sandbox_executions` 审计表（带 Fencing 保护）与 `GET /runs/:id/sandbox-executions` 查询接口，并与模块 5 HITL 审批无缝组合（审批未通过绝不拉起沙箱子进程）。
+- **非合作工具物理强杀**：超时、Run 取消（`cancel`）、分布式失租（`LeaseLostError`）或进程停机时，操作系统级强杀整棵子进程树（POSIX 进程组 `-pid` `SIGKILL` / Windows 异步 `taskkill /T /F`）；
+- **运行时隔离护栏**：
+  - 启用 Node 22.13+ 稳定特性 `--permission` 在运行时层拦截未授权 `node:fs` 越界读写（含 Linux `/proc/<ppid>/environ` 等工作区外文件）及默认禁止派生子进程（`allowChildProcess: false`）；
+  - 子进程 `process.env` 经白名单严格剥离（默认空集，不传入宿主机 `DATABASE_URL` 等敏感 env）；
+  - 独立临时工作区（默认位于项目内被 `.gitignore` 忽略的 `.sandbox-tmp/`，可配置）+ `realpath` 路径穿越/符号链接逃逸拦截 + 不可被 `try/catch` 抹除的违规标记；
+  - V8 JS 堆上限通过 `--max-old-space-size` 约束，stdout/stderr/IPC 总输出字节数由父进程实时硬限（`maxOutputBytes`）；
+- **全链路观测与组合兼容**：SSE 实时输出沙箱生命周期事件，PostgreSQL 新增 `sandbox_executions` 审计表（复用 `withFencedChildTransaction` 实现 `FOR SHARE` 围栏保护）与 `GET /runs/:id/sandbox-executions` 查询接口，并与模块 5 HITL 审批无缝组合（审批未通过绝不拉起沙箱子进程）。
 
 ### 核心可度量目标值
-- 非合作同步死循环工具及派生孙进程的沙箱工具，在触发 `timeoutMs`、`POST /runs/:id/cancel` 或分布式 `LeaseLostError` 时被 OS 物理强杀，子进程与孙进程全部退出（存活数为 `0`），Worker 主进程事件循环持续响应。
-- 未列进 `envAllowlist` 的宿主机敏感环境变量（如 `DATABASE_URL`、`SECRET_API_KEY`）在沙箱内严格为 `undefined`；`../` 路径穿越与越权写入 100% 拦截并返回 `SANDBOX_POLICY_VIOLATION`；临时工作目录在执行完成后清理率为 `100%`。
-- 超限输出（`> maxOutputBytes`）在沙箱内立即触发进程树强杀并返回 `SANDBOX_OUTPUT_LIMIT`，Worker 进程零 OOM 崩溃。
-- 声明 `sandbox` 的工具在未配置 `sandboxBackend` 时严格 Fail-Closed 抛错（绝不静默降级为进程内执行）；参数非法（Zod 校验失败）或 HITL 未批准/被拒绝时，沙箱子进程启动次数严格为 `0`。
-- 模块 1–5 既有 **84 / 84** 项测试保持全绿（0 回归），新增模块 6 验收测试（AC-1 ~ AC-6）全量通过，全部手写源码文件 `<= 1000` 行，跨平台 `node scripts/verify.mjs` 退出码为 `0`。
+- 非合作同步死循环工具及显式允许派生孙进程（`allowChildProcess: true`）的沙箱工具，在触发 `timeoutMs`、`POST /runs/:id/cancel` 或分布式 `LeaseLostError` 时被 OS 物理强杀，子进程与同树孙进程存活数为 `0`，宿主机事件循环在死循环期间仍能按时触发定时器（零阻塞）。
+- 未列进 `envAllowlist` 的宿主机敏感环境变量在沙箱子进程 `process.env` 中严格为 `undefined`；无论走受控 `sandbox.*` API（含被工具 `try/catch` 吞掉异常）还是直接 `import('node:fs')` 越界读写工作区外文件，均被拦截并返回 `SANDBOX_POLICY_VIOLATION`；临时工作目录执行结束后清理率为 `100%`。
+- 超限输出（`> maxOutputBytes`）立即触发进程树强杀并返回 `SANDBOX_OUTPUT_LIMIT`，宿主进程存活零崩溃。
+- 声明 `sandbox` 的工具在未配置 `sandboxBackend` 时严格 Fail-Closed 抛错；参数非法（Zod 校验失败）或 HITL 未批准/被拒绝时，沙箱子进程启动次数严格为 `0`，批准后精确执行 `1` 次。
+- 模块 1–5 既有 **84 / 84** 项测试零回归，新增模块 6 验收测试（AC-1 ~ AC-6）全量通过，全部手写源码文件 `<= 1000` 行，跨平台 `node scripts/verify.mjs` 退出码为 `0`。
 
 ---
 
 ## 2. 范围界定
 
 ### 2.1 本期包含（In Scope）
-1. **沙箱契约与错误码扩展（`@agent-infra/core`）**：
-   - 新增 `ToolSandboxPolicy`、`ToolSandboxSpec`、`SandboxExecutionRequest`、`SandboxExecutionTelemetry`、`SandboxExecutionResult`、`ToolSandboxBackend` 契约与 `defineSandboxedTool` 辅助工厂；
-   - `ToolDefinition` 新增可选 `sandbox?: ToolSandboxSpec`（100% 向后兼容既有进程内工具）；
-   - 扩展 `ToolErrorCode`（`TOOL_TIMEOUT`、`SANDBOX_KILLED`、`SANDBOX_POLICY_VIOLATION`、`SANDBOX_OUTPUT_LIMIT`）与 `LoopProgressEvent`（`tool_sandbox_started`、`tool_sandbox_killed`、`tool_sandbox_violation`、`tool_sandbox_finished`）。
-2. **跨平台 OS 子进程树沙箱后端（`@agent-infra/core`）**：
-   - 新增 `ProcessSandboxBackend` 与独立 ESM 子进程执行器 `sandbox-child-runner.mjs`（支持 `module` 与 `script` 两种入口）；
-   - 实现进程组/进程树物理强杀、超时硬停、`AbortSignal` 秒级强杀、env 白名单剥离、独立临时 workspace 与路径/符号链接逃逸拦截、`--max-old-space-size` 内存硬限、`maxOutputBytes` 输出字节硬限、`observedLogLines` 安全回传以及 `dispose()` 停机清理。
-3. **执行循环集成（`@agent-infra/core`）**：
-   - `runAgentLoop` 支持注入 `sandboxBackend` 与 `onSandboxExecution` 回调；
-   - 启动期 Fail-Closed 校验（存在 `tool.sandbox` 但未传入 `sandboxBackend` 立即抛错）；
-   - 严格保证顺序：`repeated_tool_call_limit` -> Zod 参数校验 -> HITL `requiresApproval` 挂起 -> 沙箱隔离执行 -> 审计与 `observedLogLines` 登记。
-4. **PostgreSQL 8 表 Schema 与 Fencing 审计存储（`@agent-infra/api`）**：
-   - `schema.ts` 新增 `sandbox_executions` 表与索引，并纳入 `truncateAllTables`；
-   - 新增独立模块 `sandbox-audit.ts`（`SandboxAuditStore` + `InMemorySandboxAuditStore`）与 `db/pg-sandbox-audit-store.ts`（`PgSandboxAuditStore`，支持可选 `RunFence` 行级 `FOR SHARE` 校验防僵尸写库，不触碰已达 995 行的 `pg-run-store.ts`）。
-5. **SSE 事件、HTTP API 与单机/分布式全链路接入（`@agent-infra/api`）**：
-   - `RunEventType` 与 `mapLoopEvent` 新增 `tool.sandbox_started`、`tool.sandbox_killed`、`tool.sandbox_violation`、`tool.sandbox_finished`；
-   - `server.ts` 新增 `GET /runs/:id/sandbox-executions`；
-   - `RunManager`、`WorkerRuntime` / `WorkerExecutor` 与 `main.ts` 接入 `sandboxBackend` 与 `sandboxAuditStore`，保证 `cancel`、`LeaseLostError` 与 `stop()` 均能物理强杀在途沙箱进程树并清理资源。
+1. **沙箱契约与错误码扩展（`@agent-infra/core`）**：完整类型契约、`defineSandboxedTool` 辅助工厂、4 个新 `ToolErrorCode`、4 个新 `LoopProgressEvent` 与 `@agent-infra/api` 中 4 个对应 `RunEventType` 及 `mapLoopEvent` 穷尽映射。
+2. **跨平台 OS 子进程树沙箱后端（`@agent-infra/core`）**：`ProcessSandboxBackend` 与独立 ESM 子进程执行器 `sandbox-child-runner.mjs`（支持 `module` 与 `script` 双入口），包含超时/取消/输出超限物理强杀、Node `--permission` 底层文件系统与子进程权限拦截、env 白名单、受控 workspace + sticky 违规标记、V8 堆参数透传与幂等 `dispose()`。
+3. **执行循环集成（`@agent-infra/core`）**：`runAgentLoop` 注入 `sandboxBackend` 与 `onSandboxExecution`，启动期 Fail-Closed 校验，严格保证 `repeated_tool_call_limit` -> Zod 校验 -> HITL 审批 -> 沙箱执行顺序。
+4. **PostgreSQL 8 表 Schema、Fencing 审计存储与查询路由（`@agent-infra/api`）**：`schema.ts` 新增 `sandbox_executions` 表与有序索引、`sandbox-audit.ts`（`InMemorySandboxAuditStore`）、`db/pg-sandbox-audit-store.ts`（复用 `pg-side-effects.ts` 的 `withFencedChildTransaction`）、`server.ts` 新增 `GET /runs/:id/sandbox-executions`（不触碰已达 995 行的 `pg-run-store.ts`）。
+5. **单机、分布式 Worker 与 `main.ts` 接入（`@agent-infra/api`）**：`RunManager`、`WorkerRuntime` / `WorkerExecutor`、`main.ts` 三模式贯通（`api` 模式仅持 `PgSandboxAuditStore`，不创建 `ProcessSandboxBackend`）与停机资源清理。
 6. **完整单测与真实 PostgreSQL 16 分布式集成验收（AC-1 ~ AC-6）**。
 
-### 2.2 本期不包含（Out of Scope）
-- Docker / Firecracker / gVisor 容器化后端实现（本期提供 `ToolSandboxBackend` 可插拔契约，但不引入 Docker Daemon 依赖以保障三平台 CI 稳定运行）；
-- 内核级 eBPF / seccomp / iptables 网络命名空间隔离（Node.js 跨平台进程沙箱不依赖 Linux root/CAP_SYS_ADMIN 权限）；
-- 多租户 RBAC/FGA 策略引擎与前端 Web 监控面板。
+### 2.2 本期不包含（Out of Scope）与安全边界说明
+- **非容器/非内核强隔离边界**：本期基于 Node 22+ `--permission` 与 OS 子进程组实现跨平台进程隔离，**不**提供以下内核级能力（留待后续通过 `ToolSandboxBackend` 接入 Docker / Firecracker / gVisor 后端解决）：
+  - cgroup 物理内存上限（`--max-old-space-size` 约束 V8 JS 堆，不限制原生 `Buffer`/`ArrayBuffer` 堆外分配）；
+  - Linux `PR_SET_PDEATHSIG` / Windows Job Object（不覆盖「Worker 自身遭 `SIGKILL` 硬杀后已 detached 的沙箱孤儿回收」及「显式启用 `allowChildProcess: true` 后恶意代码主动 `detached: true` 脱离进程组」）；
+  - 网络命名空间 / seccomp / iptables 级网络封锁。
+- 不引入 Docker Daemon 依赖（保障 Linux / macOS / Windows 三平台 CI 离线稳定运行）。
+- 不含多租户 RBAC/FGA 策略引擎与前端 Web 审批/监控面板。
 
 ---
 
 ## 3. 核心设计规格
 
-### 3.1 `@agent-infra/core` 沙箱策略与可插拔后端契约
+### 3.1 `@agent-infra/core` 精确契约定义
 
-1. **策略与入口规格**（`packages/core/src/sandbox.ts`）：
+1. **沙箱策略、入口与状态类型**（`packages/core/src/sandbox.ts`）：
    ```ts
    export type SandboxFsMode = 'none' | 'readonly_workspace' | 'readwrite_workspace';
 
+   export type SandboxExecutionStatus =
+     | 'success'
+     | 'timeout'
+     | 'killed'
+     | 'policy_violation'
+     | 'output_limit'
+     | 'aborted'
+     | 'error';
+
+   export type SandboxKillReason = 'timeout' | 'aborted' | 'output_limit' | 'oom_or_signal';
+
    export interface ToolSandboxPolicy {
-     /** 单次执行墙钟超时（毫秒，必须为正整数） */
+     /** 单次执行墙钟超时（毫秒，正整数） */
      timeoutMs: number;
-     /** 子进程 V8 堆内存上限（MB，正整数，默认 128，经 --max-old-space-size 注入） */
+     /** 子进程 V8 堆内存上限（MB，正整数，默认 128，通过 --max-old-space-size 注入） */
      maxMemoryMb?: number;
-     /** stdout + stderr + 序列化结果总字节上限（正整数，默认 262144 = 256 KiB） */
+     /** stdout + stderr + 序列化 IPC 结果总字节上限（正整数，默认 262144） */
      maxOutputBytes?: number;
-     /** 允许透传给沙箱子进程的宿主机环境变量白名单；默认空数组（剥离全部宿主机环境变量） */
+     /** 允许透传给子进程 process.env 的宿主机环境变量名白名单；默认 [] */
      envAllowlist?: string[];
      /** 文件系统隔离模式；默认 'readwrite_workspace' */
      fsMode?: SandboxFsMode;
+     /** 是否允许沙箱内派生子进程；默认 false（由 Node --permission 底层拦截） */
+     allowChildProcess?: boolean;
+   }
+
+   export interface ResolvedToolSandboxPolicy {
+     timeoutMs: number;
+     maxMemoryMb: number;
+     maxOutputBytes: number;
+     envAllowlistCount: number;
+     fsMode: SandboxFsMode;
+     allowChildProcess: boolean;
    }
 
    export type ToolSandboxEntrypoint =
@@ -83,89 +99,239 @@
    export interface ToolSandboxSpec {
      policy: ToolSandboxPolicy;
      entrypoint: ToolSandboxEntrypoint;
-     /** 可选预置只读/可写初始工作区文件（相对路径 -> UTF-8 内容） */
+     /** 可选预置工作区初始文件（相对路径 -> UTF-8 文本，禁止 .. 与绝对路径） */
      workspaceFiles?: Record<string, string>;
+   }
+
+   export interface SandboxExecutionRequest {
+     runId: string;
+     step: number;
+     toolCallId: string;
+     toolName: string;
+     args: unknown;
+     spec: ToolSandboxSpec;
+     abortSignal?: AbortSignal;
+   }
+
+   export interface SandboxExecutionTelemetry {
+     backend: string;
+     status: SandboxExecutionStatus;
+     startedAt: string;
+     finishedAt: string;
+     durationMs: number;
+     pid?: number;
+     exitCode: number | null;
+     signal: string | null;
+     killedProcessTree: boolean;
+     killReason?: SandboxKillReason;
+     outputBytes: number;
+     policy: ResolvedToolSandboxPolicy;
+     errorCode?: ToolErrorCode;
+     violation?: string;
+     violationDetail?: string;
+   }
+
+   export interface SandboxExecutionResult {
+     outcome: ExecuteToolOutcome;
+     observedLogLines?: number[];
+     telemetry: SandboxExecutionTelemetry;
+   }
+
+   export interface SandboxExecutionAuditInput {
+     runId: string;
+     step: number;
+     toolCallId: string;
+     toolName: string;
+     telemetry: SandboxExecutionTelemetry;
+   }
+
+   export interface ToolSandboxBackend {
+     readonly name: string;
+     execute(request: SandboxExecutionRequest): Promise<SandboxExecutionResult>;
+     /** 幂等清理钩子：强杀当前 backend 名下全部在途沙箱进程树并清理临时工作区 */
+     dispose?(): Promise<void>;
    }
    ```
 
-2. **`ToolDefinition` 扩展与 `defineSandboxedTool`**：
+2. **`module` 与 `script` 入口精确调用签名**：
+   - 子进程向工具传入 `(args, ctx)`，其中：
+     ```ts
+     // 子进程内工具收到的上下文对象（零宿主机闭包引用）
+     ctx = {
+       runId: string,
+       step: number,
+       toolCallId: string,
+       toolName: string,
+       sandbox: {
+         workspaceDir: string,
+         fsMode: SandboxFsMode,
+         readFile(relPath: string): string,
+         writeFile(relPath: string, content: string): void,
+         listFiles(relDir?: string): string[],
+         recordObservedLogLines(lines: number[]): void,
+       },
+     }
+     ```
+   - `kind: 'module'`：子进程使用 `pathToFileURL(path.resolve(modulePath)).href` 动态 `import()`（支持 `.mjs` / `.js`），读取 `exportName ? mod[exportName] : mod.default`（必须为函数），调用 `await fn(args, ctx)`。
+   - `kind: 'script'`：子进程构造 `const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor; const fn = new AsyncFunction('args', 'ctx', code);`，调用 `await fn(args, ctx)`。
+
+3. **`ToolDefinition` 扩展与 `defineSandboxedTool`**：
    - `ToolDefinition` 新增可选字段 `sandbox?: ToolSandboxSpec`。
-   - 新增辅助工厂 `defineSandboxedTool({ name, description, inputSchema, requiresApproval?, sandbox })`，内部保留与 `ToolDefinition` 完全兼容的签名，其 `execute` 占位函数直接抛出 Fail-Closed 错误（防止绕过沙箱在进程内直接调用）。
+   - `defineSandboxedTool({ name, description, inputSchema, requiresApproval?, sandbox })` 返回兼容 `ToolDefinition` 的对象，其 `execute` 占位直接抛出 Fail-Closed 错误（原文见 §3.5）。
 
-3. **错误码与循环事件扩展**（`packages/core/src/types.ts`）：
-   - `ToolErrorCode` 扩展为：
-     `'TOOL_NOT_FOUND' | 'INVALID_ARGUMENTS' | 'TOOL_EXECUTION_ERROR' | 'APPROVAL_REJECTED' | 'TOOL_TIMEOUT' | 'SANDBOX_KILLED' | 'SANDBOX_POLICY_VIOLATION' | 'SANDBOX_OUTPUT_LIMIT'`
-   - `LoopProgressEvent` 新增：
-     - `tool_sandbox_started`: `{ type: 'tool_sandbox_started'; step: number; toolCallId: string; toolName: string; backend: string; timeoutMs: number; maxMemoryMb: number; maxOutputBytes: number; fsMode: SandboxFsMode }`
-     - `tool_sandbox_killed`: `{ type: 'tool_sandbox_killed'; step: number; toolCallId: string; toolName: string; backend: string; reason: 'timeout' | 'aborted' | 'output_limit' | 'oom_or_signal'; durationMs: number; killedProcessTree: boolean; exitCode: number | null; signal: string | null }`
-     - `tool_sandbox_violation`: `{ type: 'tool_sandbox_violation'; step: number; toolCallId: string; toolName: string; backend: string; violation: string; detail: string; durationMs: number }`
-     - `tool_sandbox_finished`: `{ type: 'tool_sandbox_finished'; step: number; toolCallId: string; toolName: string; backend: string; status: SandboxExecutionStatus; durationMs: number; outputBytes: number; exitCode: number | null; signal: string | null; killedProcessTree: boolean; errorCode?: ToolErrorCode }`
-
-4. **可插拔后端契约**（`ToolSandboxBackend`）：
-   - `name: string`
-   - `execute(request: SandboxExecutionRequest): Promise<SandboxExecutionResult>`
-   - `dispose?(): Promise<void>`
+4. **错误码与循环事件扩展**（`packages/core/src/types.ts` & `apps/api/src/run-store.ts` & `apps/api/src/loop-events.ts`）：
+   - `ToolErrorCode` 新增：`'TOOL_TIMEOUT' | 'SANDBOX_KILLED' | 'SANDBOX_POLICY_VIOLATION' | 'SANDBOX_OUTPUT_LIMIT'`
+   - `LoopProgressEvent` 新增 4 种事件（1:1 映射为 `RunEventType`）：
+     - `tool_sandbox_started` -> `'tool.sandbox_started'`：`{ step, toolCallId, toolName, backend, timeoutMs, maxMemoryMb, maxOutputBytes, fsMode, allowChildProcess }`
+     - `tool_sandbox_killed` -> `'tool.sandbox_killed'`：`{ step, toolCallId, toolName, backend, reason: SandboxKillReason, durationMs, killedProcessTree, exitCode, signal }`
+     - `tool_sandbox_violation` -> `'tool.sandbox_violation'`：`{ step, toolCallId, toolName, backend, violation, detail, durationMs }`
+     - `tool_sandbox_finished` -> `'tool.sandbox_finished'`：`{ step, toolCallId, toolName, backend, status, durationMs, outputBytes, exitCode, signal, killedProcessTree, errorCode? }`
+   - **审计与事件脱敏铁律**：所有 SSE 事件与 `sandbox_executions` 审计记录**严禁写入原始 `args`、原始 `stdout`/`stderr` 内容或环境变量值**。
 
 ### 3.2 `ProcessSandboxBackend` 与 `sandbox-child-runner.mjs` 隔离规范
 
-1. **进程组隔离与跨平台整树强杀**：
-   - 使用 `child_process.spawn(process.execPath, ['--max-old-space-size=<mb>', childRunnerPath], { cwd: workspaceDir, env: sanitizedEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], detached: process.platform !== 'win32', windowsHide: true })`。
-   - 强杀函数 `killProcessTree(child)`:
-     - POSIX（Linux / macOS）：先 `process.kill(-child.pid, 'SIGKILL')` 杀死整个进程组（含全部孙进程），捕获 `ESRCH` 后兜底 `child.kill('SIGKILL')`；
-     - Windows：执行 `spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true })` 杀死整棵进程树，再兜底 `child.kill('SIGKILL')`。
-   - `ProcessSandboxBackend` 维护所有在途子进程集合，`dispose()` 遍历强杀全部存活子进程树并等待退出与临时目录清理。
+1. **工作区根目录与 `.gitignore`**：
+   - 构造函数：`new ProcessSandboxBackend({ workspaceBaseDir?: string, defaultMaxMemoryMb?: number, defaultMaxOutputBytes?: number, hostEnv?: NodeJS.ProcessEnv })`。
+   - `workspaceBaseDir` 默认为 `path.join(process.cwd(), '.sandbox-tmp')`（不往项目目录外写东西，满足 `AGENTS.md` 规则 6），并在 `.gitignore` 中添加 `.sandbox-tmp/`。
+   - 每次调用通过 `fs.promises.mkdtemp(path.join(workspaceBaseDir, 'sbx-'))` 创建独占临时工作区，预置 `workspaceFiles`（拒绝 `..` / 绝对路径 / 路径逃逸），并在 `finally` 中 `fs.promises.rm(workspaceDir, { recursive: true, force: true })` 彻底删除。
 
-2. **环境变量白名单剥离**：
-   - 默认仅向子进程注入最小非敏感运行变量（`SANDBOX_MODE=process`、`SANDBOX_WORKSPACE_DIR=<workspaceDir>`、`NODE_ENV=sandbox`；Windows 上仅按需透传保证 Node 启动与 `taskkill` 无异常的系统基础变量 `SYSTEMROOT` / `COMSPEC` / `WINDIR`，**严禁透传任意用户变量或凭据**）。
-   - 仅当变量名显式出现在 `policy.envAllowlist` 中时，才从宿主机 `env` 读取并透传该键。
+2. **Node `--permission` 与 `--max-old-space-size` 参数构造**：
+   - 必选参数：`--max-old-space-size=${maxMemoryMb}`、`--permission`；
+   - `--allow-fs-read`：始终包含 `childRunnerPath`（及 `kind === 'module'` 时的 `resolvedModulePath`）；仅当 `fsMode === 'readonly_workspace' || fsMode === 'readwrite_workspace'` 时追加 `workspaceDir`；
+   - `--allow-fs-write`：仅当 `fsMode === 'readwrite_workspace'` 时传入 `workspaceDir`；
+   - `--allow-child-process`：仅当 `policy.allowChildProcess === true` 时传入。
+   - 暴露只读方法或内部构建函数便于单测核验实际传给子进程的 V8/权限参数。
 
-3. **临时工作区与路径安全护栏**：
-   - 每次调用通过 `fs.mkdtemp` 创建独占临时工作目录，预置 `workspaceFiles`（同样做相对路径安全校验，禁止 `..` 与绝对路径），并在 `finally` 中 `fs.rm(..., { recursive: true, force: true })` 彻底删除。
-   - `sandbox-child-runner.mjs` 向工具暴露受控 `sandbox` API（`workspaceDir`、`fsMode`、`readFile(relPath)`、`writeFile(relPath, content)`、`listFiles(relDir?)`、`recordObservedLogLines(lines)`）：
-     - `fsMode === 'none'`：任何文件读取/写入/列目录均抛出 `SANDBOX_POLICY_VIOLATION`；
-     - `fsMode === 'readonly_workspace'`：拒绝写入并抛出 `SANDBOX_POLICY_VIOLATION`；
-     - 路径校验：解析目标路径及现有父目录 `realpathSync`，验证其严格位于 `realpathSync(workspaceDir)` 之内，拒绝 `../` 路径穿越、绝对路径逃逸与符号链接逃逸，抛出 `SANDBOX_POLICY_VIOLATION`。
+3. **跨平台整树物理强杀（异步非阻塞）**：
+   - `spawn(process.execPath, [...nodeArgs, childRunnerPath], { cwd: workspaceDir, env: sanitizedEnv, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], detached: process.platform !== 'win32', windowsHide: true })`。
+   - `killProcessTree(child)` 返回 `Promise<void>`：
+     - POSIX：`process.kill(-child.pid, 'SIGKILL')`（捕获 `ESRCH` 后兜底 `child.kill('SIGKILL')`）；
+     - Windows：使用异步 `execFile('taskkill', ['/PID', String(child.pid), '/T', '/F'], { windowsHide: true })`（不阻塞事件循环），出错时兜底 `child.kill('SIGKILL')`。
+   - 触发时机：`timeoutMs` 到期、`abortSignal` 触发、`stdout + stderr` 超出 `maxOutputBytes`、`dispose()` 调用；此外当 `allowChildProcess === true` 且在 POSIX 上子进程正常退出后，收尾发送一次 `process.kill(-pgid, 'SIGKILL')`（忽略 `ESRCH`）清理同组残留孙进程。
+   - **`dispose()` 生命周期归属与幂等性**：`ProcessSandboxBackend.dispose()` 严格幂等（可重复调用安全返回）。`WorkerRuntime` **不**主动 `dispose()` 外部注入的 `sandboxBackend`（避免多 Worker 共享同一 backend 时停一个误杀另一个）；`WorkerRuntime.stop()` 仅 abort 本 Worker 名下在途 Run（从而精确强杀属于本 Worker 的沙箱进程树）；由创建 `ProcessSandboxBackend` 的所有者（`main.ts` 停机钩子或测试 `afterEach`）调用 `dispose()`。
 
-4. **输出字节上限与 IPC 协议**：
-   - 父进程实时累计 `stdout` + `stderr` 字节数，一旦超出 `maxOutputBytes` 立即强杀进程树并返回 `SANDBOX_OUTPUT_LIMIT`；
-   - 子进程返回结果经 `ensureSerializable` 序列化后计算 UTF-8 字节数，若总输出字节数超出 `maxOutputBytes` 同样返回 `SANDBOX_OUTPUT_LIMIT`；
-   - 成功时仅采纳正整数数组形式的 `observedLogLines`，供宿主引擎写入可信 `LoopState.observedLogLines`。
+4. **环境变量白名单剥离**：
+   - 子进程 `env` 默认仅含 `SANDBOX_MODE=process`、`SANDBOX_WORKSPACE_DIR=<workspaceDir>`、`NODE_ENV=sandbox`（Windows 额外仅透传保证 Node 与系统运行时启动所需的 `SYSTEMROOT` / `COMSPEC` / `WINDIR` 若存在）。
+   - 仅当变量名显式在 `policy.envAllowlist` 中时才从 `hostEnv` 拷贝该值。
+
+5. **受控 API、Sticky 违规标记与输出字节硬限**：
+   - `sandbox-child-runner.mjs` 维护不可被工具代码清除的模块级 `recordedViolation: { violation: string; detail: string } | null`。
+   - 任何受控 `sandbox.*` 校验失败（`FS_DISABLED` / `FS_READONLY` / `PATH_TRAVERSAL` / `SYMLINK_ESCAPE`）均先写入 `recordedViolation` 再抛出 `SandboxPolicyViolationError`；即使工具 `try/catch` 吞掉该异常并返回正常值，runner 发送结果前检查 `recordedViolation`，仍强制上报 `policy_violation`！
+   - 若工具代码绕过 `sandbox.*` 直接调用 `node:fs` 或 `node:child_process` 触发 Node `--permission` 的 `ERR_ACCESS_DENIED`（未捕获），runner 统一映射为 `policy_violation`（`violation: 'PERMISSION_DENIED'`）。
+   - 父进程实时统计 `stdout` + `stderr` 字节数，一旦超出 `maxOutputBytes` 立即强杀进程树并返回 `SANDBOX_OUTPUT_LIMIT`；IPC 返回结果同样在父进程校验总 UTF-8 字节数（`stdoutBytes + stderrBytes + ipcPayloadBytes > maxOutputBytes` 则返回 `SANDBOX_OUTPUT_LIMIT`，防止子进程绕过检查）。
 
 ### 3.3 `runAgentLoop` 沙箱执行流与 HITL 兼容
 
-1. 启动前置校验（Fail-Closed）：若 `tools` 中存在任意声明了 `sandbox` 的工具，且未传入 `sandboxBackend`，`runAgentLoop` 立即抛出明确错误。
-2. 工具调用顺序严格保持：
-   `abortSignal` 检查 -> `repeated_tool_call_limit` -> Zod 参数校验 -> HITL `requiresApproval` 检查与挂起 -> 若工具声明 `sandbox` 则通过 `sandboxBackend.execute(...)` 执行，否则走原有 `executeValidatedTool(...)`。
-3. 沙箱事件发射顺序：
-   `tool_started` -> `tool_sandbox_started` ->（按结果发射 `tool_sandbox_killed` 或 `tool_sandbox_violation`）-> `tool_sandbox_finished` -> `onSandboxExecution` 审计落盘 -> `tool_finished`。
-4. 若沙箱返回 `status: 'aborted'`，与模块 2/4/5 一致直接返回 `stopped(aborted)`，绝不伪装成普通工具错误回喂模型；若返回 `TOOL_TIMEOUT` / `SANDBOX_KILLED` / `SANDBOX_POLICY_VIOLATION` / `SANDBOX_OUTPUT_LIMIT`，按确定性 `tool` 错误消息回喂模型（`retryable: false`），并记录进 `trace`。
+1. `RunAgentLoopParams` 新增可选字段：
+   - `sandboxBackend?: ToolSandboxBackend`
+   - `onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void> | void`
+2. 启动前置校验（Fail-Closed）：若 `tools` 中存在声明了 `sandbox` 的工具且未传入 `sandboxBackend`，立即抛出错误（原文见 §3.5）。
+3. 工具执行顺序：`abortSignal` 检查 -> `repeated_tool_call_limit` -> Zod 校验 -> HITL `requiresApproval` 检查与挂起 -> 若 `tool.sandbox` 存在则经 `sandboxBackend.execute(...)` 执行，否则沿用 `executeValidatedTool(...)`。
+4. 沙箱事件发射顺序：
+   `tool_started` -> `tool_sandbox_started` ->（若 `telemetry.killedProcessTree && telemetry.killReason` 发 `tool_sandbox_killed`；若 `telemetry.status === 'policy_violation'` 发 `tool_sandbox_violation`）-> `tool_sandbox_finished` -> `onSandboxExecution` -> `tool_finished`。
+5. 沙箱成功返回 `observedLogLines` 时校验正整数后登记至 `state.observedLogLines`；返回 `aborted` 时直接退出返回 `stopped(aborted)`；返回 `TOOL_TIMEOUT` / `SANDBOX_KILLED` / `SANDBOX_POLICY_VIOLATION` / `SANDBOX_OUTPUT_LIMIT` 时按确定性 tool error 回喂模型（`retryable: false`）。
 
-### 3.4 PostgreSQL 审计表、HTTP API 与单机/分布式接入
+### 3.4 PostgreSQL 审计表、Fencing 审计存储与 HTTP API
 
 1. **PostgreSQL 表结构**（`apps/api/src/db/schema.ts`）：
-   - 新增第 8 张表 `sandbox_executions`（外键 `run_id REFERENCES runs(run_id) ON DELETE CASCADE`）与索引 `idx_sandbox_executions_run_id (run_id, created_at ASC)`；
-   - `truncateAllTables` 同步清理 `sandbox_executions`。
-2. **独立审计存储**（不增加 `pg-run-store.ts` 行数）：
-   - `SandboxAuditStore`：`recordSandboxExecution(input, fence?)`、`listSandboxExecutionsByRun(runId)`；
-   - `InMemorySandboxAuditStore`（内存实现，供单机无 DB 模式与单测使用）；
-   - `PgSandboxAuditStore`（PostgreSQL 实现；当提供 `fence` 时在事务内执行 `SELECT lease_owner, fencing_token FROM runs WHERE run_id = $1 FOR SHARE` 校验围栏，不匹配直接抛出 `LeaseLostError`，防止僵尸 Worker 污染审计表）。
+   ```sql
+   CREATE TABLE IF NOT EXISTS sandbox_executions (
+     seq_id              BIGSERIAL NOT NULL,
+     execution_id        TEXT PRIMARY KEY,
+     run_id              TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+     step                INTEGER NOT NULL,
+     tool_call_id        TEXT NOT NULL,
+     tool_name           TEXT NOT NULL,
+     backend             TEXT NOT NULL,
+     status              TEXT NOT NULL CHECK (status IN ('success', 'timeout', 'killed', 'policy_violation', 'output_limit', 'aborted', 'error')),
+     duration_ms         INTEGER NOT NULL,
+     exit_code           INTEGER,
+     signal              TEXT,
+     killed_process_tree BOOLEAN NOT NULL DEFAULT FALSE,
+     output_bytes        INTEGER NOT NULL DEFAULT 0,
+     policy_json         JSONB NOT NULL,
+     error_code          TEXT,
+     violation_detail    TEXT,
+     started_at          TIMESTAMPTZ NOT NULL,
+     finished_at         TIMESTAMPTZ NOT NULL,
+     created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+   );
+
+   CREATE INDEX IF NOT EXISTS idx_sandbox_executions_run_order
+     ON sandbox_executions (run_id, started_at ASC, seq_id ASC);
+   ```
+   `truncateAllTables(pool)` 同步纳入 `sandbox_executions`。
+
+2. **审计记录契约与双实现**（`apps/api/src/sandbox-audit.ts` & `apps/api/src/db/pg-sandbox-audit-store.ts`）：
+   ```ts
+   export interface SandboxExecutionRecord {
+     executionId: string;
+     runId: string;
+     step: number;
+     toolCallId: string;
+     toolName: string;
+     backend: string;
+     status: SandboxExecutionStatus;
+     durationMs: number;
+     exitCode: number | null;
+     signal: string | null;
+     killedProcessTree: boolean;
+     outputBytes: number;
+     policy: ResolvedToolSandboxPolicy;
+     errorCode?: ToolErrorCode;
+     violationDetail?: string;
+     startedAt: string;
+     finishedAt: string;
+   }
+
+   export interface SandboxAuditStore {
+     recordSandboxExecution(
+       input: SandboxExecutionAuditInput,
+       fence?: RunFence,
+     ): Promise<SandboxExecutionRecord>;
+     listSandboxExecutionsByRun(runId: string): Promise<SandboxExecutionRecord[]>;
+   }
+   ```
+   - `PgSandboxAuditStore` 复用 `apps/api/src/db/pg-side-effects.ts` 导出的 `withFencedChildTransaction`（含 `runs FOR SHARE` + `lease_owner` + `fencing_token` + `lease_expires_at !== null` 完整围栏语义），并支持 `.withFence(fence)` 便捷绑定；不修改 `pg-run-store.ts`。
+
 3. **HTTP API**（`apps/api/src/server.ts`）：
-   - `GET /runs/:id/sandbox-executions`：Run 不存在返回 `404`，存在返回 `200 OK` `{ runId, executions }`（按执行先后排序）。
-4. **单机与分布式集成**：
-   - `RunManager` 支持可选 `sandboxBackend` 与 `sandboxAuditStore`；
-   - `WorkerRuntime` / `WorkerExecutor` 支持可选 `sandboxBackend` 与 `sandboxAuditStore`：
-     - `cancel` / `lease_lost` / `shutdown` 触发 `active.abortController.abort(...)`，穿透至 `sandboxBackend.execute(...)` 立即物理强杀沙箱进程树；
-     - 审计写入携带 `fence`，遇到 `LeaseLostError` 时触发 `triggerLeaseLost` 并静默退出；
-     - `WorkerRuntime.stop()` 结束后调用 `sandboxBackend?.dispose?.()`，确保进程池退出无遗留子进程；
-   - `main.ts` 在 `single` / `api` / `worker` 三模式下贯通默认 `ProcessSandboxBackend` 与 `InMemorySandboxAuditStore` / `PgSandboxAuditStore`，并在优雅停机钩子中调用 `sandboxBackend.dispose()`。
+   - `CreateRunServerOptions` 新增可选 `sandboxAuditStore?: SandboxAuditStore`。
+   - 新增路由 `GET /runs/:id/sandbox-executions`：
+     - Run 不存在 -> `404` `{ error: 'Run "<runId>" not found' }`；
+     - Run 存在 -> `200 OK` `{ runId, executions }`（未注入 `sandboxAuditStore` 时返回 `[]`）。
+
+4. **`main.ts` 三模式贯通与可测启动入口**：
+   - 抽取 `startRuntime(env)`（返回 `{ mode, address?, close(): Promise<void> }`，不注册 `process.exit`），`bootstrap(env)` 调用 `startRuntime(env)` 并绑定信号处理至 `close()`；
+   - `MODE=single`：创建 `ProcessSandboxBackend` + (`PgSandboxAuditStore` 若配 `DATABASE_URL` 否则 `InMemorySandboxAuditStore`)，接入 `RunManager` 与 `createRunServer`；当 `DEMO_SANDBOX=1` 时演示工具 `read_logs` 使用沙箱模式执行；`close()` 关闭 HTTP server、pool 并 `await sandboxBackend.dispose()`；
+   - `MODE=api`：仅创建 `PgSandboxAuditStore` 传入 `createRunServer`（服务 `GET /runs/:id/sandbox-executions`，**不**创建 `ProcessSandboxBackend`）；
+   - `MODE=worker`：创建 `ProcessSandboxBackend` + `PgSandboxAuditStore` 传入 `WorkerRuntime`，`close()` 先 `worker.stop()` 再 `sandboxBackend.dispose()`、关闭 `eventBus` 与 `pool`。
+
+### 3.5 用户可见文案原文清单（严格遵守 AGENTS 规则 7）
+
+开发者在实现中涉及下列用户可见错误、日志或描述文案时，必须使用以下原文模板：
+1. `runAgentLoop` Fail-Closed 缺后端报错：
+   ``Tool "${toolName}" declares sandbox execution, but no sandboxBackend was provided to runAgentLoop``
+2. `defineSandboxedTool` 占位 `execute` 报错：
+   ``Sandboxed tool "${name}" cannot be executed directly in-process; provide a ToolSandboxBackend``
+3. `GET /runs/:id/sandbox-executions` 404 错误：
+   ``Run "${runId}" not found``
+4. `main.ts` 启动路由清单新增行（`single` 与 `api` 模式）：
+   ``  GET  http://${host}:${actualPort}/runs/:id/sandbox-executions``
+5. `main.ts` `DEMO_SANDBOX=1` 沙箱演示工具描述：
+   `Read diagnostic log lines in an isolated sandbox process`
+6. 沙箱工具回喂给模型的确定性错误文案模板：
+   - `TOOL_TIMEOUT`：``Tool "${toolName}" timed out after ${timeoutMs}ms and its sandbox process tree was killed``
+   - `SANDBOX_OUTPUT_LIMIT`：``Tool "${toolName}" exceeded sandbox output limit (${maxOutputBytes} bytes) and was killed``
+   - `SANDBOX_POLICY_VIOLATION`：``Tool "${toolName}" violated sandbox policy (${violation}): ${detail}``
+   - `SANDBOX_KILLED`：``Tool "${toolName}" sandbox process terminated abnormally (exitCode=${exitCode}, signal=${signal})``
 
 ---
 
 ## 4. 验收标准（AC-1 ~ AC-6）
 
-- **AC-1（核心契约、向后兼容与 Fail-Closed）**：既有进程内工具零回归；沙箱工具未提供 `sandboxBackend` 时立即抛错（Fail-Closed）；非法 Zod 参数不启动沙箱子进程；`module` 与 `script` 入口均可正常执行并通过 `observedLogLines` 证据门禁。
-- **AC-2（非合作工具超时强杀与进程树清理）**：同步 CPU 死循环工具在 `timeoutMs` 后被物理强杀返回 `TOOL_TIMEOUT` 且不阻塞宿主事件循环；派生孙进程的沙箱工具超时强杀后，子进程与孙进程均彻底退出（验证孙进程 PID 不存活）。
-- **AC-3（环境剥离、路径穿越拦截与输出防爆）**：宿主机敏感 env（`DATABASE_URL` 等）对沙箱不可见，仅 `envAllowlist` 透传；`fsMode`（`none` / `readonly_workspace` / `readwrite_workspace`）与 `../` / 符号链接逃逸 100% 拦截并返回 `SANDBOX_POLICY_VIOLATION`，临时工作目录自动清理；超限输出立即强杀返回 `SANDBOX_OUTPUT_LIMIT`。
-- **AC-4（单机 HTTP/SSE + 取消物理强杀 + HITL 组合）**：单机跑通沙箱工具与 SSE 事件流及 `GET /runs/:id/sandbox-executions`；运行中同步死循环沙箱工具收到 `POST /runs/:id/cancel` 后被物理强杀并收敛为 `cancelled`；`requiresApproval: true` + `sandbox` 组合工具挂起前与拒绝后沙箱执行 `0` 次，批准后精确执行 `1` 次。
-- **AC-5（分布式 PG 16 多 Worker：跨节点取消、失租 Fencing 物理强杀与审计围栏）**：分布式模式下 `sandbox_executions` 落盘且跨节点查询/SSE 一致；跨节点取消立即物理强杀非合作死循环沙箱进程树；失租僵尸 Worker 的沙箱进程树被本地 TTL 死线物理强杀、其围栏审计写入被 `PgSandboxAuditStore` 拒绝，新 Worker 干净接管完成任务。
-- **AC-6（跨平台全量门禁与零回归）**：模块 1–5 既有 84 项测试全绿，模块 6 全量测试通过，`node scripts/verify.mjs`（含单文件 `<= 1000` 行、`tsc --noEmit`、`vitest`、smoke run）退出码为 `0`，无平台专属假设。
+- **AC-1（核心契约、向后兼容与 Fail-Closed）**：既有进程内工具零回归；存在 `tool.sandbox` 但未提供 `sandboxBackend` 时立即按 §3.5 原文 Fail-Closed 抛错；非法 Zod 参数不启动沙箱子进程；`module` 与 `script` 入口均可正常执行并通过 `observedLogLines` 证据门禁；与 HITL `requiresApproval` 组合时，挂起前与拒绝后沙箱执行次数严格为 `0`，批准后精确执行 `1` 次。
+- **AC-2（非合作工具超时强杀、事件循环零阻塞与进程树清理）**：同步 CPU 死循环工具在 `timeoutMs` 后被 OS 物理强杀返回 `TOOL_TIMEOUT`，且执行期间宿主事件循环定时器正常触发（证明无阻塞）；显式开启 `allowChildProcess: true` 并派生孙进程的沙箱工具超时强杀后，子进程与同树孙进程全部退出（验证孙进程 PID 不存活）；`AbortSignal` 触发时秒级强杀并返回 `aborted`；`dispose()` 幂等且强杀在途进程。
+- **AC-3（`--permission` 防绕过、环境剥离、路径穿越拦截与输出防爆）**：宿主机敏感 env（`DATABASE_URL`、`SECRET_API_KEY`）在沙箱 `process.env` 中严格为 `undefined`，仅 `envAllowlist` 透传；`fsMode`（`none` / `readonly_workspace` / `readwrite_workspace`）与 `../` / 跨平台符号链接（POSIX symlink / Windows junction）逃逸 100% 拦截返回 `SANDBOX_POLICY_VIOLATION`；工具 `try/catch` 吞掉受控 API 违规异常仍强制返回 `SANDBOX_POLICY_VIOLATION`；**反向安全测试**：绕过 `sandbox.*` 直接 `import('node:fs')` 读写工作区外文件被 Node `--permission` 拒绝并返回 `SANDBOX_POLICY_VIOLATION`；临时工作目录执行后 100% 清理；超限输出（stdout/stderr 或 IPC 结果）立即强杀返回 `SANDBOX_OUTPUT_LIMIT`。
+- **AC-4（单机 HTTP/SSE + 取消物理强杀 + HITL 组合）**：单机跑通沙箱工具与 SSE 事件流（`tool.sandbox_started` / `tool.sandbox_finished` / `tool.sandbox_killed` / `tool.sandbox_violation`）及 `GET /runs/:id/sandbox-executions`；运行中同步死循环沙箱工具收到 `POST /runs/:id/cancel` 后被物理强杀并收敛为 `cancelled`；`requiresApproval: true` + `sandbox` 组合工具经 HTTP 审批端到端验证。
+- **AC-5（分布式 PG 16 多 Worker：跨节点查询/SSE、跨节点取消与失租物理强杀）**：分布式模式下 `sandbox_executions` 落盘且跨节点 API `GET /runs/:id/sandbox-executions` 与 SSE 可见；跨节点 `cancel` 立即物理强杀非合作死循环沙箱进程树并收敛为 `cancelled`；失租僵尸 Worker-1 的沙箱进程树被本地 TTL 死线物理强杀、不落入任何旧 token 脏审计行，Worker-2 干净接管完成任务并写入正确审计记录（且不因停止 Worker-1 而误杀共享或独立的 Worker-2 沙箱）。
+- **AC-6（`main.ts` 三模式贯通与跨平台全量门禁）**：`startRuntime` 在 `single`（含 `DEMO_SANDBOX=1`）、`api`、`worker` 三模式下均可正常启动并优雅停机清理沙箱资源；模块 1–5 既有 84 项测试零回归，模块 6 全量测试通过，`node scripts/verify.mjs` 退出码为 `0`，全部手写源码文件 `<= 1000` 行。
