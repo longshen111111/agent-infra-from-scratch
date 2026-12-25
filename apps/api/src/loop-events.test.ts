@@ -155,3 +155,182 @@ describe('Module 6 API: mapLoopEvent sandbox event mappings', () => {
     });
   });
 });
+
+describe('Module 7 API: mapLoopEvent context and memory event mappings', () => {
+  it('maps context_assembled with optional threadId omitted when undefined', () => {
+    const withoutThread = mapLoopEvent({
+      type: 'context_assembled',
+      historyTurnCount: 3,
+      recalledMemoryCount: 2,
+      estimatedTokens: 480,
+    });
+    expect(withoutThread).toEqual({
+      type: 'context.assembled',
+      payload: {
+        historyTurnCount: 3,
+        recalledMemoryCount: 2,
+        estimatedTokens: 480,
+      },
+    });
+    expect('threadId' in withoutThread.payload).toBe(false);
+
+    const withThread = mapLoopEvent({
+      type: 'context_assembled',
+      threadId: 'thr_123',
+      historyTurnCount: 4,
+      recalledMemoryCount: 1,
+      estimatedTokens: 612,
+    });
+    expect(withThread).toEqual({
+      type: 'context.assembled',
+      payload: {
+        threadId: 'thr_123',
+        historyTurnCount: 4,
+        recalledMemoryCount: 1,
+        estimatedTokens: 612,
+      },
+    });
+  });
+
+  it('maps context_compaction_started, context_compacted, and context_compaction_failed without leaking content', () => {
+    const started = mapLoopEvent({
+      type: 'context_compaction_started',
+      step: 2,
+      mode: 'async',
+      candidateMessageCount: 10,
+      estimatedTokens: 1500,
+    });
+    expect(started).toEqual({
+      type: 'context.compaction_started',
+      payload: {
+        step: 2,
+        mode: 'async',
+        candidateMessageCount: 10,
+        estimatedTokens: 1500,
+      },
+    });
+
+    const compacted = mapLoopEvent({
+      type: 'context_compacted',
+      step: 3,
+      mode: 'sync',
+      beforeMessageCount: 14,
+      afterMessageCount: 6,
+      beforeEstimatedTokens: 2100,
+      afterEstimatedTokens: 820,
+      droppedGroupCount: 3,
+      summaryChars: 320,
+    });
+    expect(compacted).toEqual({
+      type: 'context.compacted',
+      payload: {
+        step: 3,
+        mode: 'sync',
+        beforeMessageCount: 14,
+        afterMessageCount: 6,
+        beforeEstimatedTokens: 2100,
+        afterEstimatedTokens: 820,
+        droppedGroupCount: 3,
+        summaryChars: 320,
+      },
+    });
+    expect('summary' in compacted.payload).toBe(false);
+    expect('summaryText' in compacted.payload).toBe(false);
+
+    const failed = mapLoopEvent({
+      type: 'context_compaction_failed',
+      step: 4,
+      mode: 'async',
+      reason: 'LLM context compactor returned an empty summary',
+    });
+    expect(failed).toEqual({
+      type: 'context.compaction_failed',
+      payload: {
+        step: 4,
+        mode: 'async',
+        reason: 'LLM context compactor returned an empty summary',
+      },
+    });
+  });
+
+  it('maps memory_recalled and memory_stored with optional threadId and no raw memory content', () => {
+    const recalledNoThread = mapLoopEvent({
+      type: 'memory_recalled',
+      resourceId: 'res_1',
+      queryChars: 24,
+      hitCount: 3,
+      topScore: 0.87,
+    });
+    expect(recalledNoThread).toEqual({
+      type: 'memory.recalled',
+      payload: {
+        resourceId: 'res_1',
+        queryChars: 24,
+        hitCount: 3,
+        topScore: 0.87,
+      },
+    });
+    expect('threadId' in recalledNoThread.payload).toBe(false);
+
+    const recalledWithThread = mapLoopEvent({
+      type: 'memory_recalled',
+      resourceId: 'res_1',
+      threadId: 'thr_1',
+      queryChars: 42,
+      hitCount: 2,
+      topScore: 0.91,
+    });
+    expect(recalledWithThread).toEqual({
+      type: 'memory.recalled',
+      payload: {
+        resourceId: 'res_1',
+        threadId: 'thr_1',
+        queryChars: 42,
+        hitCount: 2,
+        topScore: 0.91,
+      },
+    });
+
+    const storedNoThread = mapLoopEvent({
+      type: 'memory_stored',
+      memoryId: 'mem_1',
+      resourceId: 'res_1',
+      kind: 'episodic',
+      deduplicated: false,
+    });
+    expect(storedNoThread).toEqual({
+      type: 'memory.stored',
+      payload: {
+        memoryId: 'mem_1',
+        resourceId: 'res_1',
+        kind: 'episodic',
+        deduplicated: false,
+      },
+    });
+    expect('threadId' in storedNoThread.payload).toBe(false);
+
+    const storedExtra = {
+      type: 'memory_stored',
+      memoryId: 'mem_2',
+      resourceId: 'res_1',
+      threadId: 'thr_2',
+      kind: 'summary',
+      deduplicated: true,
+      content: 'SECRET_MEMORY_BODY',
+      summary: 'SECRET_SUMMARY_BODY',
+    } as LoopProgressEvent;
+    const storedMapped = mapLoopEvent(storedExtra);
+    expect(storedMapped).toEqual({
+      type: 'memory.stored',
+      payload: {
+        memoryId: 'mem_2',
+        resourceId: 'res_1',
+        threadId: 'thr_2',
+        kind: 'summary',
+        deduplicated: true,
+      },
+    });
+    expect('content' in storedMapped.payload).toBe(false);
+    expect('summary' in storedMapped.payload).toBe(false);
+  });
+});
