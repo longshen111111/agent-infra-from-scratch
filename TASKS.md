@@ -91,3 +91,18 @@
   - 依赖：T6, T7
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/thread-memory-main.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `startRuntime` 在 `single`（内存模式将 `InMemoryRunStore` 注入 `InMemoryThreadStore`；PG 模式装配 `PgThreadStore`/`PgMemoryStore`）、`api`、`worker` 三模式下完整装配 `DeterministicHashEmbeddingProvider`、`ThreadStore`、`MemoryStore`、`createDemoCompactionModel()`、启动日志输出 §3.5 新增 9 行路由且 `close()` 先排空后台摘要与停机再释放数据库连接；`apps/api/src/index.ts` 导出新增模块；模块 1–6 既有 132 项与模块 7 全量测试全绿，全部手写源码文件 `<= 1000` 行，smoke run 通过。
+
+### 整体审查追加任务（仅追加一轮，来源：`reviewer` 报告 `aepi2bknnyhrrqd3mpajxnkm`）
+
+- [>] **T9** 抽取并复用统一记忆文本分词函数，消除 `core/memory.ts` 与 `api/memory-store.ts` 重复实现（`dev-1`）
+  - 依赖：T8
+  - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/memory-store.ts`
+  - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；由 `packages/core/src/memory.ts` 导出统一分词函数并在 `apps/api/src/memory-store.ts` 复用（删除重复的 `TOKEN_PATTERN`/`HAN_RUN_PATTERN`/分词逻辑），分词单测与既有 223 项测试全绿。
+
+- [ ] **T10** 对齐 `GET /memories?limit=...` 路由与 Store 上限（`MAX_LIST_LIMIT = 200`）防止超限返回 500
+  - 依赖：T9
+  - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/thread-memory-routes.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；从 `apps/api/src/memory-store.ts` 导出 `MAX_LIST_LIMIT`，在 `apps/api/src/thread-memory-routes.ts` 校验 `limit <= MAX_LIST_LIMIT` 对超限（如 `limit=201`）返回 `400`（而非 `500`）并补齐会因未校验上限而失败的回归测试。
+
+### 登记问题与提案
+- `[登记]` `apps/api/src/main.ts:350` — `MODE=single` 启用 PG 时的启动日志仍写 `6-table durable mode`（模块 5/6 已扩至 8 表、模块 7 现为 12 表；属本模块改动前既有历史滞后日志，按 REVIEW.md 仅登记）。
