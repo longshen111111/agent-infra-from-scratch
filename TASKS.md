@@ -35,7 +35,7 @@
   - 预计改动文件：`packages/core/src/sandbox.ts`, `packages/core/src/types.ts`, `packages/core/src/tool.ts`, `packages/core/src/index.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0；严格按 `PRD.md` §3.1 与 §3.5 实现全部类型契约（`SandboxFsMode`、`SandboxExecutionStatus`、`SandboxKillReason`、`ToolSandboxPolicy`、`ResolvedToolSandboxPolicy`、`ToolSandboxEntrypoint`、`ToolSandboxSpec`、`SandboxExecutionRequest`、`SandboxExecutionTelemetry`、`SandboxExecutionResult`、`SandboxExecutionAuditInput`、`ToolSandboxBackend`、`defineSandboxedTool`）、`ToolDefinition.sandbox`、4 个新 `ToolErrorCode`、4 个新 `LoopProgressEvent`、4 个新 `RunEventType` 及 `mapLoopEvent` 穷尽映射，既有 84 项测试零回归。
 
-- [ ] **T2a** 实现 `ProcessSandboxBackend` 进程树执行底座、超时/取消物理强杀与共享 fixture（AC-2）
+- [x] **T2a** 实现 `ProcessSandboxBackend` 进程树执行底座、超时/取消物理强杀与共享 fixture（AC-2）（`dev-2`，`2655fcb`）
   - 依赖：T1
   - 预计改动文件：`.gitignore`, `packages/core/src/process-sandbox.ts`, `packages/core/src/sandbox-child-runner.mjs`, `packages/core/src/index.ts`, `packages/core/src/test-fixtures/sample-sandbox-tool.mjs`, `packages/core/src/process-sandbox.test.ts`
   - 完成标准：`npx vitest run packages/core/src/process-sandbox.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`.gitignore` 加入 `.sandbox-tmp/` 且默认工作区位于项目内 `.sandbox-tmp/`；覆盖 `module`（使用 `pathToFileURL`）与 `script` 双入口、`observedLogLines` 回传、`timeoutMs` 物理强杀同步 CPU 死循环且**断言宿主事件循环定时器在死循环期间正常触发无阻塞**、`allowChildProcess: true` 派生孙进程超时强杀后子进程与孙进程全部退出（验证孙进程 PID 不存活）、POSIX 正常退出收尾清理同组孙进程、`AbortSignal` 秒级强杀返回 `aborted`、异步 `taskkill`（Windows）与进程组 `SIGKILL`（POSIX）、`maxMemoryMb` 参数透传校验及幂等 `dispose()` 清理在途进程。
