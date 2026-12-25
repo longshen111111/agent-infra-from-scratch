@@ -6,11 +6,17 @@ import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import type {
-  ContextCompactor,
-  LanguageModel,
-  Message,
-  ToolDefinition,
+import {
+  MISSING_THREAD_COMPACTOR_ERROR,
+  type ThreadSummaryMode,
+} from './context-assembly.js';
+import {
+  isAbortError,
+  type ContextCompactor,
+  type ContextPolicy,
+  type LanguageModel,
+  type Message,
+  type ToolDefinition,
 } from '@agent-infra/core';
 import { PgMemoryStore } from './db/pg-memory-store.js';
 import { PgRunStore } from './db/pg-run-store.js';
@@ -284,15 +290,19 @@ describe('AC-5: Distributed Thread, Memory, Fencing & Self-Healing (real PG 16)'
 
   async function startWorkerNode(options: {
     workerId: string;
+    runStore?: PgRunStore;
+    maxConcurrency?: number;
     modelFactory: (ctx: { run: { runId: string }; fence: RunFence; isRecovery: boolean }) => LanguageModel;
     leaseMs?: number;
     heartbeatIntervalMs?: number;
     maxHistoryTurns?: number;
+    contextPolicy?: ContextPolicy;
     contextCompactor?: ContextCompactor;
+    threadSummaryMode?: ThreadSummaryMode;
     onLeaseLost?: (err: LeaseLostError) => void;
     onError?: (err: Error) => void;
   }) {
-    const runStore = new PgRunStore({ pool });
+    const runStore = options.runStore ?? new PgRunStore({ pool });
     const threadStore = new PgThreadStore({ pool });
     const memoryStore = new PgMemoryStore({ pool });
     const bus = new PgListenEventBus({
@@ -309,14 +319,16 @@ describe('AC-5: Distributed Thread, Memory, Fencing & Self-Healing (real PG 16)'
       eventBus: bus,
       modelFactory: options.modelFactory,
       toolsFactory: () => [createReadLogsTool()],
-      maxConcurrency: 2,
+      maxConcurrency: options.maxConcurrency ?? 2,
       leaseMs: options.leaseMs ?? 5_000,
       heartbeatIntervalMs: options.heartbeatIntervalMs ?? 500,
       reaperIntervalMs: 0,
       minBackoffMs: 25,
       maxBackoffMs: 80,
       maxHistoryTurns: options.maxHistoryTurns,
+      contextPolicy: options.contextPolicy,
       contextCompactor: options.contextCompactor,
+      threadSummaryMode: options.threadSummaryMode,
       onLeaseLost: options.onLeaseLost,
       onError: options.onError,
     });
@@ -497,6 +509,7 @@ describe('AC-5: Distributed Thread, Memory, Fencing & Self-Healing (real PG 16)'
 
     await startWorkerNode({
       workerId: 'w-zombie-1',
+      maxConcurrency: 1,
       leaseMs: 1_500,
       heartbeatIntervalMs: 5_000,
       onLeaseLost: err => worker1LeaseLost.resolve(err),
@@ -672,5 +685,276 @@ describe('AC-5: Distributed Thread, Memory, Fencing & Self-Healing (real PG 16)'
 
     const turnsFinal = await api1.threadStore.listTurns(thread.threadId);
     expect(turnsFinal.map(t => t.status)).toEqual(['failed', 'failed']);
+  });
+
+  it('Fail-Closed: converges run and turn to failed immediately when finalizeRunThreadAndMemory throws non-lease error', async () => {
+    const api1 = await startApiNode();
+    const workerErrors: Error[] = [];
+    await startWorkerNode({
+      workerId: 'w-fail-closed',
+      maxHistoryTurns: 1,
+      modelFactory: createTwoStepDiagnosticModel('Pool exhausted'),
+      onError: err => workerErrors.push(err),
+    });
+
+    const { thread } = (await (
+      await fetch(`${api1.baseUrl}/threads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resourceId: 'res_fc' }),
+      })
+    ).json()) as { thread: { threadId: string } };
+
+    // Turn 1 succeeds (1 <= maxHistoryTurns=1)
+    const t1 = (await (
+      await fetch(`${api1.baseUrl}/threads/${thread.threadId}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userPrompt: 'Turn 1 ok' }),
+      })
+    ).json()) as { runId: string };
+    await waitFor(async () => (await api1.runStore.getRun(t1.runId))?.status === 'completed');
+
+    // Turn 2 exceeds maxHistoryTurns without compactor -> must immediately fail closed
+    const t2 = (await (
+      await fetch(`${api1.baseUrl}/threads/${thread.threadId}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userPrompt: 'Turn 2 missing compactor' }),
+      })
+    ).json()) as { runId: string };
+
+    await waitFor(async () => (await api1.runStore.getRun(t2.runId))?.status === 'failed', 4_000);
+    const failedRun = await api1.runStore.getRun(t2.runId);
+    expect(failedRun?.errorMessage).toContain(MISSING_THREAD_COMPACTOR_ERROR);
+    expect((await api1.threadStore.getThread(thread.threadId))?.activeRunId).toBeUndefined();
+    const turns = await api1.threadStore.listTurns(thread.threadId);
+    expect(turns[1]?.status).toBe('failed');
+    expect(workerErrors.some(e => e.message.includes(MISSING_THREAD_COMPACTOR_ERROR))).toBe(true);
+  });
+
+  it('persists fenced run_compactions during execution and reuses initialCompactionState on recovery without re-recalling memories', async () => {
+    const api1 = await startApiNode();
+    const w1Stalled = createDeferred<string>();
+    const w1Release = createDeferred();
+    const workerErrors: Error[] = [];
+    let recoveredSawSummary = false;
+
+    const compactor: ContextCompactor = {
+      compact: async () => ({
+        summary: 'Persisted run compaction summary marker',
+        compactedTokens: 12,
+      }),
+    };
+    const contextPolicy: ContextPolicy = {
+      maxContextTokens: 240,
+      compactionMode: 'sync',
+      preserveRecentGroups: 1,
+      maxSummaryChars: 400,
+    };
+
+    const { thread } = (await (
+      await fetch(`${api1.baseUrl}/threads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resourceId: 'res_compact' }),
+      })
+    ).json()) as { thread: { threadId: string } };
+
+    // Seed a searchable memory to verify recovery skips memory.recalled
+    await api1.memoryStore.upsertMemory({
+      resourceId: 'res_compact',
+      kind: 'semantic',
+      content: 'Long diagnostic context about connection pool timeout errors',
+    });
+
+    await startWorkerNode({
+      workerId: 'w-compact-1',
+      maxConcurrency: 1,
+      contextPolicy,
+      contextCompactor: compactor,
+      onError: err => workerErrors.push(err),
+      modelFactory: ({ run }) => {
+        let step = 0;
+        return {
+          generate: async () => {
+            step += 1;
+            if (step === 1 || step === 2) {
+              return {
+                finishReason: 'tool_calls',
+                toolCalls: [
+                  {
+                    id: `tc_c${step}`,
+                    name: 'read_logs',
+                    arguments: { keyword: `ERR_${step}_${'k'.repeat(160)}` },
+                  },
+                ],
+                usage: { inputTokens: 60, outputTokens: 20, totalTokens: 80 },
+              };
+            }
+            w1Stalled.resolve(run.runId);
+            await w1Release.promise;
+            return {
+              finishReason: 'stop',
+              text: makeDiagnosticReportText('stale'),
+              usage: { inputTokens: 10, outputTokens: 10, totalTokens: 20 },
+            };
+          },
+        };
+      },
+    });
+
+    const submitted = (await (
+      await fetch(`${api1.baseUrl}/threads/${thread.threadId}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userPrompt: 'Check connection pool timeout errors' }),
+      })
+    ).json()) as { runId: string };
+
+    try {
+      await w1Stalled.promise;
+      const savedCompaction = await api1.threadStore.getRunCompaction(submitted.runId);
+      expect(savedCompaction?.summary).toBe('Persisted run compaction summary marker');
+      expect(savedCompaction?.compactedThroughMsgIndex).toBeGreaterThanOrEqual(1);
+
+      // Expire Worker-1 lease and let Worker-2 recover with initialCompactionState
+      await pool.query(
+        `UPDATE runs SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE run_id = $1`,
+        [submitted.runId],
+      );
+      await startWorkerNode({
+        workerId: 'w-compact-2',
+        contextPolicy,
+        contextCompactor: compactor,
+        onError: err => workerErrors.push(err),
+        modelFactory: () => ({
+          generate: async ({ messages }) => {
+            recoveredSawSummary = JSON.stringify(messages).includes(
+              'Persisted run compaction summary marker',
+            );
+            return {
+              finishReason: 'stop',
+              text: makeDiagnosticReportText('Recovered with compaction'),
+              usage: { inputTokens: 50, outputTokens: 20, totalTokens: 70 },
+            };
+          },
+        }),
+      });
+
+      await waitFor(
+        async () => (await api1.runStore.getRun(submitted.runId))?.status === 'completed',
+      );
+    } finally {
+      w1Release.resolve();
+    }
+    expect(workerErrors).toEqual([]);
+    expect(recoveredSawSummary).toBe(true);
+    const events = await api1.runStore.listEventsAfter(submitted.runId, 0);
+    // Exactly 1 memory.recalled from initial attempt; recovery must not re-recall
+    expect(events.filter(e => e.type === 'memory.recalled')).toHaveLength(1);
+  });
+
+  it('backfills thread_turn from completed to cancelled on concurrent cancelling race and clears active_run_id', async () => {
+    const api1 = await startApiNode();
+    const raceStore = new PgRunStore({ pool });
+    const origTransition = raceStore.transitionRunWithEvent.bind(raceStore);
+    let injectedCancel = false;
+    raceStore.transitionRunWithEvent = async params => {
+      if (!injectedCancel && params.to === 'completed') {
+        injectedCancel = true;
+        await pool.query(`UPDATE runs SET status = 'cancelling' WHERE run_id = $1`, [params.runId]);
+      }
+      return origTransition(params);
+    };
+
+    await startWorkerNode({
+      workerId: 'w-cancel-race',
+      runStore: raceStore,
+      modelFactory: createTwoStepDiagnosticModel('Completed before cancel race'),
+    });
+
+    const { thread } = (await (
+      await fetch(`${api1.baseUrl}/threads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resourceId: 'res_cancel_race' }),
+      })
+    ).json()) as { thread: { threadId: string } };
+
+    const submitted = (await (
+      await fetch(`${api1.baseUrl}/threads/${thread.threadId}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userPrompt: 'Race with cancelling' }),
+      })
+    ).json()) as { runId: string };
+
+    await waitFor(async () => (await api1.runStore.getRun(submitted.runId))?.status === 'cancelled');
+    expect(injectedCancel).toBe(true);
+    expect((await api1.threadStore.getThread(thread.threadId))?.activeRunId).toBeUndefined();
+    expect((await api1.threadStore.listTurns(thread.threadId))[0]?.status).toBe('cancelled');
+  });
+
+  it('WorkerRuntime.stop() aborts and drains an in-flight async rolling summary without errors', async () => {
+    const api1 = await startApiNode();
+    const compactionStarted = createDeferred();
+    const compactionAborted = createDeferred();
+    const workerErrors: Error[] = [];
+
+    const slowCompactor: ContextCompactor = {
+      compact: async ({ abortSignal }) => {
+        compactionStarted.resolve();
+        await new Promise<void>((_, reject) => {
+          const onAbort = () => {
+            compactionAborted.resolve();
+            reject(abortSignal?.reason ?? new Error('Aborted'));
+          };
+          if (abortSignal?.aborted) {
+            onAbort();
+            return;
+          }
+          abortSignal?.addEventListener('abort', onAbort, { once: true });
+        });
+        throw new Error('unreachable');
+      },
+    };
+
+    const w = await startWorkerNode({
+      workerId: 'w-drain-summary',
+      maxHistoryTurns: 1,
+      contextCompactor: slowCompactor,
+      modelFactory: createTwoStepDiagnosticModel('Done'),
+      onError: err => {
+        if (!isAbortError(err)) workerErrors.push(err);
+      },
+    });
+
+    const { thread } = (await (
+      await fetch(`${api1.baseUrl}/threads`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ resourceId: 'res_drain_sum' }),
+      })
+    ).json()) as { thread: { threadId: string } };
+
+    for (const prompt of ['turn 1', 'turn 2']) {
+      const sub = (await (
+        await fetch(`${api1.baseUrl}/threads/${thread.threadId}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ userPrompt: prompt }),
+        })
+      ).json()) as { runId: string };
+      await waitFor(async () => (await api1.runStore.getRun(sub.runId))?.status === 'completed');
+    }
+
+    await compactionStarted.promise;
+    await w.worker.stop();
+    await compactionAborted.promise;
+
+    expect(workerErrors).toEqual([]);
+    const afterStop = await api1.threadStore.getThread(thread.threadId);
+    expect(afterStop?.summaryThroughTurnSeq).toBe(0);
   });
 });

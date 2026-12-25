@@ -14,6 +14,7 @@ import {
   assembleRunContext,
   buildTurnAssistantSummary,
   finalizeRunThreadAndMemory,
+  type FinalizeRunThreadAndMemoryResult,
   type ThreadSummaryMode,
 } from '../context-assembly.js';
 import type { PgRunStore } from '../db/pg-run-store.js';
@@ -468,29 +469,38 @@ async function finalizeFromOutcome(
         return;
       }
 
-      const finalizeResult =
-        deps.threadStore || deps.memoryStore
-          ? await finalizeRunThreadAndMemory({
-              runId,
-              userPrompt: run.userPrompt,
-              status: 'completed',
-              report: outcome.report,
-              stopReason: outcome.stopReason,
-              thread,
-              threadStore: deps.threadStore,
-              memoryStore: deps.memoryStore,
-              fence,
-              emitEvent: async (type, payload) => {
-                ensureLeaseAlive(active);
-                await deps.store.appendEvent(runId, type, payload, fence);
-              },
-              threadSummaryMode: deps.threadSummaryMode ?? 'async',
-              maxHistoryTurns: deps.maxHistoryTurns,
-              contextCompactor: deps.contextCompactor,
-              compactionModel: deps.compactionModel,
-              llmRetryPolicy: deps.llmRetryPolicy,
-            })
-          : undefined;
+      let finalizeResult: FinalizeRunThreadAndMemoryResult | undefined;
+      if (deps.threadStore || deps.memoryStore) {
+        try {
+          finalizeResult = await finalizeRunThreadAndMemory({
+            runId,
+            userPrompt: run.userPrompt,
+            status: 'completed',
+            report: outcome.report,
+            stopReason: outcome.stopReason,
+            thread,
+            threadStore: deps.threadStore,
+            memoryStore: deps.memoryStore,
+            fence,
+            emitEvent: async (type, payload) => {
+              ensureLeaseAlive(active);
+              await deps.store.appendEvent(runId, type, payload, fence);
+            },
+            threadSummaryMode: deps.threadSummaryMode ?? 'async',
+            maxHistoryTurns: deps.maxHistoryTurns,
+            contextCompactor: deps.contextCompactor,
+            compactionModel: deps.compactionModel,
+            llmRetryPolicy: deps.llmRetryPolicy,
+          });
+        } catch (err) {
+          if (isLeaseLostError(err)) {
+            throw err;
+          }
+          deps.reportError(err);
+          await finalizeFromError(deps, active, run, err, thread);
+          return;
+        }
+      }
 
       const res = await deps.store.transitionRunWithEvent({
         runId,
