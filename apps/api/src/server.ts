@@ -2,11 +2,14 @@ import http, { type IncomingMessage, type Server, type ServerResponse } from 'no
 import { z } from 'zod';
 import type { RunController } from './distributed/distributed-run-manager.js';
 import type { ClusterEventBus } from './distributed/event-bus.js';
+import type { MemoryStore } from './memory-store.js';
 import type { RunStore } from './run-store.js';
 import type { SandboxAuditStore } from './sandbox-audit.js';
 import { handleSseStream, parseAfterSeq } from './sse.js';
+import { handleThreadAndMemoryRoutes } from './thread-memory-routes.js';
+import type { ThreadStore } from './thread-store.js';
 
-const CreateRunBodySchema = z.object({
+export const CreateRunBodySchema = z.object({
   userPrompt: z.string().trim().min(1, 'userPrompt is required'),
   systemPrompt: z.string().optional(),
   budget: z
@@ -31,12 +34,14 @@ export interface CreateRunServerOptions {
   store: RunStore;
   manager: RunController;
   sandboxAuditStore?: SandboxAuditStore;
+  threadStore?: ThreadStore;
+  memoryStore?: MemoryStore;
   heartbeatMs?: number;
   eventBus?: ClusterEventBus;
   sseFallbackPollMs?: number;
 }
 
-function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
+export function sendJson(res: ServerResponse, statusCode: number, body: unknown): void {
   const payload = JSON.stringify(body);
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -45,7 +50,7 @@ function sendJson(res: ServerResponse, statusCode: number, body: unknown): void 
   res.end(payload);
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<unknown> {
+export async function readJsonBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
@@ -69,13 +74,40 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
  *   POST /approvals/:approvalId/decision -> 200 OK / 409 Conflict 人工审批决策
  */
 export function createRunServer(options: CreateRunServerOptions): Server {
-  const { store, manager, sandboxAuditStore, heartbeatMs, eventBus, sseFallbackPollMs } = options;
+  const {
+    store,
+    manager,
+    sandboxAuditStore,
+    threadStore,
+    memoryStore,
+    heartbeatMs,
+    eventBus,
+    sseFallbackPollMs,
+  } = options;
 
   return http.createServer(async (req, res) => {
     try {
       const method = req.method ?? 'GET';
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const pathname = url.pathname;
+
+      if (
+        await handleThreadAndMemoryRoutes({
+          req,
+          res,
+          method,
+          url,
+          pathname,
+          manager,
+          threadStore,
+          memoryStore,
+          sendJson,
+          readJsonBody,
+          createRunBodySchema: CreateRunBodySchema,
+        })
+      ) {
+        return;
+      }
 
       // 1. POST /runs -> 异步提交 Run，立即返回 202 Accepted
       if (method === 'POST' && pathname === '/runs') {
