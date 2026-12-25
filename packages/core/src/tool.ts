@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ToolSandboxSpec } from './sandbox.js';
 import { ensureSerializable } from './stable-json.js';
 import {
   FGADeniedError,
@@ -15,9 +16,34 @@ export function defineTool<TSchema extends z.ZodTypeAny, TOutput>(config: {
   requiresApproval?:
     | boolean
     | ((args: z.infer<TSchema>, ctx: ToolExecutionContext) => boolean | Promise<boolean>);
+  sandbox?: ToolSandboxSpec;
   execute: (args: z.infer<TSchema>, ctx: ToolExecutionContext) => Promise<TOutput> | TOutput;
 }): ToolDefinition<z.infer<TSchema>, TOutput> {
   return config;
+}
+
+/** 辅助工厂：定义必须在沙箱子进程内执行的工具（禁止进程内直接调用 execute） */
+export function defineSandboxedTool<TSchema extends z.ZodTypeAny, TOutput = unknown>(config: {
+  name: string;
+  description: string;
+  inputSchema: TSchema;
+  requiresApproval?:
+    | boolean
+    | ((args: z.infer<TSchema>, ctx: ToolExecutionContext) => boolean | Promise<boolean>);
+  sandbox: ToolSandboxSpec;
+}): ToolDefinition<z.infer<TSchema>, TOutput> {
+  return {
+    name: config.name,
+    description: config.description,
+    inputSchema: config.inputSchema,
+    ...(config.requiresApproval !== undefined ? { requiresApproval: config.requiresApproval } : {}),
+    sandbox: config.sandbox,
+    execute: () => {
+      throw new Error(
+        `Sandboxed tool "${config.name}" cannot be executed directly in-process; provide a ToolSandboxBackend`,
+      );
+    },
+  };
 }
 
 /**

@@ -39,6 +39,66 @@ export function mapLoopEvent(event: LoopProgressEvent): {
           toolName: event.toolName,
         },
       };
+    case 'tool_sandbox_started':
+      return {
+        type: 'tool.sandbox_started',
+        payload: {
+          step: event.step,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          backend: event.backend,
+          timeoutMs: event.timeoutMs,
+          maxMemoryMb: event.maxMemoryMb,
+          maxOutputBytes: event.maxOutputBytes,
+          fsMode: event.fsMode,
+          allowChildProcess: event.allowChildProcess,
+        },
+      };
+    case 'tool_sandbox_killed':
+      return {
+        type: 'tool.sandbox_killed',
+        payload: {
+          step: event.step,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          backend: event.backend,
+          reason: event.reason,
+          durationMs: event.durationMs,
+          killedProcessTree: event.killedProcessTree,
+          exitCode: event.exitCode,
+          signal: event.signal,
+        },
+      };
+    case 'tool_sandbox_violation':
+      return {
+        type: 'tool.sandbox_violation',
+        payload: {
+          step: event.step,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          backend: event.backend,
+          violation: event.violation,
+          detail: event.detail,
+          durationMs: event.durationMs,
+        },
+      };
+    case 'tool_sandbox_finished':
+      return {
+        type: 'tool.sandbox_finished',
+        payload: {
+          step: event.step,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          backend: event.backend,
+          status: event.status,
+          durationMs: event.durationMs,
+          outputBytes: event.outputBytes,
+          exitCode: event.exitCode,
+          signal: event.signal,
+          killedProcessTree: event.killedProcessTree,
+          ...(event.errorCode ? { errorCode: event.errorCode } : {}),
+        },
+      };
     case 'tool_finished':
       return {
         type: 'tool.finished',

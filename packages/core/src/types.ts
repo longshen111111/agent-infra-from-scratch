@@ -1,4 +1,10 @@
 import { z } from 'zod';
+import type {
+  SandboxExecutionStatus,
+  SandboxFsMode,
+  SandboxKillReason,
+  ToolSandboxSpec,
+} from './sandbox.js';
 
 // ==================== 1. 模型上下文（不可信数据面） ====================
 
@@ -64,6 +70,7 @@ export interface ToolDefinition<TInput = any, TOutput = unknown> {
   description: string;
   inputSchema: z.ZodType<TInput>;
   requiresApproval?: boolean | ((args: TInput, ctx: ToolExecutionContext) => boolean | Promise<boolean>);
+  sandbox?: ToolSandboxSpec;
   execute: (args: TInput, ctx: ToolExecutionContext) => Promise<TOutput> | TOutput;
 }
 
@@ -71,7 +78,11 @@ export type ToolErrorCode =
   | 'TOOL_NOT_FOUND'
   | 'INVALID_ARGUMENTS'
   | 'TOOL_EXECUTION_ERROR'
-  | 'APPROVAL_REJECTED';
+  | 'APPROVAL_REJECTED'
+  | 'TOOL_TIMEOUT'
+  | 'SANDBOX_KILLED'
+  | 'SANDBOX_POLICY_VIOLATION'
+  | 'SANDBOX_OUTPUT_LIMIT';
 
 export interface PendingToolApproval {
   approvalId?: string;
@@ -172,6 +183,54 @@ export type LoopProgressEvent =
       step: number;
       toolCallId: string;
       toolName: string;
+    }
+  | {
+      type: 'tool_sandbox_started';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      backend: string;
+      timeoutMs: number;
+      maxMemoryMb: number;
+      maxOutputBytes: number;
+      fsMode: SandboxFsMode;
+      allowChildProcess: boolean;
+    }
+  | {
+      type: 'tool_sandbox_killed';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      backend: string;
+      reason: SandboxKillReason;
+      durationMs: number;
+      killedProcessTree: boolean;
+      exitCode: number | null;
+      signal: string | null;
+    }
+  | {
+      type: 'tool_sandbox_violation';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      backend: string;
+      violation: string;
+      detail: string;
+      durationMs: number;
+    }
+  | {
+      type: 'tool_sandbox_finished';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      backend: string;
+      status: SandboxExecutionStatus;
+      durationMs: number;
+      outputBytes: number;
+      exitCode: number | null;
+      signal: string | null;
+      killedProcessTree: boolean;
+      errorCode?: ToolErrorCode;
     }
   | {
       type: 'tool_finished';
