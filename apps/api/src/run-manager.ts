@@ -721,6 +721,37 @@ export class RunManager implements RunController {
           usage: outcome.usage,
         },
       });
+      if (transitioned && !transitioned.applied && transitioned.run.status === 'cancelling') {
+        if (this.threadStore) {
+          await this.threadStore.completeTurn({
+            runId,
+            status: 'cancelled',
+            assistantSummary: buildTurnAssistantSummary({
+              status: 'cancelled',
+              stopReason: 'aborted',
+              errorMessage: 'Cancelled during completion finalization',
+            }),
+          });
+        }
+        await this.store.transitionRunWithEvent({
+          runId,
+          expectedStatuses: ['cancelling'],
+          to: 'cancelled',
+          patch: {
+            stopReason: 'aborted',
+            stepCount: outcome.stepCount,
+            usage: outcome.usage,
+            finishedAt,
+          },
+          eventType: 'run.cancelled',
+          eventPayload: {
+            status: 'cancelled',
+            stopReason: 'aborted',
+            stepCount: outcome.stepCount,
+          },
+        });
+        return;
+      }
       if (transitioned?.applied && finalized.needsAsyncRollingSummary && finalized.threadId) {
         this.threadCompactionRunner?.schedule(finalized.threadId);
       }

@@ -1,12 +1,16 @@
 import type { AddressInfo } from 'node:net';
 import type { Server } from 'node:http';
 import { afterEach, describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import {
+  CONTEXT_SUMMARY_PREFIX,
   RECALLED_MEMORIES_HEADER,
+  type ContextPolicy,
   type LanguageModel,
   type Message,
   type ModelResponse,
   type TokenUsage,
+  type ToolDefinition,
 } from '@agent-infra/core';
 import { InMemoryMemoryStore } from './memory-store.js';
 import { RunManager } from './run-manager.js';
@@ -102,6 +106,8 @@ async function jsonRequest<T>(
 
 async function startTestServer(options: {
   createModel: (input: { userPrompt: string }) => LanguageModel;
+  createTools?: () => ToolDefinition[];
+  contextPolicy?: ContextPolicy;
   compactionModel?: LanguageModel;
   threadSummaryMode?: 'async' | 'sync';
   maxHistoryTurns?: number;
@@ -115,7 +121,8 @@ async function startTestServer(options: {
     threadStore,
     memoryStore,
     createModel: options.createModel,
-    createTools: () => [],
+    createTools: options.createTools ?? (() => []),
+    contextPolicy: options.contextPolicy,
     compactionModel: options.compactionModel,
     threadSummaryMode: options.threadSummaryMode ?? 'async',
     maxHistoryTurns: options.maxHistoryTurns ?? 6,
@@ -555,5 +562,361 @@ describe('Module 7 AC-4: single-node RunManager + Thread + Memory + HTTP/SSE', (
       '/memories?resourceId=svc-guard',
     );
     expect(listedAfter.body.memories).toHaveLength(0);
+  });
+
+  it('clears deferredRuns on queued cancel and releases activeRunId', async () => {
+    let modelCalls = 0;
+    const { server, manager, runStore, threadStore } = await startTestServer({
+      createModel: () => ({
+        async generate() {
+          modelCalls += 1;
+          return reportResponse('should never run');
+        },
+      }),
+    });
+    cleanups.push(() => closeServer(server, manager));
+
+    const thread = await threadStore.createThread({ resourceId: 'svc-defer' });
+    const bound = await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: 'deferred prompt',
+      createRun: () => manager.createRun({ userPrompt: 'deferred prompt' }, { deferStart: true }),
+    });
+    expect(bound.kind).toBe('bound');
+    const runId = bound.run!.runId;
+
+    const cancelled = await manager.cancelRun(runId);
+    expect(cancelled?.changed).toBe(true);
+    expect(cancelled?.run.status).toBe('cancelled');
+    expect((await threadStore.getThread(thread.threadId))?.activeRunId).toBeUndefined();
+    expect((await threadStore.listTurns(thread.threadId))[0]?.status).toBe('cancelled');
+
+    manager.startDeferredRun(runId);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await manager.waitForRun(runId);
+
+    expect(modelCalls).toBe(0);
+    expect((await runStore.getRun(runId))?.status).toBe('cancelled');
+  });
+
+  it('releases activeRunId when cancelling waiting_approval runs and recovering cancelling runs', async () => {
+    const approvalTool: ToolDefinition = {
+      name: 'restart_service',
+      description: 'Restart a service',
+      inputSchema: z.object({ service: z.string() }),
+      requiresApproval: true,
+      execute: () => ({ ok: true }),
+    };
+
+    const { server, manager, runStore, threadStore, baseUrl } = await startTestServer({
+      createModel: () => ({
+        async generate() {
+          return {
+            text: '',
+            toolCalls: [{ id: 'tc_apr', name: 'restart_service', arguments: { service: 'api' } }],
+            finishReason: 'tool_calls',
+            usage: makeUsage(20),
+          };
+        },
+      }),
+      createTools: () => [approvalTool],
+    });
+    cleanups.push(() => closeServer(server, manager));
+
+    const thread1 = await threadStore.createThread({ resourceId: 'svc-cancel' });
+    const submit1 = await jsonRequest<{ runId: string }>(
+      baseUrl,
+      'POST',
+      `/threads/${thread1.threadId}/runs`,
+      { userPrompt: 'needs approval' },
+    );
+    await manager.waitForRun(submit1.body.runId);
+    expect((await runStore.getRun(submit1.body.runId))?.status).toBe('waiting_approval');
+    expect((await threadStore.getThread(thread1.threadId))?.activeRunId).toBe(submit1.body.runId);
+
+    const cancelRes = await jsonRequest<{ status: string }>(
+      baseUrl,
+      'POST',
+      `/runs/${submit1.body.runId}/cancel`,
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.status).toBe('cancelled');
+    expect((await threadStore.getThread(thread1.threadId))?.activeRunId).toBeUndefined();
+    expect((await threadStore.listTurns(thread1.threadId))[0]?.status).toBe('cancelled');
+
+    const thread2 = await threadStore.createThread({ resourceId: 'svc-recover' });
+    const bound2 = await threadStore.reserveAndCreateRun({
+      threadId: thread2.threadId,
+      userPrompt: 'crashed while cancelling',
+      createRun: () =>
+        manager.createRun({ userPrompt: 'crashed while cancelling' }, { deferStart: true }),
+    });
+    const run2Id = bound2.run!.runId;
+    await runStore.transitionRunWithEvent({
+      runId: run2Id,
+      expectedStatuses: ['queued'],
+      to: 'running',
+      eventType: 'run.started',
+    });
+    await runStore.transitionRunWithEvent({
+      runId: run2Id,
+      expectedStatuses: ['running'],
+      to: 'cancelling',
+      eventType: 'run.cancelling',
+    });
+
+    const recovered = await manager.recoverIncompleteRuns();
+    expect(recovered).toContain(run2Id);
+    expect((await runStore.getRun(run2Id))?.status).toBe('cancelled');
+    expect((await threadStore.getThread(thread2.threadId))?.activeRunId).toBeUndefined();
+    expect((await threadStore.listTurns(thread2.threadId))[0]?.status).toBe('cancelled');
+  });
+
+  it('persists compaction state via contextPolicy/onCompaction and recovers without re-recalling memories', async () => {
+    const seenMessages: Message[][] = [];
+    const compactionCalls: number[] = [];
+
+    const { server, manager, runStore, threadStore, memoryStore } = await startTestServer({
+      createModel: () => ({
+        async generate({ messages }) {
+          seenMessages.push(messages.map(m => ({ ...m })));
+          return reportResponse('compacted run finished');
+        },
+      }),
+      contextPolicy: {
+        maxContextTokens: 120,
+        compactionMode: 'sync',
+        preserveRecentGroups: 1,
+        maxSummaryChars: 300,
+      },
+      compactionModel: {
+        async generate() {
+          compactionCalls.push(1);
+          return { text: 'Persisted run summary', finishReason: 'stop', usage: makeUsage(25) };
+        },
+      },
+    });
+    cleanups.push(() => closeServer(server, manager));
+
+    const thread = await threadStore.createThread({ resourceId: 'svc-compact' });
+    await memoryStore.upsertMemory({
+      resourceId: 'svc-compact',
+      kind: 'semantic',
+      content: 'Old postgres incident note',
+      importance: 0.9,
+    });
+
+    // Turn 1 builds oversized prior history by completing a run
+    const r1 = await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: `old postgres prompt ${'p'.repeat(240)}`,
+      createRun: () =>
+        manager.createRun(
+          { userPrompt: `old postgres prompt ${'p'.repeat(240)}` },
+          { deferStart: true },
+        ),
+    });
+    await threadStore.completeTurn({
+      runId: r1.run!.runId,
+      status: 'completed',
+      assistantSummary: `old summary ${'s'.repeat(240)}`,
+    });
+    await runStore.transitionRunWithEvent({
+      runId: r1.run!.runId,
+      expectedStatuses: ['queued'],
+      to: 'running',
+      eventType: 'run.started',
+    });
+    await runStore.transitionRunWithEvent({
+      runId: r1.run!.runId,
+      expectedStatuses: ['running'],
+      to: 'completed',
+      eventType: 'run.completed',
+    });
+
+    // Turn 2 compacts synchronously and persists run_compactions
+    const r2 = await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: 'check postgres compaction',
+      createRun: () =>
+        manager.createRun({ userPrompt: 'check postgres compaction' }, { deferStart: true }),
+    });
+    const run2Id = r2.run!.runId;
+    manager.startDeferredRun(run2Id);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await manager.waitForRun(run2Id);
+
+    const savedCompaction = await threadStore.getRunCompaction(run2Id);
+    expect(savedCompaction).toBeDefined();
+    expect(savedCompaction!.summary).toBe('Persisted run summary');
+    expect(compactionCalls).toHaveLength(1);
+    expect(seenMessages[0]![1]?.content).toContain(`${CONTEXT_SUMMARY_PREFIX}Persisted run summary`);
+
+    // Recovery run with persisted checkpoint + run_compactions must not re-recall memories
+    const r3 = await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: 'resume postgres incident',
+      createRun: () =>
+        manager.createRun({ userPrompt: 'resume postgres incident' }, { deferStart: true }),
+    });
+    const run3Id = r3.run!.runId;
+    await runStore.transitionRunWithEvent({
+      runId: run3Id,
+      expectedStatuses: ['queued'],
+      to: 'running',
+      eventType: 'run.started',
+    });
+    await runStore.commitStepCheckpoint({
+      runId: run3Id,
+      step: 1,
+      newMessages: [
+        { msgSeq: 1, message: { role: 'system', content: 'ORIG_SYS' } },
+        { msgSeq: 2, message: { role: 'user', content: 'Old dropped message' } },
+        { msgSeq: 3, message: { role: 'user', content: 'Current step question' } },
+      ],
+      checkpoint: {
+        step: 1,
+        lastMsgSeq: 3,
+        usage: makeUsage(10),
+        observedLogLines: [],
+        callSignatureCounts: {},
+      },
+    });
+    await threadStore.saveRunCompaction(run3Id, {
+      compactedThroughMsgIndex: 2,
+      summary: 'Recovered watermark summary',
+    });
+    await memoryStore.upsertMemory({
+      resourceId: 'svc-compact',
+      kind: 'semantic',
+      content: 'Brand new memory after crash',
+      importance: 1,
+    });
+
+    await manager.resumeRunAndWait(run3Id);
+    const r3Events = await runStore.listEventsAfter(run3Id, 0);
+    expect(r3Events.some(e => e.type === 'memory.recalled')).toBe(false);
+    expect(r3Events.some(e => e.type === 'context.assembled')).toBe(false);
+    expect(compactionCalls).toHaveLength(1);
+    const resumedPrompt = seenMessages[1]!;
+    expect(resumedPrompt[0]).toEqual({ role: 'system', content: 'ORIG_SYS' });
+    expect(resumedPrompt[1]).toEqual({
+      role: 'system',
+      content: `${CONTEXT_SUMMARY_PREFIX}Recovered watermark summary`,
+    });
+    expect(resumedPrompt.some(m => m.content?.includes('Brand new memory'))).toBe(false);
+  });
+
+  it('aborts and drains in-flight async rolling summary when manager.close() is called', async () => {
+    const started = createDeferred<void>();
+    let aborted = false;
+
+    const { server, manager, threadStore, baseUrl } = await startTestServer({
+      createModel: () => ({
+        async generate() {
+          return reportResponse('done');
+        },
+      }),
+      compactionModel: {
+        generate({ abortSignal }) {
+          started.resolve();
+          return new Promise<ModelResponse>((_, reject) => {
+            abortSignal?.addEventListener('abort', () => {
+              aborted = true;
+              const err = new Error('aborted on close');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        },
+      },
+      threadSummaryMode: 'async',
+      maxHistoryTurns: 1,
+    });
+
+    const thread = await threadStore.createThread({ resourceId: 'svc-close' });
+    const r1 = await jsonRequest<{ runId: string }>(
+      baseUrl,
+      'POST',
+      `/threads/${thread.threadId}/runs`,
+      { userPrompt: 'turn 1' },
+    );
+    await readSseEvents(`${baseUrl}/runs/${r1.body.runId}/events`);
+
+    const r2 = await jsonRequest<{ runId: string }>(
+      baseUrl,
+      'POST',
+      `/threads/${thread.threadId}/runs`,
+      { userPrompt: 'turn 2' },
+    );
+    await readSseEvents(`${baseUrl}/runs/${r2.body.runId}/events`);
+    await started.promise;
+
+    await manager.close();
+    expect(aborted).toBe(true);
+    expect((await threadStore.getThread(thread.threadId))?.summaryText).toBeUndefined();
+
+    await new Promise<void>((resolve, reject) => {
+      server.close(err => (err ? reject(err) : resolve()));
+    });
+  });
+
+  it('backfills thread_turn and converges run to cancelled when cancelRun races during sync rolling summary', async () => {
+    const summaryStarted = createDeferred<void>();
+    const summaryRelease = createDeferred<ModelResponse>();
+
+    const { server, manager, runStore, threadStore, baseUrl } = await startTestServer({
+      createModel: () => ({
+        async generate() {
+          return reportResponse('model completed before cancel');
+        },
+      }),
+      compactionModel: {
+        generate() {
+          summaryStarted.resolve();
+          return summaryRelease.promise;
+        },
+      },
+      threadSummaryMode: 'sync',
+      maxHistoryTurns: 1,
+    });
+    cleanups.push(() => closeServer(server, manager));
+
+    const thread = await threadStore.createThread({ resourceId: 'svc-race' });
+    const r1 = await jsonRequest<{ runId: string }>(
+      baseUrl,
+      'POST',
+      `/threads/${thread.threadId}/runs`,
+      { userPrompt: 'turn 1' },
+    );
+    await readSseEvents(`${baseUrl}/runs/${r1.body.runId}/events`);
+
+    const r2 = await jsonRequest<{ runId: string }>(
+      baseUrl,
+      'POST',
+      `/threads/${thread.threadId}/runs`,
+      { userPrompt: 'turn 2' },
+    );
+    await summaryStarted.promise;
+
+    const cancelRes = await jsonRequest<{ status: string }>(
+      baseUrl,
+      'POST',
+      `/runs/${r2.body.runId}/cancel`,
+    );
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.status).toBe('cancelling');
+
+    summaryRelease.resolve({
+      text: 'Late sync summary',
+      finishReason: 'stop',
+      usage: makeUsage(20),
+    });
+    await manager.waitForRun(r2.body.runId);
+
+    expect((await runStore.getRun(r2.body.runId))?.status).toBe('cancelled');
+    const turns = await threadStore.listTurns(thread.threadId);
+    expect(turns.find(t => t.runId === r2.body.runId)?.status).toBe('cancelled');
+    expect((await threadStore.getThread(thread.threadId))?.activeRunId).toBeUndefined();
   });
 });
