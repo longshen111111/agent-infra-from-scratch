@@ -87,7 +87,7 @@
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/thread-memory-distributed.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 在 `runs` 迁入终态**之前**完成带 `fence` 的 `saveRunCompaction` / `upsertMemory` + `memory.stored` 事件 / `completeTurn`（`completed` 路径先核对非 `cancelling`、先写记忆与事件再 `completeTurn` 再迁终态；若 `transitionRunWithEvent` 遭遇并发 `cancelling` 则在 `transitionToCancelled` 前用活跃 `fence` 回补 `completeTurn(cancelled, fence)`；覆盖 `completed`/`failed`/`cancelled` 含 `finalizeCancelledBeforeLoop` 与 `finalizeFromError` 全部非 `lease_lost`/非 `shutdown` 路径），终态后派发异步滚动摘要且 `WorkerRuntime.stop()` 排空取消后台任务；真实 PG 16 + 双无状态 API + 多 Worker 验收覆盖跨节点查询/SSE/搜索、跨 API 并发提交同 Thread 严格 1 `202` + 1 `409`、失租僵尸 Worker-1 零脏写 `thread_turns`/`memory_items`、Worker-2 接管精确沉淀 1 条 `mem:${runId}:report`，以及真实子进程 `SIGKILL` + Reaper 收敛后 Thread 自动自愈接受新一轮 Run（含归档自愈）。
 
-- [>] **T8** `main.ts` 三模式贯通 Thread / Memory 装配、导出汇总与全量门禁验收（AC-6）（`dev-3`）
+- [x] **T8** `main.ts` 三模式贯通 Thread / Memory 装配、导出汇总与全量门禁验收（AC-6）（`dev-3`，`dddd2ef`）
   - 依赖：T6, T7
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/thread-memory-main.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `startRuntime` 在 `single`（内存模式将 `InMemoryRunStore` 注入 `InMemoryThreadStore`；PG 模式装配 `PgThreadStore`/`PgMemoryStore`）、`api`、`worker` 三模式下完整装配 `DeterministicHashEmbeddingProvider`、`ThreadStore`、`MemoryStore`、`createDemoCompactionModel()`、启动日志输出 §3.5 新增 9 行路由且 `close()` 先排空后台摘要与停机再释放数据库连接；`apps/api/src/index.ts` 导出新增模块；模块 1–6 既有 132 项与模块 7 全量测试全绿，全部手写源码文件 `<= 1000` 行，smoke run 通过。
