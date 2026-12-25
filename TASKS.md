@@ -63,7 +63,7 @@
   - 预计改动文件：`apps/api/src/loop-events.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/run-manager.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0；抽取共用 `mapLoopEvent` 到 `loop-events.ts` 并拆分单任务执行与收敛逻辑到 `worker-executor.ts`，既有全部测试零回归，且所有改动文件均 ≤ 1000 行。
 
-- [>] **T7** 实现单机 `RunManager` / `DistributedRunManager` 审批流与 HTTP 审批 API（AC-2）（`dev-3`）
+- [x] **T7** 实现单机 `RunManager` / `DistributedRunManager` 审批流与 HTTP 审批 API（AC-2）（`dev-3`，`6c5cbc9`）
   - 依赖：T1, T4, T6
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/server.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；贯通 `POST /runs` 可选 `approvalTimeoutMs`、`GET /runs/:id` 返回 `pendingApprovalId`、`GET /runs/:id/approvals`、`GET /approvals/:approvalId`、`POST /approvals/:approvalId/decision` 与 `waiting_approval` 直接取消；完整通过 AC-2（单机 HTTP/SSE 闭环、并发 `approved`/`rejected` 严格 1 个 200 与 1 个 409、相同 `idempotencyKey` 幂等返回 `changed: false, alreadyDecided: true`、400/404 边界与挂起期取消）。
