@@ -528,14 +528,15 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
               if (terminationReason !== null) return;
               const resultMsg = rawMsg as ChildResultMessage;
               ipcResult = resultMsg;
+              const serializedMsg = JSON.stringify(ensureSerializable(resultMsg));
+              ipcPayloadBytes = Buffer.byteLength(serializedMsg, 'utf8');
+              if (streamOutputBytes + ipcPayloadBytes > policy.maxOutputBytes) {
+                triggerKill('output_limit');
+                return;
+              }
               if (resultMsg.ok) {
                 const safeData = ensureSerializable(resultMsg.data);
                 sanitizedSuccessData = safeData === undefined ? null : safeData;
-                ipcPayloadBytes = Buffer.byteLength(JSON.stringify(sanitizedSuccessData), 'utf8');
-                if (streamOutputBytes + ipcPayloadBytes > policy.maxOutputBytes) {
-                  triggerKill('output_limit');
-                  return;
-                }
               }
               if (child.connected) {
                 child.send({ type: 'shutdown' }, () => {
@@ -606,7 +607,10 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
         const pidField = child.pid !== undefined ? { pid: child.pid } : {};
         const outputBytes = streamOutputBytes + ipcPayloadBytes;
 
-        if (terminationReason === 'output_limit') {
+        if (
+          terminationReason === 'output_limit' ||
+          (terminationReason === null && outputBytes > policy.maxOutputBytes)
+        ) {
           return {
             outcome: {
               status: 'error',
@@ -623,7 +627,7 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
               ...pidField,
               exitCode,
               signal: exitSignal,
-              killedProcessTree: true,
+              killedProcessTree,
               killReason: 'output_limit',
               outputBytes,
               policy,
@@ -718,31 +722,6 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
           }
 
           if (resultMsg.ok) {
-            if (outputBytes > policy.maxOutputBytes) {
-              return {
-                outcome: {
-                  status: 'error',
-                  code: 'SANDBOX_OUTPUT_LIMIT',
-                  retryable: false,
-                  message: `Tool "${request.toolName}" exceeded sandbox output limit (${policy.maxOutputBytes} bytes) and was killed`,
-                },
-                telemetry: {
-                  backend: this.name,
-                  status: 'output_limit',
-                  startedAt,
-                  finishedAt,
-                  durationMs,
-                  ...pidField,
-                  exitCode,
-                  signal: exitSignal,
-                  killedProcessTree,
-                  killReason: 'output_limit',
-                  outputBytes,
-                  policy,
-                  errorCode: 'SANDBOX_OUTPUT_LIMIT',
-                },
-              };
-            }
             const observedLogLines = normalizeObservedLogLines(resultMsg.observedLogLines);
 
             return {

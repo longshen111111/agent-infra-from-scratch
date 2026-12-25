@@ -625,6 +625,64 @@ describe('Module 6 Core (T2b): --permission, Env Stripping, Path/Symlink Escape,
     expect(ipcOversizeRes.telemetry.pid).toBeDefined();
     await waitForProcessExit(ipcOversizeRes.telemetry.pid!);
 
+    const oversizedErrorRes = await backend.execute(
+      makeRequest({
+        toolName: 'oversized_error_tool',
+        spec: {
+          policy: { timeoutMs: 5000, maxOutputBytes: 512 },
+          entrypoint: {
+            kind: 'script',
+            code: 'throw new Error("A".repeat(50_000));',
+          },
+        },
+      }),
+    );
+    expect(oversizedErrorRes.outcome).toEqual({
+      status: 'error',
+      code: 'SANDBOX_OUTPUT_LIMIT',
+      retryable: false,
+      message: 'Tool "oversized_error_tool" exceeded sandbox output limit (512 bytes) and was killed',
+    });
+    expect(oversizedErrorRes.telemetry.status).toBe('output_limit');
+    expect(oversizedErrorRes.telemetry.killReason).toBe('output_limit');
+    expect(oversizedErrorRes.telemetry.errorCode).toBe('SANDBOX_OUTPUT_LIMIT');
+    expect(oversizedErrorRes.telemetry.outputBytes).toBeGreaterThan(50_000);
+    if (oversizedErrorRes.telemetry.pid !== undefined) {
+      await waitForProcessExit(oversizedErrorRes.telemetry.pid);
+    }
+
+    const oversizedLogLinesRes = await backend.execute(
+      makeRequest({
+        toolName: 'oversized_log_lines_tool',
+        spec: {
+          policy: { timeoutMs: 5000, maxOutputBytes: 512 },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              const lines = [];
+              for (let i = 1; i <= 5000; i += 1) lines.push(i);
+              ctx.sandbox.recordObservedLogLines(lines);
+              return null;
+            `,
+          },
+        },
+      }),
+    );
+    expect(oversizedLogLinesRes.outcome).toEqual({
+      status: 'error',
+      code: 'SANDBOX_OUTPUT_LIMIT',
+      retryable: false,
+      message: 'Tool "oversized_log_lines_tool" exceeded sandbox output limit (512 bytes) and was killed',
+    });
+    expect(oversizedLogLinesRes.observedLogLines).toBeUndefined();
+    expect(oversizedLogLinesRes.telemetry.status).toBe('output_limit');
+    expect(oversizedLogLinesRes.telemetry.killReason).toBe('output_limit');
+    expect(oversizedLogLinesRes.telemetry.errorCode).toBe('SANDBOX_OUTPUT_LIMIT');
+    expect(oversizedLogLinesRes.telemetry.outputBytes).toBeGreaterThan(512);
+    if (oversizedLogLinesRes.telemetry.pid !== undefined) {
+      await waitForProcessExit(oversizedLogLinesRes.telemetry.pid);
+    }
+
     const crashRes = await backend.execute(
       makeRequest({
         toolName: 'crash_cleanup_tool',
