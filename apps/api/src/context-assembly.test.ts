@@ -11,8 +11,10 @@ import {
   buildTurnAssistantSummary,
   completeThreadTurnWithOptionalSyncSummary,
   computePendingRollingSummarySlice,
+  finalizeRunThreadAndMemory,
   persistCompletedRunMemory,
 } from './context-assembly.js';
+import { LeaseLostError, type RunFence } from './distributed/fencing.js';
 import { InMemoryMemoryStore } from './memory-store.js';
 import type { RunEventType, RunRecord } from './run-store.js';
 import { InMemoryThreadStore } from './thread-store.js';
@@ -443,5 +445,117 @@ describe('context-assembly', () => {
         maxHistoryTurns: 10,
       }),
     ).toBeUndefined();
+  });
+
+  it('finalizes completed run strictly as upsertMemory + memory.stored -> completeTurn, forwards fence, and aborts before completeTurn on error', async () => {
+    const threadStore = new InMemoryThreadStore();
+    const memoryStore = new InMemoryMemoryStore();
+    const thread = await threadStore.createThread({ resourceId: 'res_fin' });
+    await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: 'diagnose gateway 502',
+      createRun: async () => makeRun('run_fin_ok', 'diagnose gateway 502'),
+    });
+
+    const fence: RunFence = { runId: 'run_fin_ok', ownerId: 'worker-1', fencingToken: 7 };
+    const callOrder: string[] = [];
+    const upsertSpy = vi.spyOn(memoryStore, 'upsertMemory').mockImplementationOnce(
+      async (input, passedFence) => {
+        callOrder.push(`upsertMemory:${passedFence?.ownerId}:${passedFence?.fencingToken}`);
+        expect(passedFence).toEqual(fence);
+        expect(input.idempotencyKey).toBe('mem:run_fin_ok:report');
+        return {
+          record: {
+            memoryId: 'mem_fin_1',
+            resourceId: input.resourceId,
+            threadId: input.threadId,
+            sourceRunId: input.sourceRunId,
+            kind: input.kind,
+            content: input.content,
+            embeddingDim: 64,
+            importance: input.importance ?? 0.7,
+            idempotencyKey: input.idempotencyKey,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          deduplicated: false,
+        };
+      },
+    );
+    const completeSpy = vi.spyOn(threadStore, 'completeTurn').mockImplementationOnce(
+      async (input, passedFence) => {
+        callOrder.push(`completeTurn:${passedFence?.ownerId}:${passedFence?.fencingToken}`);
+        expect(passedFence).toEqual(fence);
+        expect(input.status).toBe('completed');
+        return undefined;
+      },
+    );
+
+    const finalized = await finalizeRunThreadAndMemory({
+      runId: 'run_fin_ok',
+      userPrompt: 'diagnose gateway 502',
+      status: 'completed',
+      report: makeReport('upstream reset', [9]),
+      thread,
+      threadStore,
+      memoryStore,
+      fence,
+      emitEvent: async type => {
+        callOrder.push(`event:${type}`);
+      },
+    });
+    expect(finalized.storedMemory?.record.memoryId).toBe('mem_fin_1');
+    expect(upsertSpy).toHaveBeenCalledTimes(1);
+    expect(completeSpy).toHaveBeenCalledTimes(1);
+    expect(callOrder).toEqual([
+      'upsertMemory:worker-1:7',
+      'event:memory.stored',
+      'completeTurn:worker-1:7',
+    ]);
+
+    // When upsertMemory throws LeaseLostError, completeTurn must never be invoked
+    await threadStore.reserveAndCreateRun({
+      threadId: thread.threadId,
+      userPrompt: 'stale run',
+      createRun: async () => makeRun('run_fin_err', 'stale run'),
+    });
+    const staleFence: RunFence = { runId: 'run_fin_err', ownerId: 'worker-old', fencingToken: 1 };
+    vi.spyOn(memoryStore, 'upsertMemory').mockRejectedValueOnce(
+      new LeaseLostError(staleFence, 'stale token'),
+    );
+    const completeErrSpy = vi.spyOn(threadStore, 'completeTurn');
+    completeErrSpy.mockClear();
+
+    await expect(
+      finalizeRunThreadAndMemory({
+        runId: 'run_fin_err',
+        userPrompt: 'stale run',
+        status: 'completed',
+        report: makeReport('should fail', [1]),
+        thread,
+        threadStore,
+        memoryStore,
+        fence: staleFence,
+      }),
+    ).rejects.toBeInstanceOf(LeaseLostError);
+    expect(completeErrSpy).not.toHaveBeenCalled();
+
+    // Failed/cancelled runs skip episodic memory write and still forward fence to completeTurn
+    const upsertFailSpy = vi.spyOn(memoryStore, 'upsertMemory');
+    upsertFailSpy.mockClear();
+    const failFence: RunFence = { runId: 'run_fin_err', ownerId: 'worker-2', fencingToken: 2 };
+    await finalizeRunThreadAndMemory({
+      runId: 'run_fin_err',
+      userPrompt: 'stale run',
+      status: 'failed',
+      errorMessage: 'boom',
+      thread,
+      threadStore,
+      memoryStore,
+      fence: failFence,
+    });
+    expect(upsertFailSpy).not.toHaveBeenCalled();
+    expect(completeErrSpy).toHaveBeenCalledTimes(1);
+    expect(completeErrSpy.mock.calls[0]?.[1]).toEqual(failFence);
   });
 });

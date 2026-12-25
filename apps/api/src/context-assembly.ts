@@ -94,6 +94,31 @@ export interface CompleteThreadTurnResult {
   needsAsyncRollingSummary: boolean;
 }
 
+export interface FinalizeRunThreadAndMemoryParams {
+  runId: string;
+  userPrompt: string;
+  status: 'completed' | 'failed' | 'cancelled';
+  report?: DiagnosticReport;
+  stopReason?: string;
+  errorMessage?: string;
+  assistantSummary?: string;
+  thread?: ThreadRecord;
+  threadStore?: ThreadStore;
+  memoryStore?: MemoryStore;
+  fence?: RunFence;
+  emitEvent?: ContextEventEmitter;
+  threadSummaryMode?: ThreadSummaryMode;
+  maxHistoryTurns?: number;
+  maxSummaryChars?: number;
+  contextCompactor?: ContextCompactor;
+  compactionModel?: LanguageModel;
+  llmRetryPolicy?: Partial<RetryPolicy>;
+}
+
+export interface FinalizeRunThreadAndMemoryResult extends CompleteThreadTurnResult {
+  storedMemory?: UpsertMemoryResult;
+}
+
 export interface AsyncThreadCompactionRunnerOptions {
   threadStore: ThreadStore;
   contextCompactor?: ContextCompactor;
@@ -472,6 +497,63 @@ export async function completeThreadTurnWithOptionalSyncSummary(
     threadId: threadCtx.thread.threadId,
     needsAsyncRollingSummary: slice !== undefined,
   };
+}
+
+/** 统一终态沉淀入口：completed 路径严格先写 episodic 记忆并发射 memory.stored，再回写轮次。 */
+export async function finalizeRunThreadAndMemory(
+  params: FinalizeRunThreadAndMemoryParams,
+): Promise<FinalizeRunThreadAndMemoryResult> {
+  const assistantSummary =
+    params.assistantSummary ??
+    buildTurnAssistantSummary({
+      status: params.status,
+      report: params.report,
+      stopReason: params.stopReason,
+      errorMessage: params.errorMessage,
+    });
+
+  let storedMemory: UpsertMemoryResult | undefined;
+  if (params.status === 'completed' && params.report && params.memoryStore) {
+    const thread =
+      params.thread ??
+      (params.threadStore
+        ? (await params.threadStore.getThreadContextByRunId(params.runId))?.thread
+        : undefined);
+    if (thread) {
+      storedMemory = await persistCompletedRunMemory({
+        runId: params.runId,
+        userPrompt: params.userPrompt,
+        report: params.report,
+        thread,
+        memoryStore: params.memoryStore,
+        fence: params.fence,
+        emitEvent: params.emitEvent,
+      });
+    }
+  }
+
+  const turnResult = await completeThreadTurnWithOptionalSyncSummary({
+    runId: params.runId,
+    status: params.status,
+    assistantSummary,
+    report: params.report,
+    threadStore: params.threadStore,
+    fence: params.fence,
+    threadSummaryMode: params.threadSummaryMode,
+    maxHistoryTurns: params.maxHistoryTurns,
+    maxSummaryChars: params.maxSummaryChars,
+    contextCompactor: params.contextCompactor,
+    compactionModel: params.compactionModel,
+    llmRetryPolicy: params.llmRetryPolicy,
+  });
+
+  const result: FinalizeRunThreadAndMemoryResult = {
+    ...turnResult,
+  };
+  if (storedMemory !== undefined) {
+    result.storedMemory = storedMemory;
+  }
+  return result;
 }
 
 /** 跨 Run 后台异步 Thread 滚动摘要协调器（按 threadId Single-Flight 去重与停机排空）。 */
