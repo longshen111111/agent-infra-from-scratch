@@ -1,4 +1,12 @@
 import crypto from 'node:crypto';
+import {
+  AsyncCompactionCoordinator,
+  LlmContextCompactor,
+  buildSystemPromptWithContext,
+  type ContextCompactor,
+  type ContextPolicy,
+} from './context-manager.js';
+import type { RecalledMemory } from './memory.js';
 import { isAbortError, withRetry, type RetryPolicy } from './retry.js';
 import type { SandboxExecutionAuditInput, ToolSandboxBackend } from './sandbox.js';
 import { stableStringify } from './stable-json.js';
@@ -8,6 +16,7 @@ import {
   FGADeniedError,
   type ApprovalResolution,
   type BudgetConfig,
+  type CompactionState,
   type DiagnosticReport,
   type ExecuteToolOutcome,
   type LanguageModel,
@@ -45,6 +54,15 @@ export interface RunAgentLoopParams {
   sandboxBackend?: ToolSandboxBackend;
   /** 模块 6：沙箱执行完成后的审计持久化钩子 */
   onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void> | void;
+  threadId?: string;
+  priorMessages?: readonly Message[];
+  threadSummary?: string;
+  recalledMemories?: readonly RecalledMemory[];
+  contextPolicy?: ContextPolicy;
+  compactionModel?: LanguageModel;
+  contextCompactor?: ContextCompactor;
+  initialCompactionState?: CompactionState;
+  onCompaction?: (state: CompactionState, step: number) => Promise<void> | void;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -215,6 +233,14 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     onCheckpoint,
     sandboxBackend,
     onSandboxExecution,
+    priorMessages,
+    threadSummary,
+    recalledMemories,
+    contextPolicy,
+    compactionModel,
+    contextCompactor,
+    initialCompactionState,
+    onCompaction,
   } = params;
   const runId = params.runId ?? crypto.randomUUID();
 
@@ -240,9 +266,31 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
   const messages: Message[] = initialState
     ? initialState.messages.map(m => ({ ...m }))
     : [
-        { role: 'system', content: params.systemPrompt ?? DEFAULT_SYSTEM_PROMPT },
+        {
+          role: 'system',
+          content: buildSystemPromptWithContext({
+            baseSystemPrompt: params.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
+            threadSummary,
+            recalledMemories,
+          }),
+        },
+        ...(priorMessages ?? []).map(m => ({ ...m })),
         { role: 'user', content: userPrompt },
       ];
+
+  const compactionCoordinator = contextPolicy
+    ? new AsyncCompactionCoordinator({
+        policy: contextPolicy,
+        compactor:
+          contextCompactor ??
+          new LlmContextCompactor({
+            model: compactionModel ?? model,
+            retryPolicy: llmRetryPolicy,
+          }),
+        initialState: initialCompactionState,
+        onEvent,
+      })
+    : undefined;
 
   // 已提交至 run_messages 表的消息数（用于每次 Checkpoint 只写 O(1) 增量，避免 O(N^2) 写放大）
   let committedMessageCount = initialState ? initialState.messages.length : 0;
@@ -618,138 +666,203 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     return null;
   };
 
-  if (initialState?.pendingApproval) {
-    const { pendingApproval, approvalResolution } = initialState;
-    if (!approvalResolution) {
-      throw new Error(
-        `Cannot resume pending approval for tool call "${pendingApproval.toolCall.id}": missing approvalResolution`,
-      );
-    }
-    if (approvalResolution.toolCallId !== pendingApproval.toolCall.id) {
-      throw new Error(
-        `Approval resolution toolCallId mismatch: expected "${pendingApproval.toolCall.id}", got "${approvalResolution.toolCallId}"`,
-      );
-    }
-    if (pendingApproval.approvalId && approvalResolution.approvalId !== pendingApproval.approvalId) {
-      throw new Error(
-        `Approval resolution approvalId mismatch: expected "${pendingApproval.approvalId}", got "${approvalResolution.approvalId}"`,
-      );
-    }
-    const resumedOutcome = await processToolCalls(
-      [pendingApproval.toolCall, ...pendingApproval.remainingToolCalls],
-      approvalResolution,
-    );
-    if (resumedOutcome) {
-      return resumedOutcome;
-    }
-  }
-
-  while (true) {
-    // 取消前置检查
-    if (abortSignal?.aborted) {
-      return buildStoppedOutcome(state, 'aborted', 'Run aborted before next LLM step');
-    }
-
-    // 【护栏 1：步数前置检查】
-    if (state.stepCount >= budget.maxSteps) {
-      return buildStoppedOutcome(
-        state,
-        'max_steps',
-        `Reached maxSteps limit (${budget.maxSteps}) without valid final diagnostic report`,
-      );
-    }
-
-    // 执行单轮 LLM 推理（支持可中断有界退避重试）
-    state.stepCount += 1;
-    await onEvent?.({ type: 'step_started', step: state.stepCount });
-
-    let response;
-    try {
-      const effectivePolicy: Partial<RetryPolicy> = llmRetryPolicy
-        ? llmRetryPolicy
-        : { maxAttempts: 1 };
-      response = await withRetry(
-        () =>
-          model.generate({
-            messages,
-            tools: toolDescriptors,
-            abortSignal,
-          }),
-        {
-          policy: effectivePolicy,
-          isWriteOperation: false,
-          abortSignal,
-          onRetry: async info => {
-            await onEvent?.({
-              type: 'retry_scheduled',
-              step: state.stepCount,
-              target: 'llm',
-              attempt: info.attempt,
-              maxAttempts: info.maxAttempts,
-              delayMs: info.delayMs,
-              reason: info.error instanceof Error ? info.error.message : String(info.error),
-            });
-          },
-        },
-      );
-    } catch (err) {
-      if (abortSignal?.aborted || isAbortError(err)) {
-        return buildStoppedOutcome(state, 'aborted', 'Run aborted during LLM generation or retry wait');
+  try {
+    if (initialState?.pendingApproval) {
+      const { pendingApproval, approvalResolution } = initialState;
+      if (!approvalResolution) {
+        throw new Error(
+          `Cannot resume pending approval for tool call "${pendingApproval.toolCall.id}": missing approvalResolution`,
+        );
       }
-      throw err;
-    }
-
-    // 【护栏 2：真实 Token 账单结算】
-    state.usage.inputTokens += response.usage.inputTokens;
-    state.usage.outputTokens += response.usage.outputTokens;
-    state.usage.totalTokens += response.usage.totalTokens;
-
-    state.trace.push({
-      step: state.stepCount,
-      type: 'llm',
-      detail: `finishReason=${response.finishReason}, toolCalls=${response.toolCalls?.length ?? 0}, totalTokens=${state.usage.totalTokens}`,
-    });
-    await onEvent?.({
-      type: 'llm_finished',
-      step: state.stepCount,
-      finishReason: response.finishReason,
-      toolCallCount: response.toolCalls?.length ?? 0,
-      totalTokens: state.usage.totalTokens,
-    });
-
-    if (abortSignal?.aborted) {
-      return buildStoppedOutcome(state, 'aborted', 'Run aborted during LLM generation');
-    }
-
-    if (state.usage.totalTokens > budget.maxTotalTokens) {
-      return buildStoppedOutcome(
-        state,
-        'token_budget_exceeded',
-        `Total tokens (${state.usage.totalTokens}) exceeded budget (${budget.maxTotalTokens})`,
+      if (approvalResolution.toolCallId !== pendingApproval.toolCall.id) {
+        throw new Error(
+          `Approval resolution toolCallId mismatch: expected "${pendingApproval.toolCall.id}", got "${approvalResolution.toolCallId}"`,
+        );
+      }
+      if (pendingApproval.approvalId && approvalResolution.approvalId !== pendingApproval.approvalId) {
+        throw new Error(
+          `Approval resolution approvalId mismatch: expected "${pendingApproval.approvalId}", got "${approvalResolution.approvalId}"`,
+        );
+      }
+      const resumedOutcome = await processToolCalls(
+        [pendingApproval.toolCall, ...pendingApproval.remainingToolCalls],
+        approvalResolution,
       );
+      if (resumedOutcome) {
+        return resumedOutcome;
+      }
+      compactionCoordinator?.maybeScheduleBackground({
+        messages,
+        step: state.stepCount,
+        abortSignal,
+      });
     }
 
-    // 分支 1：模型发起工具调用
-    if (response.toolCalls && response.toolCalls.length > 0) {
-      messages.push({
-        role: 'assistant',
-        content: response.text,
-        toolCalls: response.toolCalls,
+    while (true) {
+      if (abortSignal?.aborted) {
+        return buildStoppedOutcome(state, 'aborted', 'Run aborted before next LLM step');
+      }
+
+      if (state.stepCount >= budget.maxSteps) {
+        return buildStoppedOutcome(
+          state,
+          'max_steps',
+          `Reached maxSteps limit (${budget.maxSteps}) without valid final diagnostic report`,
+        );
+      }
+
+      state.stepCount += 1;
+      await onEvent?.({ type: 'step_started', step: state.stepCount });
+
+      let modelMessages: readonly Message[] = messages;
+      if (compactionCoordinator) {
+        let prepared;
+        try {
+          prepared = await compactionCoordinator.prepareForStep({
+            messages,
+            step: state.stepCount,
+            abortSignal,
+          });
+        } catch (err) {
+          if (abortSignal?.aborted || isAbortError(err)) {
+            return buildStoppedOutcome(state, 'aborted', 'Run aborted during context compaction');
+          }
+          throw err;
+        }
+        if (prepared.compacted) {
+          if (prepared.compactionUsage) {
+            state.usage.inputTokens += prepared.compactionUsage.inputTokens;
+            state.usage.outputTokens += prepared.compactionUsage.outputTokens;
+            state.usage.totalTokens += prepared.compactionUsage.totalTokens;
+          }
+          if (prepared.compactionState) {
+            await onCompaction?.(prepared.compactionState, state.stepCount);
+          }
+          if (state.usage.totalTokens > budget.maxTotalTokens) {
+            return buildStoppedOutcome(
+              state,
+              'token_budget_exceeded',
+              `Total tokens (${state.usage.totalTokens}) exceeded budget (${budget.maxTotalTokens})`,
+            );
+          }
+        }
+        modelMessages = prepared.messages;
+      }
+
+      let response;
+      try {
+        const effectivePolicy: Partial<RetryPolicy> = llmRetryPolicy
+          ? llmRetryPolicy
+          : { maxAttempts: 1 };
+        response = await withRetry(
+          () =>
+            model.generate({
+              messages: modelMessages,
+              tools: toolDescriptors,
+              abortSignal,
+            }),
+          {
+            policy: effectivePolicy,
+            isWriteOperation: false,
+            abortSignal,
+            onRetry: async info => {
+              await onEvent?.({
+                type: 'retry_scheduled',
+                step: state.stepCount,
+                target: 'llm',
+                attempt: info.attempt,
+                maxAttempts: info.maxAttempts,
+                delayMs: info.delayMs,
+                reason: info.error instanceof Error ? info.error.message : String(info.error),
+              });
+            },
+          },
+        );
+      } catch (err) {
+        if (abortSignal?.aborted || isAbortError(err)) {
+          return buildStoppedOutcome(state, 'aborted', 'Run aborted during LLM generation or retry wait');
+        }
+        throw err;
+      }
+
+      state.usage.inputTokens += response.usage.inputTokens;
+      state.usage.outputTokens += response.usage.outputTokens;
+      state.usage.totalTokens += response.usage.totalTokens;
+
+      state.trace.push({
+        step: state.stepCount,
+        type: 'llm',
+        detail: `finishReason=${response.finishReason}, toolCalls=${response.toolCalls?.length ?? 0}, totalTokens=${state.usage.totalTokens}`,
+      });
+      await onEvent?.({
+        type: 'llm_finished',
+        step: state.stepCount,
+        finishReason: response.finishReason,
+        toolCallCount: response.toolCalls?.length ?? 0,
+        totalTokens: state.usage.totalTokens,
       });
 
-      const toolOutcome = await processToolCalls(response.toolCalls);
-      if (toolOutcome) {
-        return toolOutcome;
+      if (abortSignal?.aborted) {
+        return buildStoppedOutcome(state, 'aborted', 'Run aborted during LLM generation');
       }
-      continue;
-    }
 
-    // 分支 2：模型不再调用工具，准备交卷 -> 进入【护栏 5：证据门禁】
-    messages.push({ role: 'assistant', content: response.text ?? '' });
-    const verification = verifyDiagnosticOutput(response.text, state.observedLogLines);
+      if (state.usage.totalTokens > budget.maxTotalTokens) {
+        return buildStoppedOutcome(
+          state,
+          'token_budget_exceeded',
+          `Total tokens (${state.usage.totalTokens}) exceeded budget (${budget.maxTotalTokens})`,
+        );
+      }
 
-    if (verification.ok) {
-      const detail = `passed (evidence=${verification.report.evidence.length}, hasMissingReason=${Boolean(verification.report.missingEvidenceReason)})`;
+      if (response.toolCalls && response.toolCalls.length > 0) {
+        messages.push({
+          role: 'assistant',
+          content: response.text,
+          toolCalls: response.toolCalls,
+        });
+
+        const toolOutcome = await processToolCalls(response.toolCalls);
+        if (toolOutcome) {
+          return toolOutcome;
+        }
+        compactionCoordinator?.maybeScheduleBackground({
+          messages,
+          step: state.stepCount,
+          abortSignal,
+        });
+        continue;
+      }
+
+      messages.push({ role: 'assistant', content: response.text ?? '' });
+      const verification = verifyDiagnosticOutput(response.text, state.observedLogLines);
+
+      if (verification.ok) {
+        const detail = `passed (evidence=${verification.report.evidence.length}, hasMissingReason=${Boolean(verification.report.missingEvidenceReason)})`;
+        state.trace.push({
+          step: state.stepCount,
+          type: 'evidence_gate',
+          detail,
+        });
+        await onEvent?.({
+          type: 'evidence_gate',
+          step: state.stepCount,
+          passed: true,
+          detail,
+        });
+        await commitStep();
+        return {
+          status: 'completed',
+          runId: state.runId,
+          stopReason: 'model_finished',
+          report: verification.report,
+          stepCount: state.stepCount,
+          usage: { ...state.usage },
+          observedLogLines: [...state.observedLogLines].sort((a, b) => a - b),
+          trace: [...state.trace],
+        };
+      }
+
+      const detail = `rejected: ${verification.reason}`;
       state.trace.push({
         step: state.stepCount,
         type: 'evidence_gate',
@@ -758,39 +871,21 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
       await onEvent?.({
         type: 'evidence_gate',
         step: state.stepCount,
-        passed: true,
+        passed: false,
         detail,
       });
+      messages.push({
+        role: 'user',
+        content: `[EVIDENCE_GATE_REJECTED] ${verification.reason}`,
+      });
       await commitStep();
-      return {
-        status: 'completed',
-        runId: state.runId,
-        stopReason: 'model_finished',
-        report: verification.report,
-        stepCount: state.stepCount,
-        usage: { ...state.usage },
-        observedLogLines: [...state.observedLogLines].sort((a, b) => a - b),
-        trace: [...state.trace],
-      };
+      compactionCoordinator?.maybeScheduleBackground({
+        messages,
+        step: state.stepCount,
+        abortSignal,
+      });
     }
-
-    // 交卷不达标：记录轨迹并回喂反馈，提交本步 Checkpoint 后要求下一轮修正
-    const detail = `rejected: ${verification.reason}`;
-    state.trace.push({
-      step: state.stepCount,
-      type: 'evidence_gate',
-      detail,
-    });
-    await onEvent?.({
-      type: 'evidence_gate',
-      step: state.stepCount,
-      passed: false,
-      detail,
-    });
-    messages.push({
-      role: 'user',
-      content: `[EVIDENCE_GATE_REJECTED] ${verification.reason}`,
-    });
-    await commitStep();
+  } finally {
+    await compactionCoordinator?.dispose();
   }
 }
