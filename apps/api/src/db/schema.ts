@@ -1,15 +1,16 @@
 import type { Pool } from 'pg';
 
 /**
- * 模块 3 / 模块 5：七表 PostgreSQL 持久化 Schema（方案 3 —— 真正的 O(N) 增量存储）
+ * 模块 3 / 模块 5 / 模块 6：八表 PostgreSQL 持久化 Schema（方案 3 —— 真正的 O(N) 增量存储）
  *
- * 1. runs          — 任务权威父表（行锁锚点 FOR UPDATE + 崩溃恢复扫描索引）
- * 2. run_events    — 纯 Append-Only SSE 进度流与审计账本（UNIQUE(run_id, seq)）
- * 3. run_messages  — 纯 Append-Only 对话历史表（UNIQUE(run_id, msg_seq)，消除 O(N^2) 写放大）
- * 4. checkpoints   — 轻量级步骤书签表（UNIQUE(run_id, step)，仅存 last_msg_seq 与控制面状态）
- * 5. action_drafts — 事务型本地副作用表（UNIQUE(idempotency_key) + ON CONFLICT DO NOTHING）
- * 6. side_effects  — 非事务外部工具幂等账本（Write-Ahead in_progress -> succeeded/failed）
- * 7. run_approvals — 人工审批单表（UNIQUE(run_id, step, tool_call_id) + 超时扫描部分索引）
+ * 1. runs               — 任务权威父表（行锁锚点 FOR UPDATE + 崩溃恢复扫描索引）
+ * 2. run_events         — 纯 Append-Only SSE 进度流与审计账本（UNIQUE(run_id, seq)）
+ * 3. run_messages       — 纯 Append-Only 对话历史表（UNIQUE(run_id, msg_seq)，消除 O(N^2) 写放大）
+ * 4. checkpoints        — 轻量级步骤书签表（UNIQUE(run_id, step)，仅存 last_msg_seq 与控制面状态）
+ * 5. action_drafts      — 事务型本地副作用表（UNIQUE(idempotency_key) + ON CONFLICT DO NOTHING）
+ * 6. side_effects       — 非事务外部工具幂等账本（Write-Ahead in_progress -> succeeded/failed）
+ * 7. run_approvals      — 人工审批单表（UNIQUE(run_id, step, tool_call_id) + 超时扫描部分索引）
+ * 8. sandbox_executions — 沙箱工具脱敏执行审计表（按 (run_id, started_at ASC, seq_id ASC) 有序查询）
  */
 export const MODULE_3_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS runs (
@@ -188,6 +189,31 @@ CREATE INDEX IF NOT EXISTS idx_run_approvals_pending_expires
 
 CREATE INDEX IF NOT EXISTS idx_run_approvals_run_id
   ON run_approvals (run_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS sandbox_executions (
+  seq_id              BIGSERIAL NOT NULL,
+  execution_id        TEXT PRIMARY KEY,
+  run_id              TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+  step                INTEGER NOT NULL,
+  tool_call_id        TEXT NOT NULL,
+  tool_name           TEXT NOT NULL,
+  backend             TEXT NOT NULL,
+  status              TEXT NOT NULL CHECK (status IN ('success', 'timeout', 'killed', 'policy_violation', 'output_limit', 'aborted', 'error')),
+  duration_ms         INTEGER NOT NULL,
+  exit_code           INTEGER,
+  signal              TEXT,
+  killed_process_tree BOOLEAN NOT NULL DEFAULT FALSE,
+  output_bytes        INTEGER NOT NULL DEFAULT 0,
+  policy_json         JSONB NOT NULL,
+  error_code          TEXT,
+  violation_detail    TEXT,
+  started_at          TIMESTAMPTZ NOT NULL,
+  finished_at         TIMESTAMPTZ NOT NULL,
+  created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_sandbox_executions_run_order
+  ON sandbox_executions (run_id, started_at ASC, seq_id ASC);
 `;
 
 export async function ensureSchema(pool: Pool): Promise<void> {
@@ -197,6 +223,7 @@ export async function ensureSchema(pool: Pool): Promise<void> {
 export async function truncateAllTables(pool: Pool): Promise<void> {
   await pool.query(`
     TRUNCATE TABLE
+      sandbox_executions,
       run_approvals,
       side_effects,
       action_drafts,
