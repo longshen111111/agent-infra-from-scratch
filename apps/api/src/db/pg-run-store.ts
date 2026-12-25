@@ -11,6 +11,14 @@ import type {
 import { assertValidTransition, isTerminalStatus, type RunStatus } from '../state-machine.js';
 import { LeaseLostError, type RunFence } from '../distributed/fencing.js';
 import type {
+  ApprovalRecord,
+  DecideApprovalParams,
+  DecideApprovalResult,
+  ReapExpiredApprovalsResult,
+  SuspendRunForApprovalParams,
+  SuspendRunForApprovalResult,
+} from '../approvals.js';
+import type {
   ClaimedRun,
   ClaimNextRunParams,
   CreateRunWithEventParams,
@@ -873,6 +881,28 @@ export class PgRunStore implements RunStore {
       observedLogLines: latest.observed_log_lines_json,
       callSignatureCounts: latest.call_signature_counts_json,
     };
+  }
+
+  async suspendRunForApproval(
+    _params: SuspendRunForApprovalParams,
+  ): Promise<SuspendRunForApprovalResult> {
+    throw new Error('PgRunStore.suspendRunForApproval is not implemented yet');
+  }
+
+  async decideApproval(_params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    throw new Error('PgRunStore.decideApproval is not implemented yet');
+  }
+
+  async getApproval(_approvalId: string): Promise<ApprovalRecord | undefined> {
+    throw new Error('PgRunStore.getApproval is not implemented yet');
+  }
+
+  async listApprovalsByRun(_runId: string): Promise<ApprovalRecord[]> {
+    throw new Error('PgRunStore.listApprovalsByRun is not implemented yet');
+  }
+
+  async reapExpiredApprovals(_now?: Date): Promise<ReapExpiredApprovalsResult> {
+    throw new Error('PgRunStore.reapExpiredApprovals is not implemented yet');
   }
 
   async listEventsAfter(runId: string, afterSeq: number): Promise<RunEvent[]> {
