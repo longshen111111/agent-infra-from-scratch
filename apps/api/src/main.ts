@@ -1,17 +1,25 @@
+import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { z } from 'zod';
-import type { LanguageModel, ToolDefinition } from '@agent-infra/core';
+import {
+  defineSandboxedTool,
+  ProcessSandboxBackend,
+  type LanguageModel,
+  type ToolDefinition,
+} from '@agent-infra/core';
 import { ensureSchema } from './db/schema.js';
 import { PgRunStore } from './db/pg-run-store.js';
+import { PgSandboxAuditStore } from './db/pg-sandbox-audit-store.js';
 import { PgActionDraftStore, PgSideEffectStore } from './db/pg-side-effects.js';
 import { DistributedRunManager } from './distributed/distributed-run-manager.js';
 import { PgListenEventBus } from './distributed/event-bus.js';
 import { WorkerRuntime } from './distributed/worker-runtime.js';
 import { InMemoryRunStore, type RunStore } from './run-store.js';
 import { RunManager } from './run-manager.js';
+import { InMemorySandboxAuditStore, type SandboxAuditStore } from './sandbox-audit.js';
 import { createRunServer } from './server.js';
 import { createActionDraftTool, createExternalTicketTool } from './tools/durable-tools.js';
 
@@ -20,6 +28,12 @@ export type RuntimeMode = 'single' | 'api' | 'worker';
 export interface RuntimeModeConfig {
   mode: RuntimeMode;
   databaseUrl?: string;
+}
+
+export interface StartedRuntime {
+  mode: RuntimeMode;
+  address?: string;
+  close(): Promise<void>;
 }
 
 /**
@@ -81,14 +95,50 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function createDemoTools(stepDelayMs: number): ToolDefinition[] {
+function createDemoTools(stepDelayMs: number, demoSandbox = false): ToolDefinition[] {
+  const inputSchema = z.object({
+    keyword: z.string().min(1),
+  });
+
+  if (demoSandbox) {
+    const delayMs = Math.max(0, Math.floor(stepDelayMs));
+    return [
+      defineSandboxedTool({
+        name: 'read_logs',
+        description: 'Read diagnostic log lines in an isolated sandbox process',
+        inputSchema,
+        sandbox: {
+          policy: {
+            timeoutMs: Math.max(5_000, delayMs + 5_000),
+            fsMode: 'none',
+          },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              if (${delayMs} > 0) {
+                await new Promise(resolve => setTimeout(resolve, ${delayMs}));
+              }
+              ctx.sandbox.recordObservedLogLines([42, 43, 44]);
+              return {
+                keyword: args.keyword,
+                lines: [
+                  { lineNumber: 42, text: 'ERROR [db-pool] connection pool exhausted (active=50/50)' },
+                  { lineNumber: 43, text: 'WARN  [api] retrying checkout query (attempt=2)' },
+                  { lineNumber: 44, text: 'ERROR [api] request timed out after 5000ms' },
+                ],
+              };
+            `,
+          },
+        },
+      }),
+    ];
+  }
+
   return [
     {
       name: 'read_logs',
       description: 'Read diagnostic log lines matching a keyword',
-      inputSchema: z.object({
-        keyword: z.string().min(1),
-      }),
+      inputSchema,
       execute: async ({ keyword }, ctx) => {
         await sleepWithAbort(stepDelayMs, ctx.abortSignal);
         ctx.recordObservedLogLines([42, 43, 44]);
@@ -168,179 +218,269 @@ function registerSignalHandlers(shutdown: () => Promise<void>): void {
   });
 }
 
-export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+function logRoutes(host: string, actualPort: number): void {
+  console.log('Routes:');
+  console.log(`  POST http://${host}:${actualPort}/runs`);
+  console.log(`  GET  http://${host}:${actualPort}/runs/:id`);
+  console.log(`  GET  http://${host}:${actualPort}/runs/:id/events`);
+  console.log(`  POST http://${host}:${actualPort}/runs/:id/cancel`);
+  console.log(`  GET  http://${host}:${actualPort}/runs/:id/approvals`);
+  console.log(`  GET  http://${host}:${actualPort}/runs/:id/sandbox-executions`);
+  console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
+  console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
+}
+
+function listenServer(
+  server: Server,
+  port: number,
+  host: string,
+): Promise<{ actualPort: number; address: string }> {
+  return new Promise((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.off('listening', onListening);
+      reject(err);
+    };
+    const onListening = () => {
+      server.off('error', onError);
+      const addr = server.address() as AddressInfo | null;
+      const actualPort = addr && typeof addr === 'object' ? addr.port : port;
+      resolve({ actualPort, address: `http://${host}:${actualPort}` });
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(port, host);
+  });
+}
+
+function closeServer(server: Server): Promise<void> {
+  return new Promise<void>(resolve => {
+    server.close(() => resolve());
+    server.closeIdleConnections?.();
+  });
+}
+
+function makeIdempotentClose(performClose: () => Promise<void>): () => Promise<void> {
+  let closePromise: Promise<void> | null = null;
+  return () => {
+    if (!closePromise) {
+      closePromise = performClose();
+    }
+    return closePromise;
+  };
+}
+
+export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promise<StartedRuntime> {
   const { mode, databaseUrl } = validateRuntimeModeConfig(env);
   const port = parsePort(env.PORT, 3000);
   const host = env.HOST ?? '127.0.0.1';
   const stepDelayMs = parsePositiveInt(env.DEMO_STEP_DELAY_MS, 1200);
+  const demoSandbox = env.DEMO_SANDBOX?.trim() === '1';
   const defaultApprovalTimeoutMs = parseOptionalPositiveInt(env.APPROVAL_TIMEOUT_MS);
 
   if (mode === 'single') {
     let store: RunStore;
+    let sandboxAuditStore: SandboxAuditStore;
     let pool: Pool | undefined;
+    const sandboxBackend = new ProcessSandboxBackend();
 
-    if (databaseUrl) {
-      pool = new Pool({ connectionString: databaseUrl });
-      await ensureSchema(pool);
-      store = new PgRunStore({ pool });
-      console.log('[agent-infra-api] mode=single, storage=PostgreSQL (6-table durable mode)');
-    } else {
-      store = new InMemoryRunStore();
-      console.log('[agent-infra-api] mode=single, storage=InMemory (set DATABASE_URL for PostgreSQL durable mode)');
-    }
-
-    const manager = new RunManager({
-      store,
-      createModel: () => createDemoModel(stepDelayMs),
-      createTools: () => createDemoTools(stepDelayMs),
-      llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
-      defaultApprovalTimeoutMs,
-    });
-
-    if (databaseUrl) {
-      const recovered = await manager.recoverIncompleteRuns();
-      if (recovered.length > 0) {
-        console.log(`[agent-infra-api] recovered ${recovered.length} incomplete run(s): ${recovered.join(', ')}`);
+    try {
+      if (databaseUrl) {
+        pool = new Pool({ connectionString: databaseUrl });
+        await ensureSchema(pool);
+        store = new PgRunStore({ pool });
+        sandboxAuditStore = new PgSandboxAuditStore({ pool });
+        console.log('[agent-infra-api] mode=single, storage=PostgreSQL (6-table durable mode)');
+      } else {
+        store = new InMemoryRunStore();
+        sandboxAuditStore = new InMemorySandboxAuditStore();
+        console.log('[agent-infra-api] mode=single, storage=InMemory (set DATABASE_URL for PostgreSQL durable mode)');
       }
-    }
 
-    const server = createRunServer({
-      store,
-      manager,
-      heartbeatMs: 10_000,
-    });
+      const manager = new RunManager({
+        store,
+        createModel: () => createDemoModel(stepDelayMs),
+        createTools: () => createDemoTools(stepDelayMs, demoSandbox),
+        llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
+        defaultApprovalTimeoutMs,
+        sandboxBackend,
+        sandboxAuditStore,
+      });
 
-    server.listen(port, host, () => {
-      const address = server.address() as AddressInfo | null;
-      const actualPort = address && typeof address === 'object' ? address.port : port;
-      console.log(`[agent-infra-api] listening on http://${host}:${actualPort}`);
-      console.log('Routes:');
-      console.log(`  POST http://${host}:${actualPort}/runs`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id/events`);
-      console.log(`  POST http://${host}:${actualPort}/runs/:id/cancel`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id/approvals`);
-      console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
-      console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
-    });
+      if (databaseUrl) {
+        const recovered = await manager.recoverIncompleteRuns();
+        if (recovered.length > 0) {
+          console.log(`[agent-infra-api] recovered ${recovered.length} incomplete run(s): ${recovered.join(', ')}`);
+        }
+      }
 
-    registerSignalHandlers(async () => {
-      await new Promise<void>(resolve => server.close(() => resolve()));
+      const server = createRunServer({
+        store,
+        manager,
+        sandboxAuditStore,
+        heartbeatMs: 10_000,
+      });
+
+      const { actualPort, address } = await listenServer(server, port, host);
+      console.log(`[agent-infra-api] listening on ${address}`);
+      logRoutes(host, actualPort);
+
+      return {
+        mode,
+        address,
+        close: makeIdempotentClose(async () => {
+          await closeServer(server);
+          await sandboxBackend.dispose();
+          if (pool) {
+            await pool.end();
+          }
+        }),
+      };
+    } catch (err) {
+      await sandboxBackend.dispose().catch(() => {});
       if (pool) {
-        await pool.end();
+        await pool.end().catch(() => {});
       }
-    });
-    return;
+      throw err;
+    }
   }
 
   if (mode === 'api') {
     const pool = new Pool({ connectionString: databaseUrl! });
-    await ensureSchema(pool);
-    const store = new PgRunStore({ pool });
-    const eventBus = new PgListenEventBus({
-      connectionString: databaseUrl!,
-      channels: ['run_events'],
-      onError: err => console.error('[agent-infra-api] eventBus error:', err.message),
-    });
-    await eventBus.start();
+    let eventBus: PgListenEventBus | undefined;
+    try {
+      await ensureSchema(pool);
+      const store = new PgRunStore({ pool });
+      const sandboxAuditStore = new PgSandboxAuditStore({ pool });
+      eventBus = new PgListenEventBus({
+        connectionString: databaseUrl!,
+        channels: ['run_events'],
+        onError: err => console.error('[agent-infra-api] eventBus error:', err.message),
+      });
+      await eventBus.start();
 
-    const manager = new DistributedRunManager({ store, defaultApprovalTimeoutMs });
-    const server = createRunServer({
-      store,
-      manager,
-      eventBus,
-      heartbeatMs: 10_000,
-      sseFallbackPollMs: parsePositiveInt(env.SSE_FALLBACK_POLL_MS, 2_000),
-    });
+      const manager = new DistributedRunManager({ store, defaultApprovalTimeoutMs });
+      const server = createRunServer({
+        store,
+        manager,
+        sandboxAuditStore,
+        eventBus,
+        heartbeatMs: 10_000,
+        sseFallbackPollMs: parsePositiveInt(env.SSE_FALLBACK_POLL_MS, 2_000),
+      });
 
-    server.listen(port, host, () => {
-      const address = server.address() as AddressInfo | null;
-      const actualPort = address && typeof address === 'object' ? address.port : port;
-      console.log(`[agent-infra-api] mode=api (stateless) listening on http://${host}:${actualPort}`);
-      console.log('Routes:');
-      console.log(`  POST http://${host}:${actualPort}/runs`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id/events`);
-      console.log(`  POST http://${host}:${actualPort}/runs/:id/cancel`);
-      console.log(`  GET  http://${host}:${actualPort}/runs/:id/approvals`);
-      console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
-      console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
-    });
+      const { actualPort, address } = await listenServer(server, port, host);
+      console.log(`[agent-infra-api] mode=api (stateless) listening on ${address}`);
+      logRoutes(host, actualPort);
 
-    registerSignalHandlers(async () => {
-      await new Promise<void>(resolve => server.close(() => resolve()));
-      await eventBus.close();
-      await pool.end();
-    });
-    return;
+      const startedBus = eventBus;
+      return {
+        mode,
+        address,
+        close: makeIdempotentClose(async () => {
+          await closeServer(server);
+          await startedBus.close();
+          await pool.end();
+        }),
+      };
+    } catch (err) {
+      if (eventBus) {
+        await eventBus.close().catch(() => {});
+      }
+      await pool.end().catch(() => {});
+      throw err;
+    }
   }
 
   // mode === 'worker'
   const pool = new Pool({ connectionString: databaseUrl! });
-  await ensureSchema(pool);
-  const store = new PgRunStore({ pool });
-  const draftStore = new PgActionDraftStore(pool);
-  const sideEffectStore = new PgSideEffectStore(pool);
-  const externalTicketBaseUrl = env.EXTERNAL_TICKET_BASE_URL?.trim();
+  const sandboxBackend = new ProcessSandboxBackend();
+  let eventBus: PgListenEventBus | undefined;
+  try {
+    await ensureSchema(pool);
+    const store = new PgRunStore({ pool });
+    const sandboxAuditStore = new PgSandboxAuditStore({ pool });
+    const draftStore = new PgActionDraftStore(pool);
+    const sideEffectStore = new PgSideEffectStore(pool);
+    const externalTicketBaseUrl = env.EXTERNAL_TICKET_BASE_URL?.trim();
 
-  const eventBus = new PgListenEventBus({
-    connectionString: databaseUrl!,
-    channels: ['run_available', 'run_cancel'],
-    onError: err => console.error('[agent-infra-worker] eventBus error:', err.message),
-  });
-  await eventBus.start();
+    eventBus = new PgListenEventBus({
+      connectionString: databaseUrl!,
+      channels: ['run_available', 'run_cancel'],
+      onError: err => console.error('[agent-infra-worker] eventBus error:', err.message),
+    });
+    await eventBus.start();
 
-  const worker = new WorkerRuntime({
-    workerId: env.WORKER_ID?.trim() || undefined,
-    store,
-    eventBus,
-    maxConcurrency: parsePositiveInt(env.WORKER_MAX_CONCURRENCY, 4),
-    leaseMs: parsePositiveInt(env.WORKER_LEASE_MS, 15_000),
-    reaperIntervalMs: parsePositiveInt(env.WORKER_REAPER_INTERVAL_MS, 5_000),
-    gracefulShutdownMs: parsePositiveInt(env.WORKER_GRACEFUL_SHUTDOWN_MS, 10_000),
-    defaultApprovalTimeoutMs,
-    llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
-    modelFactory: () => createDemoModel(stepDelayMs),
-    toolsFactory: ({ fence }) => {
-      const fencedTools: ToolDefinition[] = [
-        ...createDemoTools(stepDelayMs),
-        createActionDraftTool({
-          draftStore: draftStore.withFence(fence),
-        }),
-      ];
-      if (externalTicketBaseUrl) {
-        fencedTools.push(
-          createExternalTicketTool({
-            sideEffectStore: sideEffectStore.withFence(fence),
-            baseUrl: externalTicketBaseUrl,
-            supportsProviderIdempotencyKey: true,
+    const worker = new WorkerRuntime({
+      workerId: env.WORKER_ID?.trim() || undefined,
+      store,
+      eventBus,
+      sandboxBackend,
+      sandboxAuditStore,
+      maxConcurrency: parsePositiveInt(env.WORKER_MAX_CONCURRENCY, 4),
+      leaseMs: parsePositiveInt(env.WORKER_LEASE_MS, 15_000),
+      reaperIntervalMs: parsePositiveInt(env.WORKER_REAPER_INTERVAL_MS, 5_000),
+      gracefulShutdownMs: parsePositiveInt(env.WORKER_GRACEFUL_SHUTDOWN_MS, 10_000),
+      defaultApprovalTimeoutMs,
+      llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
+      modelFactory: () => createDemoModel(stepDelayMs),
+      toolsFactory: ({ fence }) => {
+        const fencedTools: ToolDefinition[] = [
+          ...createDemoTools(stepDelayMs, demoSandbox),
+          createActionDraftTool({
+            draftStore: draftStore.withFence(fence),
           }),
+        ];
+        if (externalTicketBaseUrl) {
+          fencedTools.push(
+            createExternalTicketTool({
+              sideEffectStore: sideEffectStore.withFence(fence),
+              baseUrl: externalTicketBaseUrl,
+              supportsProviderIdempotencyKey: true,
+            }),
+          );
+        }
+        return fencedTools;
+      },
+      onRunClaimed: claimed => {
+        console.log(
+          `[agent-infra-worker] claimed run=${claimed.run.runId} token=${claimed.fence.fencingToken} recovery=${claimed.isRecovery}`,
         );
-      }
-      return fencedTools;
-    },
-    onRunClaimed: claimed => {
-      console.log(
-        `[agent-infra-worker] claimed run=${claimed.run.runId} token=${claimed.fence.fencingToken} recovery=${claimed.isRecovery}`,
-      );
-    },
-    onLeaseLost: err => {
-      console.warn(`[agent-infra-worker] lease lost: ${err.message}`);
-    },
-    onError: err => {
-      console.error('[agent-infra-worker] runtime error:', err.message);
-    },
-  });
+      },
+      onLeaseLost: err => {
+        console.warn(`[agent-infra-worker] lease lost: ${err.message}`);
+      },
+      onError: err => {
+        console.error('[agent-infra-worker] runtime error:', err.message);
+      },
+    });
 
-  await worker.start();
-  console.log(`[agent-infra-worker] mode=worker started workerId=${worker.workerId}`);
+    await worker.start();
+    console.log(`[agent-infra-worker] mode=worker started workerId=${worker.workerId}`);
 
-  registerSignalHandlers(async () => {
-    console.log(`[agent-infra-worker] shutting down workerId=${worker.workerId}...`);
-    await worker.stop();
-    await eventBus.close();
-    await pool.end();
-  });
+    const startedBus = eventBus;
+    return {
+      mode,
+      close: makeIdempotentClose(async () => {
+        console.log(`[agent-infra-worker] shutting down workerId=${worker.workerId}...`);
+        await worker.stop();
+        await sandboxBackend.dispose();
+        await startedBus.close();
+        await pool.end();
+      }),
+    };
+  } catch (err) {
+    await sandboxBackend.dispose().catch(() => {});
+    if (eventBus) {
+      await eventBus.close().catch(() => {});
+    }
+    await pool.end().catch(() => {});
+    throw err;
+  }
+}
+
+export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const runtime = await startRuntime(env);
+  registerSignalHandlers(() => runtime.close());
 }
 
 const isMainModule =
