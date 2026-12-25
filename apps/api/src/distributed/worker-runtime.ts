@@ -34,6 +34,7 @@ export interface WorkerRuntimeOptions {
   minBackoffMs?: number;
   maxBackoffMs?: number;
   gracefulShutdownMs?: number;
+  defaultApprovalTimeoutMs?: number;
   defaultSystemPrompt?: string;
   defaultBudget?: Partial<BudgetConfig>;
   llmRetryPolicy?: Partial<RetryPolicy>;
@@ -135,6 +136,7 @@ export class WorkerRuntime {
       tools: options.tools,
       toolsFactory: options.toolsFactory,
       defaultSystemPrompt: options.defaultSystemPrompt,
+      defaultApprovalTimeoutMs: options.defaultApprovalTimeoutMs,
       defaultBudget: {
         maxSteps: options.defaultBudget?.maxSteps ?? DEFAULT_BUDGET.maxSteps,
         maxTotalTokens: options.defaultBudget?.maxTotalTokens ?? DEFAULT_BUDGET.maxTotalTokens,
@@ -590,15 +592,20 @@ export class WorkerRuntime {
       return this.reaperPromise ?? Promise.resolve();
     }
 
-    const tick = this.store
-      .reapExpiredRuns()
-      .then(() => undefined)
-      .catch(err => {
+    const tick = (async () => {
+      try {
+        await this.store.reapExpiredRuns();
+      } catch (err) {
         this.reportError(err);
-      })
-      .finally(() => {
-        this.reaperPromise = null;
-      });
+      }
+      try {
+        await this.store.reapExpiredApprovals();
+      } catch (err) {
+        this.reportError(err);
+      }
+    })().finally(() => {
+      this.reaperPromise = null;
+    });
     this.reaperPromise = tick;
     return tick;
   }

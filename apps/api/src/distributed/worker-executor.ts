@@ -36,6 +36,7 @@ export interface WorkerExecutionDeps {
   tools?: ToolDefinition[];
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   defaultSystemPrompt?: string;
+  defaultApprovalTimeoutMs?: number;
   defaultBudget: BudgetConfig;
   llmRetryPolicy?: Partial<RetryPolicy>;
   onRunClaimed?: (claimed: ClaimedRun) => void;
@@ -176,7 +177,7 @@ export async function executeClaimedRun(
       },
     });
 
-    await finalizeFromOutcome(deps, active, outcome);
+    await finalizeFromOutcome(deps, active, outcome, run);
   } catch (err) {
     await finalizeFromError(deps, active, err);
   }
@@ -228,6 +229,7 @@ async function finalizeFromOutcome(
   deps: WorkerExecutionDeps,
   active: ActiveRunState,
   outcome: LoopOutcome,
+  run: RunRecord,
 ): Promise<void> {
   const { runId, fence } = active;
 
@@ -246,15 +248,12 @@ async function finalizeFromOutcome(
     return;
   }
 
-  if (outcome.status === 'suspended') {
-    throw new Error('Tool approval suspension is not yet wired in this runtime');
-  }
-
   const finishedAt = new Date().toISOString();
 
   try {
     if (
       active.abortKind === 'cancel' ||
+      (outcome.status === 'suspended' && active.abortController.signal.aborted) ||
       (outcome.status === 'stopped' && outcome.stopReason === 'aborted')
     ) {
       await transitionToCancelled(
@@ -272,6 +271,26 @@ async function finalizeFromOutcome(
           stepCount: outcome.stepCount,
         },
       );
+      active.finalized = true;
+      return;
+    }
+
+    if (outcome.status === 'suspended') {
+      const timeoutMs = run.approvalTimeoutMs ?? deps.defaultApprovalTimeoutMs;
+      const expiresAt =
+        timeoutMs !== undefined && Number.isFinite(timeoutMs) && timeoutMs > 0
+          ? new Date(Date.now() + timeoutMs).toISOString()
+          : undefined;
+      await deps.store.suspendRunForApproval({
+        runId,
+        approvalId: outcome.pendingApproval.approvalId,
+        step: outcome.pendingApproval.step,
+        toolCallId: outcome.pendingApproval.toolCall.id,
+        toolName: outcome.pendingApproval.toolCall.name,
+        arguments: outcome.pendingApproval.toolCall.arguments,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        fence,
+      });
       active.finalized = true;
       return;
     }
@@ -345,6 +364,10 @@ async function finalizeFromOutcome(
     }
   } catch (err) {
     if (isLeaseLostError(err)) {
+      if (outcome.status === 'suspended') {
+        triggerLeaseLost(active, err.message, deps.onLeaseLost, deps.reportError, err);
+        return;
+      }
       notifyLeaseLostOnce(active, err, deps.onLeaseLost, deps.reportError);
       return;
     }

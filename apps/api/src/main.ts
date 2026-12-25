@@ -284,6 +284,7 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
     leaseMs: parsePositiveInt(env.WORKER_LEASE_MS, 15_000),
     reaperIntervalMs: parsePositiveInt(env.WORKER_REAPER_INTERVAL_MS, 5_000),
     gracefulShutdownMs: parsePositiveInt(env.WORKER_GRACEFUL_SHUTDOWN_MS, 10_000),
+    defaultApprovalTimeoutMs,
     llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
     modelFactory: () => createDemoModel(stepDelayMs),
     toolsFactory: ({ fence }) => {
