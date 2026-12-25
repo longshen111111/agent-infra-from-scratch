@@ -4,9 +4,11 @@ import type {
   LanguageModel,
   RetryPolicy,
   ToolDefinition,
+  ToolSandboxBackend,
 } from '@agent-infra/core';
 import type { PgRunStore } from '../db/pg-run-store.js';
 import type { ClaimedRun } from '../run-store.js';
+import type { SandboxAuditStore } from '../sandbox-audit.js';
 import type { ClusterEventBus } from './event-bus.js';
 import type { LeaseLostError } from './fencing.js';
 import {
@@ -27,6 +29,8 @@ export interface WorkerRuntimeOptions {
   modelFactory?: (ctx: WorkerRunContext) => LanguageModel;
   tools?: ToolDefinition[];
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
+  sandboxBackend?: ToolSandboxBackend;
+  sandboxAuditStore?: SandboxAuditStore;
   maxConcurrency?: number;
   leaseMs?: number;
   heartbeatIntervalMs?: number;
@@ -135,6 +139,8 @@ export class WorkerRuntime {
       modelFactory: options.modelFactory,
       tools: options.tools,
       toolsFactory: options.toolsFactory,
+      sandboxBackend: options.sandboxBackend,
+      sandboxAuditStore: options.sandboxAuditStore,
       defaultSystemPrompt: options.defaultSystemPrompt,
       defaultApprovalTimeoutMs: options.defaultApprovalTimeoutMs,
       defaultBudget: {
