@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import { isAbortError, withRetry, type RetryPolicy } from './retry.js';
+import type { SandboxExecutionAuditInput, ToolSandboxBackend } from './sandbox.js';
 import { stableStringify } from './stable-json.js';
 import { executeValidatedTool, validateToolArguments } from './tool.js';
 import {
@@ -8,6 +9,7 @@ import {
   type ApprovalResolution,
   type BudgetConfig,
   type DiagnosticReport,
+  type ExecuteToolOutcome,
   type LanguageModel,
   type LoopCheckpoint,
   type LoopInitialState,
@@ -39,6 +41,10 @@ export interface RunAgentLoopParams {
   onEvent?: (event: LoopProgressEvent) => Promise<void> | void;
   /** 模块 3：每步完成后的增量 Checkpoint 钩子（在 LLM 与工具执行外部提交短事务） */
   onCheckpoint?: (data: StepCommitData) => Promise<void> | void;
+  /** 模块 6：声明 sandbox 的工具所使用的隔离执行后端 */
+  sandboxBackend?: ToolSandboxBackend;
+  /** 模块 6：沙箱执行完成后的审计持久化钩子 */
+  onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void> | void;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -207,6 +213,8 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     llmRetryPolicy,
     onEvent,
     onCheckpoint,
+    sandboxBackend,
+    onSandboxExecution,
   } = params;
   const runId = params.runId ?? crypto.randomUUID();
 
@@ -215,10 +223,15 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     throw new Error('Budget limits (maxSteps, maxTotalTokens, maxRepeatedToolCalls) must all be >= 1');
   }
 
-  // 只读工具表与发给模型的工具描述
+  // 只读工具表与发给模型的工具描述（含沙箱 Fail-Closed 前置校验）
   const toolMap = new Map<string, ToolDefinition>();
   const toolDescriptors: ToolDescriptor[] = [];
   for (const t of tools) {
+    if (t.sandbox && !sandboxBackend) {
+      throw new Error(
+        `Tool "${t.name}" declares sandbox execution, but no sandboxBackend was provided to runAgentLoop`,
+      );
+    }
     toolMap.set(t.name, t);
     toolDescriptors.push({ name: t.name, description: t.description });
   }
@@ -430,19 +443,111 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         toolCallId: call.id,
         toolName: call.name,
       });
-      let outcome;
-      try {
-        outcome = await executeValidatedTool({
-          tool: tool!,
+      let outcome: ExecuteToolOutcome;
+      if (tool!.sandbox) {
+        const policy = tool!.sandbox.policy;
+        await onEvent?.({
+          type: 'tool_sandbox_started',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          backend: sandboxBackend!.name,
+          timeoutMs: policy.timeoutMs,
+          maxMemoryMb: policy.maxMemoryMb ?? 128,
+          maxOutputBytes: policy.maxOutputBytes ?? 262_144,
+          fsMode: policy.fsMode ?? 'readwrite_workspace',
+          allowChildProcess: policy.allowChildProcess ?? false,
+        });
+
+        const sandboxResult = await sandboxBackend!.execute({
+          runId: state.runId,
+          step: state.stepCount,
+          toolCallId: call.id,
           toolName: call.name,
           args: validation.data,
-          ctx: toolCtx,
+          spec: tool!.sandbox,
+          abortSignal,
         });
-      } catch (err) {
-        if (err instanceof FGADeniedError || (err instanceof Error && err.name === 'FGADeniedError')) {
-          return buildStoppedOutcome(state, 'authorization_denied', err.message);
+
+        const { telemetry } = sandboxResult;
+        outcome = sandboxResult.outcome;
+
+        if (telemetry.killedProcessTree && telemetry.killReason) {
+          await onEvent?.({
+            type: 'tool_sandbox_killed',
+            step: state.stepCount,
+            toolCallId: call.id,
+            toolName: call.name,
+            backend: telemetry.backend,
+            reason: telemetry.killReason,
+            durationMs: telemetry.durationMs,
+            killedProcessTree: telemetry.killedProcessTree,
+            exitCode: telemetry.exitCode,
+            signal: telemetry.signal,
+          });
         }
-        throw err;
+
+        if (telemetry.status === 'policy_violation') {
+          await onEvent?.({
+            type: 'tool_sandbox_violation',
+            step: state.stepCount,
+            toolCallId: call.id,
+            toolName: call.name,
+            backend: telemetry.backend,
+            violation: telemetry.violation ?? 'POLICY_VIOLATION',
+            detail:
+              telemetry.violationDetail ??
+              (outcome.status === 'error' ? outcome.message : 'Sandbox policy violation'),
+            durationMs: telemetry.durationMs,
+          });
+        }
+
+        const finishedErrorCode =
+          telemetry.errorCode ?? (outcome.status === 'error' ? outcome.code : undefined);
+        await onEvent?.({
+          type: 'tool_sandbox_finished',
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          backend: telemetry.backend,
+          status: telemetry.status,
+          durationMs: telemetry.durationMs,
+          outputBytes: telemetry.outputBytes,
+          exitCode: telemetry.exitCode,
+          signal: telemetry.signal,
+          killedProcessTree: telemetry.killedProcessTree,
+          ...(finishedErrorCode ? { errorCode: finishedErrorCode } : {}),
+        });
+
+        await onSandboxExecution?.({
+          runId: state.runId,
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          telemetry,
+        });
+
+        if (outcome.status === 'success' && Array.isArray(sandboxResult.observedLogLines)) {
+          for (const line of sandboxResult.observedLogLines) {
+            if (Number.isInteger(line) && line >= 1) {
+              state.observedLogLines.add(line);
+            }
+          }
+        }
+      } else {
+        try {
+          outcome = await executeValidatedTool({
+            tool: tool!,
+            toolName: call.name,
+            args: validation.data,
+            ctx: toolCtx,
+          });
+        } catch (err) {
+          if (err instanceof FGADeniedError || (err instanceof Error && err.name === 'FGADeniedError')) {
+            return buildStoppedOutcome(state, 'authorization_denied', err.message);
+          }
+          throw err;
+        }
       }
 
       if (outcome.status === 'aborted') {
