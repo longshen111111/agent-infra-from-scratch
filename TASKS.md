@@ -40,7 +40,7 @@
   - 预计改动文件：`.gitignore`, `packages/core/src/process-sandbox.ts`, `packages/core/src/sandbox-child-runner.mjs`, `packages/core/src/index.ts`, `packages/core/src/test-fixtures/sample-sandbox-tool.mjs`, `packages/core/src/process-sandbox.test.ts`
   - 完成标准：`npx vitest run packages/core/src/process-sandbox.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`.gitignore` 加入 `.sandbox-tmp/` 且默认工作区位于项目内 `.sandbox-tmp/`；覆盖 `module`（使用 `pathToFileURL`）与 `script` 双入口、`observedLogLines` 回传、`timeoutMs` 物理强杀同步 CPU 死循环且**断言宿主事件循环定时器在死循环期间正常触发无阻塞**、`allowChildProcess: true` 派生孙进程超时强杀后子进程与孙进程全部退出（验证孙进程 PID 不存活）、POSIX 正常退出收尾清理同组孙进程、`AbortSignal` 秒级强杀返回 `aborted`、异步 `taskkill`（Windows）与进程组 `SIGKILL`（POSIX）、`maxMemoryMb` 参数透传校验及幂等 `dispose()` 清理在途进程。
 
-- [ ] **T2b** 实现 `--permission` 防绕过、环境剥离、路径穿越/sticky 违规标记与输出防爆（AC-3）
+- [x] **T2b** 实现 `--permission` 防绕过、环境剥离、路径穿越/sticky 违规标记与输出防爆（AC-3）（`dev-2`，`90f082b`）
   - 依赖：T2a
   - 预计改动文件：`packages/core/src/process-sandbox.ts`, `packages/core/src/sandbox-child-runner.mjs`, `packages/core/src/process-sandbox-security.test.ts`
   - 完成标准：`npx vitest run packages/core/src/process-sandbox-security.test.ts packages/core/src/process-sandbox.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖宿主机敏感 env（`DATABASE_URL`、`SECRET_API_KEY`）剥离与 `envAllowlist` 透传、`fsMode`（`none`/`readonly_workspace`/`readwrite_workspace`）校验、`../` 与跨平台符号链接逃逸（POSIX symlink / Windows junction）拦截、工具 `try/catch` 吞受控 API 违规仍强制返回 `SANDBOX_POLICY_VIOLATION`、**反向绕过测试**（工具直接 `import('node:fs')` 读写工作区外文件及 `allowChildProcess: false` 下直接 `child_process.spawn` 均被 Node `--permission` 拒绝并返回 `SANDBOX_POLICY_VIOLATION`）、临时工作区 100% 自动清理、以及 stdout/stderr 与超限 IPC 结果触发 `SANDBOX_OUTPUT_LIMIT` 并强杀进程树。
