@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ProcessSandboxBackend, type SandboxExecutionRequest } from './index.js';
 
 const SAMPLE_TOOL_PATH = fileURLToPath(
@@ -607,5 +607,92 @@ describe('Module 6 Core (T2a): ProcessSandboxBackend Execution & Process Tree Ki
     } finally {
       await channel.close();
     }
+  });
+
+  it('exposes non-serializable args IPC send errors immediately, kills child, and cleans workspace', async () => {
+    const { backend, baseDir } = createIsolatedBackend();
+
+    const circularArgs: Record<string, unknown> = { label: 'loop' };
+    circularArgs.self = circularArgs;
+
+    const startedAt = Date.now();
+    await expect(
+      backend.execute(
+        makeRequest({
+          toolName: 'circular_args_tool',
+          args: circularArgs,
+          spec: {
+            policy: { timeoutMs: 10_000 },
+            entrypoint: { kind: 'script', code: 'return { ok: true };' },
+          },
+        }),
+      ),
+    ).rejects.toThrow(TypeError);
+    expect(Date.now() - startedAt).toBeLessThan(3000);
+    expect(fs.readdirSync(baseDir)).toEqual([]);
+
+    const bigIntStartedAt = Date.now();
+    await expect(
+      backend.execute(
+        makeRequest({
+          toolName: 'bigint_args_tool',
+          args: { count: 99n },
+          spec: {
+            policy: { timeoutMs: 10_000 },
+            entrypoint: { kind: 'script', code: 'return { ok: true };' },
+          },
+        }),
+      ),
+    ).rejects.toThrow(TypeError);
+    expect(Date.now() - bigIntStartedAt).toBeLessThan(3000);
+    expect(fs.readdirSync(baseDir)).toEqual([]);
+    await backend.dispose();
+  });
+
+  it('does not deadlock dispose() and still exposes error when workspace fs.rm fails', async () => {
+    const { backend, baseDir } = createIsolatedBackend();
+    const realRm = fs.promises.rm.bind(fs.promises);
+    let injectedFailure = false;
+    let capturedOptions: unknown;
+
+    const rmSpy = vi.spyOn(fs.promises, 'rm').mockImplementation(async (targetPath, options) => {
+      if (!injectedFailure && String(targetPath).includes(`${path.sep}sbx-`)) {
+        injectedFailure = true;
+        capturedOptions = options;
+        const err = Object.assign(new Error('EBUSY: simulated workspace lock'), { code: 'EBUSY' });
+        throw err;
+      }
+      return realRm(targetPath, options);
+    });
+
+    try {
+      await expect(
+        backend.execute(
+          makeRequest({
+            toolName: 'rm_failure_tool',
+            spec: {
+              policy: { timeoutMs: 5000 },
+              entrypoint: { kind: 'script', code: 'return { ok: true };' },
+            },
+          }),
+        ),
+      ).rejects.toThrow('EBUSY: simulated workspace lock');
+
+      expect(capturedOptions).toEqual({
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 50,
+      });
+
+      const disposeOutcome = await Promise.race([
+        backend.dispose().then(() => 'disposed'),
+        new Promise<string>(resolve => setTimeout(() => resolve('deadlocked'), 1000)),
+      ]);
+      expect(disposeOutcome).toBe('disposed');
+    } finally {
+      rmSpy.mockRestore();
+    }
+    expect(fs.existsSync(baseDir)).toBe(true);
   });
 });

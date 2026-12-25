@@ -272,257 +272,311 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
     let workspaceDir: string | null = null;
 
     try {
-      await fs.promises.mkdir(this.workspaceBaseDir, { recursive: true });
-      const rawWorkspaceDir = await fs.promises.mkdtemp(path.join(this.workspaceBaseDir, 'sbx-'));
-      workspaceDir = await fs.promises.realpath(rawWorkspaceDir);
+      try {
+        await fs.promises.mkdir(this.workspaceBaseDir, { recursive: true });
+        const rawWorkspaceDir = await fs.promises.mkdtemp(path.join(this.workspaceBaseDir, 'sbx-'));
+        workspaceDir = await fs.promises.realpath(rawWorkspaceDir);
 
-      if (request.spec.workspaceFiles) {
-        await populateWorkspaceFiles(workspaceDir, request.spec.workspaceFiles);
-      }
-
-      if (abortedByDispose || request.abortSignal?.aborted) {
-        const finishedAtMs = Date.now();
-        return {
-          outcome: { status: 'aborted' },
-          telemetry: {
-            backend: this.name,
-            status: 'aborted',
-            startedAt,
-            finishedAt: new Date(finishedAtMs).toISOString(),
-            durationMs: Math.max(0, finishedAtMs - startedAtMs),
-            exitCode: null,
-            signal: null,
-            killedProcessTree: false,
-            killReason: 'aborted',
-            outputBytes: 0,
-            policy,
-          },
-        };
-      }
-
-      const nodeArgs = this.buildNodeArgs(policy);
-      const childEnv: NodeJS.ProcessEnv = {
-        ...this.hostEnv,
-        SANDBOX_MODE: 'process',
-        SANDBOX_WORKSPACE_DIR: workspaceDir,
-        NODE_ENV: 'sandbox',
-      };
-
-      const child = spawn(process.execPath, [...nodeArgs, CHILD_RUNNER_PATH], {
-        cwd: workspaceDir,
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
-        detached: process.platform !== 'win32',
-        windowsHide: true,
-      });
-
-      let outputBytes = 0;
-      let exited = false;
-      let exitCode: number | null = null;
-      let exitSignal: string | null = null;
-      let terminationReason: 'timeout' | 'aborted' | null = null;
-      let killedProcessTree = false;
-      let killPromise: Promise<void> | null = null;
-      let killError: unknown = null;
-      let ipcResult: ChildResultMessage | null = null;
-      let spawnError: Error | null = null;
-
-      let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
-
-      const clearTimer = () => {
-        if (timeoutTimer !== null) {
-          clearTimeout(timeoutTimer);
-          timeoutTimer = null;
+        if (request.spec.workspaceFiles) {
+          await populateWorkspaceFiles(workspaceDir, request.spec.workspaceFiles);
         }
-      };
 
-      const triggerKill = (reason: 'timeout' | 'aborted') => {
-        if (terminationReason !== null || exited) return;
-        terminationReason = reason;
-        killedProcessTree = true;
-        clearTimer();
-        killPromise = killProcessTree(child).catch(err => {
-          killError = err;
+        if (abortedByDispose || request.abortSignal?.aborted) {
+          const finishedAtMs = Date.now();
+          return {
+            outcome: { status: 'aborted' },
+            telemetry: {
+              backend: this.name,
+              status: 'aborted',
+              startedAt,
+              finishedAt: new Date(finishedAtMs).toISOString(),
+              durationMs: Math.max(0, finishedAtMs - startedAtMs),
+              exitCode: null,
+              signal: null,
+              killedProcessTree: false,
+              killReason: 'aborted',
+              outputBytes: 0,
+              policy,
+            },
+          };
+        }
+
+        const nodeArgs = this.buildNodeArgs(policy);
+        const childEnv: NodeJS.ProcessEnv = {
+          ...this.hostEnv,
+          SANDBOX_MODE: 'process',
+          SANDBOX_WORKSPACE_DIR: workspaceDir,
+          NODE_ENV: 'sandbox',
+        };
+
+        const child = spawn(process.execPath, [...nodeArgs, CHILD_RUNNER_PATH], {
+          cwd: workspaceDir,
+          env: childEnv,
+          stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+          detached: process.platform !== 'win32',
+          windowsHide: true,
         });
-      };
 
-      const onAbort = () => {
-        triggerKill('aborted');
-      };
+        let outputBytes = 0;
+        let exited = false;
+        let exitCode: number | null = null;
+        let exitSignal: string | null = null;
+        let terminationReason: 'timeout' | 'aborted' | 'ipc_error' | null = null;
+        let killedProcessTree = false;
+        let killPromise: Promise<void> | null = null;
+        let killError: unknown = null;
+        let ipcError: Error | null = null;
+        let ipcResult: ChildResultMessage | null = null;
+        let spawnError: Error | null = null;
 
-      abortForDispose = onAbort;
-      if (request.abortSignal) {
-        request.abortSignal.addEventListener('abort', onAbort, { once: true });
-      }
+        let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
 
-      child.stdout?.on('data', (chunk: Buffer | string) => {
-        outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
-      });
-      child.stderr?.on('data', (chunk: Buffer | string) => {
-        outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
-      });
-
-      const lifecyclePromise = new Promise<void>((resolve, reject) => {
-        child.on('error', err => {
-          spawnError = err;
-          clearTimer();
-          reject(err);
-        });
-
-        child.on('message', (rawMsg: unknown) => {
-          if (typeof rawMsg !== 'object' || rawMsg === null || !('type' in rawMsg)) return;
-          const msg = rawMsg as { type: string };
-          if (msg.type === 'ready') {
-            if (terminationReason !== null || exited || !child.connected) return;
-            child.send(
-              {
-                type: 'execute',
-                request: {
-                  runId: request.runId,
-                  step: request.step,
-                  toolCallId: request.toolCallId,
-                  toolName: request.toolName,
-                  args: request.args,
-                  entrypoint,
-                  workspaceDir,
-                  fsMode: policy.fsMode,
-                },
-              },
-              err => {
-                if (err && !exited && terminationReason === null) {
-                  spawnError = err;
-                }
-              },
-            );
-            return;
+        const clearTimer = () => {
+          if (timeoutTimer !== null) {
+            clearTimeout(timeoutTimer);
+            timeoutTimer = null;
           }
+        };
 
-          if (msg.type === 'result') {
-            ipcResult = rawMsg as ChildResultMessage;
-            if (child.connected) {
-              child.send({ type: 'shutdown' }, () => {
-                // 子进程已退出时忽略
+        const triggerKill = (reason: 'timeout' | 'aborted') => {
+          if (terminationReason !== null || exited) return;
+          terminationReason = reason;
+          killedProcessTree = true;
+          clearTimer();
+          killPromise = killProcessTree(child).catch(err => {
+            killError = err;
+          });
+        };
+
+        const failWithIpcError = (err: unknown) => {
+          const error = err instanceof Error ? err : new Error(String(err));
+          if (ipcError === null) {
+            ipcError = error;
+          }
+          if (terminationReason === null) {
+            terminationReason = 'ipc_error';
+            clearTimer();
+            if (!exited) {
+              killedProcessTree = true;
+              killPromise = killProcessTree(child).catch(killErr => {
+                killError = killErr;
               });
             }
           }
+        };
+
+        const onAbort = () => {
+          triggerKill('aborted');
+        };
+
+        abortForDispose = onAbort;
+        if (request.abortSignal) {
+          request.abortSignal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        child.stdout?.on('data', (chunk: Buffer | string) => {
+          outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+        });
+        child.stderr?.on('data', (chunk: Buffer | string) => {
+          outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
         });
 
-        child.on('exit', (code, signal) => {
-          exited = true;
-          exitCode = code;
-          exitSignal = signal;
-          clearTimer();
-          if (policy.allowChildProcess && process.platform !== 'win32' && child.pid && !killedProcessTree) {
-            cleanupPosixProcessGroup(child.pid);
-          }
-          if (killedProcessTree) {
-            child.stdout?.destroy();
-            child.stderr?.destroy();
-          }
-        });
+        const lifecyclePromise = new Promise<void>((resolve, reject) => {
+          child.on('error', err => {
+            spawnError = err;
+            clearTimer();
+            reject(err);
+          });
 
-        child.on('close', (code, signal) => {
-          exited = true;
-          if (exitCode === null) exitCode = code;
-          if (exitSignal === null) exitSignal = signal;
-          clearTimer();
-          const finalize = killPromise ?? Promise.resolve();
-          finalize.then(() => {
-            if (killError !== null) {
-              reject(killError);
-            } else {
-              resolve();
+          child.on('message', (rawMsg: unknown) => {
+            if (typeof rawMsg !== 'object' || rawMsg === null || !('type' in rawMsg)) return;
+            const msg = rawMsg as { type: string };
+            if (msg.type === 'ready') {
+              if (terminationReason !== null || exited || !child.connected) return;
+              try {
+                child.send(
+                  {
+                    type: 'execute',
+                    request: {
+                      runId: request.runId,
+                      step: request.step,
+                      toolCallId: request.toolCallId,
+                      toolName: request.toolName,
+                      args: request.args,
+                      entrypoint,
+                      workspaceDir,
+                      fsMode: policy.fsMode,
+                    },
+                  },
+                  err => {
+                    if (err && !exited && terminationReason === null) {
+                      failWithIpcError(err);
+                    }
+                  },
+                );
+              } catch (err) {
+                failWithIpcError(err);
+              }
+              return;
+            }
+
+            if (msg.type === 'result') {
+              ipcResult = rawMsg as ChildResultMessage;
+              if (child.connected) {
+                child.send({ type: 'shutdown' }, () => {
+                  // 子进程已退出时忽略
+                });
+              }
             }
           });
+
+          child.on('exit', (code, signal) => {
+            exited = true;
+            exitCode = code;
+            exitSignal = signal;
+            clearTimer();
+            if (policy.allowChildProcess && process.platform !== 'win32' && child.pid && !killedProcessTree) {
+              cleanupPosixProcessGroup(child.pid);
+            }
+            if (killedProcessTree) {
+              child.stdout?.destroy();
+              child.stderr?.destroy();
+            }
+          });
+
+          child.on('close', (code, signal) => {
+            exited = true;
+            if (exitCode === null) exitCode = code;
+            if (exitSignal === null) exitSignal = signal;
+            clearTimer();
+            const finalize = killPromise ?? Promise.resolve();
+            finalize.then(() => {
+              if (killError !== null) {
+                reject(killError);
+              } else {
+                resolve();
+              }
+            });
+          });
         });
-      });
 
-      timeoutTimer = setTimeout(() => {
-        triggerKill('timeout');
-      }, policy.timeoutMs);
+        timeoutTimer = setTimeout(() => {
+          triggerKill('timeout');
+        }, policy.timeoutMs);
 
-      if (abortedByDispose || request.abortSignal?.aborted) {
-        triggerKill('aborted');
-      }
-
-      try {
-        await lifecyclePromise;
-      } finally {
-        clearTimer();
-        if (request.abortSignal) {
-          request.abortSignal.removeEventListener('abort', onAbort);
+        if (abortedByDispose || request.abortSignal?.aborted) {
+          triggerKill('aborted');
         }
-      }
 
-      if (spawnError && terminationReason === null && ipcResult === null) {
-        throw spawnError;
-      }
+        try {
+          await lifecyclePromise;
+        } finally {
+          clearTimer();
+          if (request.abortSignal) {
+            request.abortSignal.removeEventListener('abort', onAbort);
+          }
+        }
 
-      const finishedAtMs = Date.now();
-      const finishedAt = new Date(finishedAtMs).toISOString();
-      const durationMs = Math.max(0, finishedAtMs - startedAtMs);
-      const pidField = child.pid !== undefined ? { pid: child.pid } : {};
+        if (ipcError !== null) {
+          throw ipcError;
+        }
 
-      if (terminationReason === 'timeout') {
-        return {
-          outcome: {
-            status: 'error',
-            code: 'TOOL_TIMEOUT',
-            retryable: false,
-            message: `Tool "${request.toolName}" timed out after ${policy.timeoutMs}ms and its sandbox process tree was killed`,
-          },
-          telemetry: {
-            backend: this.name,
-            status: 'timeout',
-            startedAt,
-            finishedAt,
-            durationMs,
-            ...pidField,
-            exitCode,
-            signal: exitSignal,
-            killedProcessTree: true,
-            killReason: 'timeout',
-            outputBytes,
-            policy,
-            errorCode: 'TOOL_TIMEOUT',
-          },
-        };
-      }
+        if (spawnError && terminationReason === null && ipcResult === null) {
+          throw spawnError;
+        }
 
-      if (terminationReason === 'aborted') {
-        return {
-          outcome: { status: 'aborted' },
-          telemetry: {
-            backend: this.name,
-            status: 'aborted',
-            startedAt,
-            finishedAt,
-            durationMs,
-            ...pidField,
-            exitCode,
-            signal: exitSignal,
-            killedProcessTree: true,
-            killReason: 'aborted',
-            outputBytes,
-            policy,
-          },
-        };
-      }
+        const finishedAtMs = Date.now();
+        const finishedAt = new Date(finishedAtMs).toISOString();
+        const durationMs = Math.max(0, finishedAtMs - startedAtMs);
+        const pidField = child.pid !== undefined ? { pid: child.pid } : {};
 
-      if (ipcResult !== null) {
-        const resultMsg = ipcResult as ChildResultMessage;
-        if (resultMsg.ok) {
-          const safeData = ensureSerializable(resultMsg.data);
-          const normalizedData = safeData === undefined ? null : safeData;
-          outputBytes += Buffer.byteLength(JSON.stringify(normalizedData), 'utf8');
-          const observedLogLines = normalizeObservedLogLines(resultMsg.observedLogLines);
-
+        if (terminationReason === 'timeout') {
           return {
-            outcome: { status: 'success', data: normalizedData },
-            ...(observedLogLines.length > 0 ? { observedLogLines } : {}),
+            outcome: {
+              status: 'error',
+              code: 'TOOL_TIMEOUT',
+              retryable: false,
+              message: `Tool "${request.toolName}" timed out after ${policy.timeoutMs}ms and its sandbox process tree was killed`,
+            },
             telemetry: {
               backend: this.name,
-              status: 'success',
+              status: 'timeout',
+              startedAt,
+              finishedAt,
+              durationMs,
+              ...pidField,
+              exitCode,
+              signal: exitSignal,
+              killedProcessTree: true,
+              killReason: 'timeout',
+              outputBytes,
+              policy,
+              errorCode: 'TOOL_TIMEOUT',
+            },
+          };
+        }
+
+        if (terminationReason === 'aborted') {
+          return {
+            outcome: { status: 'aborted' },
+            telemetry: {
+              backend: this.name,
+              status: 'aborted',
+              startedAt,
+              finishedAt,
+              durationMs,
+              ...pidField,
+              exitCode,
+              signal: exitSignal,
+              killedProcessTree: true,
+              killReason: 'aborted',
+              outputBytes,
+              policy,
+            },
+          };
+        }
+
+        if (ipcResult !== null) {
+          const resultMsg = ipcResult as ChildResultMessage;
+          if (resultMsg.ok) {
+            const safeData = ensureSerializable(resultMsg.data);
+            const normalizedData = safeData === undefined ? null : safeData;
+            outputBytes += Buffer.byteLength(JSON.stringify(normalizedData), 'utf8');
+            const observedLogLines = normalizeObservedLogLines(resultMsg.observedLogLines);
+
+            return {
+              outcome: { status: 'success', data: normalizedData },
+              ...(observedLogLines.length > 0 ? { observedLogLines } : {}),
+              telemetry: {
+                backend: this.name,
+                status: 'success',
+                startedAt,
+                finishedAt,
+                durationMs,
+                ...pidField,
+                exitCode,
+                signal: exitSignal,
+                killedProcessTree: false,
+                outputBytes,
+                policy,
+              },
+            };
+          }
+
+          const errorMessage =
+            typeof resultMsg.error?.message === 'string'
+              ? resultMsg.error.message
+              : 'Unknown sandbox tool error';
+          return {
+            outcome: {
+              status: 'error',
+              code: 'TOOL_EXECUTION_ERROR',
+              retryable: false,
+              message: `Tool "${request.toolName}" failed: ${errorMessage}`,
+            },
+            telemetry: {
+              backend: this.name,
+              status: 'error',
               startedAt,
               finishedAt,
               durationMs,
@@ -532,24 +586,21 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
               killedProcessTree: false,
               outputBytes,
               policy,
+              errorCode: 'TOOL_EXECUTION_ERROR',
             },
           };
         }
 
-        const errorMessage =
-          typeof resultMsg.error?.message === 'string'
-            ? resultMsg.error.message
-            : 'Unknown sandbox tool error';
         return {
           outcome: {
             status: 'error',
-            code: 'TOOL_EXECUTION_ERROR',
+            code: 'SANDBOX_KILLED',
             retryable: false,
-            message: `Tool "${request.toolName}" failed: ${errorMessage}`,
+            message: `Tool "${request.toolName}" sandbox process terminated abnormally (exitCode=${exitCode}, signal=${exitSignal})`,
           },
           telemetry: {
             backend: this.name,
-            status: 'error',
+            status: 'killed',
             startedAt,
             finishedAt,
             durationMs,
@@ -557,40 +608,23 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
             exitCode,
             signal: exitSignal,
             killedProcessTree: false,
+            killReason: 'oom_or_signal',
             outputBytes,
             policy,
-            errorCode: 'TOOL_EXECUTION_ERROR',
+            errorCode: 'SANDBOX_KILLED',
           },
         };
+      } finally {
+        if (workspaceDir !== null) {
+          await fs.promises.rm(workspaceDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 5,
+            retryDelay: 50,
+          });
+        }
       }
-
-      return {
-        outcome: {
-          status: 'error',
-          code: 'SANDBOX_KILLED',
-          retryable: false,
-          message: `Tool "${request.toolName}" sandbox process terminated abnormally (exitCode=${exitCode}, signal=${exitSignal})`,
-        },
-        telemetry: {
-          backend: this.name,
-          status: 'killed',
-          startedAt,
-          finishedAt,
-          durationMs,
-          ...pidField,
-          exitCode,
-          signal: exitSignal,
-          killedProcessTree: false,
-          killReason: 'oom_or_signal',
-          outputBytes,
-          policy,
-          errorCode: 'SANDBOX_KILLED',
-        },
-      };
     } finally {
-      if (workspaceDir !== null) {
-        await fs.promises.rm(workspaceDir, { recursive: true, force: true });
-      }
       this.activeExecutions.delete(activeEntry);
       resolveDone();
     }
