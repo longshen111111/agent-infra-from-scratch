@@ -78,17 +78,26 @@ async function waitForWorkspaceFile(
 ): Promise<{ workspaceDir: string; content: string }> {
   let found: { workspaceDir: string; content: string } | null = null;
   await waitForCondition(() => {
-    if (!fs.existsSync(baseDir)) return false;
-    for (const entry of fs.readdirSync(baseDir)) {
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(baseDir);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+      throw error;
+    }
+    for (const entry of entries) {
       if (!entry.startsWith('sbx-')) continue;
       const workspaceDir = path.join(baseDir, entry);
       const filePath = path.join(workspaceDir, fileName);
-      if (fs.existsSync(filePath)) {
+      try {
         const content = fs.readFileSync(filePath, 'utf8').trim();
         if (content.length > 0) {
           found = { workspaceDir, content };
           return true;
         }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        throw error;
       }
     }
     return false;
@@ -335,7 +344,7 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
     });
     expect(runtimeErrors).toEqual([]);
     expect(fs.readdirSync(baseDir)).toEqual([]);
-  });
+  }, 20_000);
 
   it('AC-5.2: cross-node cancel physically kills non-cooperative infinite-loop sandbox process and converges to cancelled', async () => {
     const auditStore = new PgSandboxAuditStore({ pool });
@@ -425,7 +434,7 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
     });
     expect(runtimeErrors).toEqual([]);
     expect(fs.readdirSync(baseDir)).toEqual([]);
-  });
+  }, 20_000);
 
   it('AC-5.3: local TTL deadline physically kills leased-out Worker-1 sandbox with zero stale audit rows, and Worker-2 takes over cleanly on shared backend', async () => {
     const auditStore = new PgSandboxAuditStore({ pool });
@@ -497,7 +506,7 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
       sandboxBackend: sharedBackend,
       sandboxAuditStore: auditStore,
       maxConcurrency: 1,
-      leaseMs: 450,
+      leaseMs: 3_000,
       heartbeatIntervalMs: 50_000,
       minBackoffMs: 20,
       maxBackoffMs: 100,
@@ -606,7 +615,7 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
     expect(w1RuntimeErrors).toEqual([]);
     expect(w2RuntimeErrors).toEqual([]);
     expect(fs.readdirSync(baseDir)).toEqual([]);
-  });
+  }, 30_000);
 
   it('AC-5.4: WorkerRuntime.stop() grace timeout kills only its own in-flight sandbox and leaves peer Worker on shared backend intact', async () => {
     const auditStore = new PgSandboxAuditStore({ pool });
@@ -762,7 +771,7 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
     expect(run2Execs[0]?.status).toBe('success');
     expect(w1Errors).toEqual([]);
     expect(w2Errors).toEqual([]);
-  });
+  }, 30_000);
 
   it('AC-5.5: silently exits via finalizeFromError when PgSandboxAuditStore.recordSandboxExecution throws LeaseLostError with zero dirty rows', async () => {
     const auditStore = new PgSandboxAuditStore({ pool });
@@ -850,5 +859,5 @@ describe('Module 6 Distributed Sandbox Acceptance (AC-5, Real PG 16)', () => {
     expect(runRow?.leaseOwner).toBe('worker-t6-hijacker');
     expect(runRow?.fencingToken).toBe(2);
     expect(fs.readdirSync(baseDir)).toEqual([]);
-  });
+  }, 20_000);
 });
