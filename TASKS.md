@@ -55,7 +55,7 @@
   - 预计改动文件：`packages/core/src/loop.ts`, `packages/core/src/sandbox-loop.test.ts`
   - 完成标准：`npx vitest run packages/core/src/sandbox-loop.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖既有进程内工具零回归、存在 `tool.sandbox` 但缺 `sandboxBackend` 时立即按 `PRD.md` §3.5 原文 Fail-Closed 抛错、非法 Zod 参数不启动沙箱、正常沙箱执行（含 `module` 与 `script`）回传 `observedLogLines` 通过证据门禁、4 类沙箱错误码确定性回喂模型、`aborted` 返回 `stopped(aborted)`、`onSandboxExecution` 与 4 类沙箱事件按序发射，以及与 `requiresApproval` 组合时挂起前和拒绝后沙箱启动次数严格为 `0`、批准后精确执行 `1` 次。
 
-- [ ] **T5** 单机 `RunManager` 接入沙箱与审计存储及单机 HTTP/SSE/取消/HITL 全链路验收（AC-4）
+- [x] **T5** 单机 `RunManager` 接入沙箱与审计存储及单机 HTTP/SSE/取消/HITL 全链路验收（AC-4）（`dev-3`，`71cb740`）
   - 依赖：T2b, T3, T4
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/sandbox-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/sandbox-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖单机 `RunManager` 注入 `sandboxBackend` + `sandboxAuditStore`、SSE 完整产出 `tool.sandbox_started` / `tool.sandbox_finished` / `tool.sandbox_killed` / `tool.sandbox_violation`、`GET /runs/:id/sandbox-executions` 返回准确脱敏记录、运行中非合作同步死循环沙箱工具遭 `POST /runs/:id/cancel` 物理强杀并收敛至 `cancelled`，以及 `requiresApproval: true` + `sandbox` 组合工具端到端 HTTP 审批验收。
