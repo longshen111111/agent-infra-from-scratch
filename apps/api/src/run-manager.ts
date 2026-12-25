@@ -7,13 +7,16 @@ import {
   type LoopOutcome,
   type LoopProgressEvent,
   type RetryPolicy,
+  type SandboxExecutionAuditInput,
   type StepCommitData,
   type ToolDefinition,
+  type ToolSandboxBackend,
 } from '@agent-infra/core';
 import { mapLoopEvent } from './loop-events.js';
 import type { DecideApprovalParams, DecideApprovalResult } from './approvals.js';
 import { isTerminalStatus } from './state-machine.js';
 import type { RunRecord, RunStore } from './run-store.js';
+import type { SandboxAuditStore } from './sandbox-audit.js';
 
 export interface CreateRunInput {
   userPrompt: string;
@@ -35,6 +38,8 @@ export interface RunExecutionFactoryParams {
   initialState?: LoopInitialState;
   onEvent: (event: LoopProgressEvent) => Promise<void>;
   onCheckpoint: (data: StepCommitData) => Promise<void>;
+  sandboxBackend?: ToolSandboxBackend;
+  onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void>;
 }
 
 export type RunExecutor = (params: RunExecutionFactoryParams) => Promise<LoopOutcome>;
@@ -49,6 +54,8 @@ export interface RunManagerOptions {
   defaultBudget?: BudgetConfig;
   llmRetryPolicy?: Partial<RetryPolicy>;
   defaultApprovalTimeoutMs?: number;
+  sandboxBackend?: ToolSandboxBackend;
+  sandboxAuditStore?: SandboxAuditStore;
 }
 
 const DEFAULT_BUDGET: BudgetConfig = {
@@ -71,12 +78,16 @@ export class RunManager {
   private readonly store: RunStore;
   private readonly executor: RunExecutor;
   private readonly defaultApprovalTimeoutMs?: number;
+  private readonly sandboxBackend?: ToolSandboxBackend;
+  private readonly sandboxAuditStore?: SandboxAuditStore;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly inFlightExecutions = new Map<string, Promise<void>>();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
     this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
+    this.sandboxBackend = options.sandboxBackend;
+    this.sandboxAuditStore = options.sandboxAuditStore;
     const defaultBudget = options.defaultBudget ?? DEFAULT_BUDGET;
     const llmRetryPolicy = options.llmRetryPolicy;
 
@@ -88,7 +99,16 @@ export class RunManager {
       }
       const createModel = options.createModel;
       const createTools = options.createTools;
-      this.executor = async ({ runId, input, abortSignal, initialState, onEvent, onCheckpoint }) => {
+      this.executor = async ({
+        runId,
+        input,
+        abortSignal,
+        initialState,
+        onEvent,
+        onCheckpoint,
+        sandboxBackend,
+        onSandboxExecution,
+      }) => {
         const budget: BudgetConfig = {
           maxSteps: input.budget?.maxSteps ?? defaultBudget.maxSteps,
           maxTotalTokens: input.budget?.maxTotalTokens ?? defaultBudget.maxTotalTokens,
@@ -108,6 +128,8 @@ export class RunManager {
           llmRetryPolicy,
           onEvent,
           onCheckpoint,
+          sandboxBackend,
+          onSandboxExecution,
         });
       };
     }
@@ -402,6 +424,14 @@ export class RunManager {
         onCheckpoint: async data => {
           await this.store.commitStepCheckpoint(data);
         },
+        ...(this.sandboxBackend ? { sandboxBackend: this.sandboxBackend } : {}),
+        ...(this.sandboxAuditStore
+          ? {
+              onSandboxExecution: async auditInput => {
+                await this.sandboxAuditStore!.recordSandboxExecution(auditInput);
+              },
+            }
+          : {}),
       });
 
       await this.finalizeFromOutcome(runId, outcome, controller.signal.aborted);
