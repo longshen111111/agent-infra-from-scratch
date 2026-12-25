@@ -510,18 +510,12 @@ describe('Module 4 Acceptance: Real PG 16 Distributed Scheduling, Multi-Process 
     );
     expect(cpBeforeKill.rows.map(r => r.step)).toEqual([1]);
 
-    // 2. Kill Worker-1 with real OS force kill (POSIX SIGKILL / Windows TerminateProcess)
+    // 2. Kill Worker-1 with real OS SIGKILL
     const killExit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
       child1.once('exit', (code, signal) => resolve({ code, signal }));
       child1.kill('SIGKILL');
     });
-    if (process.platform === 'win32') {
-      expect(killExit.signal).toBeNull();
-      expect(killExit.code).not.toBeNull();
-      expect(killExit.code).not.toBe(0);
-    } else {
-      expect(killExit.signal).toBe('SIGKILL');
-    }
+    expect(killExit.signal).toBe('SIGKILL');
 
     // 3. Spawn real child Worker-2: waits for lease expiry, reclaims with fencing_token=2, reuses Step 1 checkpoint
     const child2 = spawn(process.execPath, [VITE_NODE_ENTRY, WORKER_PROC_PATH, 'complete', DATABASE_URL, 'worker-proc-2'], {

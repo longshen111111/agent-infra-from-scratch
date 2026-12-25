@@ -512,13 +512,7 @@ describe('Module 4 Acceptance (Part 2): Cross-Node SSE, Reaper & Graceful Shutdo
       killChild.once('exit', (code, signal) => resolve({ code, signal }));
       killChild.kill('SIGKILL');
     });
-    if (process.platform === 'win32') {
-      expect(killExit.signal).toBeNull();
-      expect(killExit.code).not.toBeNull();
-      expect(killExit.code).not.toBe(0);
-    } else {
-      expect(killExit.signal).toBe('SIGKILL');
-    }
+    expect(killExit.signal).toBe('SIGKILL');
 
     // Wait for the 600ms lease to expire naturally in PostgreSQL, then reap via WorkerRuntime's reaper timer
     const reaperBus = new PgListenEventBus({

@@ -604,18 +604,12 @@ describe('Module 3 Acceptance: Real PostgreSQL Durable Execution, Crash Recovery
     );
     expect(cpBeforeKill.rows.map(r => r.step)).toEqual([1]);
 
-    // 2. 向子进程 #1 发送真实操作系统强杀信号 (POSIX SIGKILL / Windows TerminateProcess)
+    // 2. 向子进程 #1 发送真实操作系统强杀信号 (SIGKILL)
     const killExit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
       child1.once('exit', (code, signal) => resolve({ code, signal }));
       child1.kill('SIGKILL');
     });
-    if (process.platform === 'win32') {
-      expect(killExit.signal).toBeNull();
-      expect(killExit.code).not.toBeNull();
-      expect(killExit.code).not.toBe(0);
-    } else {
-      expect(killExit.signal).toBe('SIGKILL');
-    }
+    expect(killExit.signal).toBe('SIGKILL');
 
     // 3. 启动全新独立子进程 #2 从 PostgreSQL 恢复执行（内部刻意改写 LLM summary 文本重调 create_action_draft）
     const child2 = spawn(process.execPath, [viteNodeEntry, SIGKILL_WORKER_PATH, 'resume', DATABASE_URL, runId], {
