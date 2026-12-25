@@ -68,12 +68,12 @@
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/server.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；贯通 `POST /runs` 可选 `approvalTimeoutMs`、`GET /runs/:id` 返回 `pendingApprovalId`、`GET /runs/:id/approvals`、`GET /approvals/:approvalId`、`POST /approvals/:approvalId/decision` 与 `waiting_approval` 直接取消；完整通过 AC-2（单机 HTTP/SSE 闭环、并发 `approved`/`rejected` 严格 1 个 200 与 1 个 409、相同 `idempotencyKey` 幂等返回 `changed: false, alreadyDecided: true`、400/404 边界与挂起期取消）。
 
-- [>] **T8** 分布式 `WorkerRuntime` 接入 HITL 挂起、跨 Worker 接管与 Reaper 超时收敛（AC-3 ~ AC-6）（`dev-2`）
+- [x] **T8** 分布式 `WorkerRuntime` 接入 HITL 挂起、跨 Worker 接管与 Reaper 超时收敛（AC-3 ~ AC-6）（`dev-2`，`df277e6`）
   - 依赖：T1, T5, T6, T7
   - 预计改动文件：`apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/main.ts`, `apps/api/src/hitl-distributed-flow.pg.test.ts`, `apps/api/src/hitl-distributed-faults.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/hitl-distributed-flow.pg.test.ts apps/api/src/hitl-distributed-faults.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PostgreSQL 16 上全量通过 AC-3、AC-4、AC-5、AC-6，且全部改动文件均 ≤ 1000 行。
 
-- [ ] **T9** 补齐单文件 ≤ 1000 行与未使用代码机械检查并接入 `verify`
+- [>] **T9** 补齐单文件 ≤ 1000 行与未使用代码机械检查并接入 `verify`（`dev-1`）
   - 依赖：T1, T8
   - 预计改动文件：`tsconfig.base.json`, `packages/core/src/stable-json.ts`, `scripts/verify.mjs`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，输出包含 `noUnusedLocals`/`noUnusedParameters` 类型检查通过与手写源码单文件 ≤ 1000 行检查通过（排除 `node_modules/` 与 `.cindy-worktrees/`），模块 1–4 既有 41 项测试零回归。
