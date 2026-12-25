@@ -1,5 +1,4 @@
 import fs from 'node:fs';
-import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -29,65 +28,34 @@ async function waitForProcessExit(pid: number, timeoutMs = 3000): Promise<void> 
   throw new Error(`Process ${pid} is still alive after ${timeoutMs}ms`);
 }
 
-interface ReportChannel {
-  port: number;
-  waitForMessages(count: number, timeoutMs?: number): Promise<string[]>;
-  close(): Promise<void>;
-}
-
-async function createReportChannel(): Promise<ReportChannel> {
-  const messages: string[] = [];
-  const waiters: Array<() => void> = [];
-
-  const server = net.createServer(socket => {
-    let buf = '';
-    socket.setEncoding('utf8');
-    socket.on('data', chunk => {
-      buf += chunk;
-    });
-    socket.on('end', () => {
-      messages.push(buf.trim());
-      while (waiters.length > 0) {
-        waiters.shift()?.();
-      }
-    });
-  });
-
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', () => resolve());
-  });
-
-  const address = server.address();
-  if (!address || typeof address === 'string') {
-    throw new Error('Failed to bind ephemeral TCP port');
-  }
-
-  return {
-    port: address.port,
-    async waitForMessages(count: number, timeoutMs = 5000): Promise<string[]> {
-      const deadline = Date.now() + timeoutMs;
-      while (messages.length < count) {
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) {
-          throw new Error(`Timed out waiting for ${count} report messages (got ${messages.length})`);
+async function waitForWorkspaceFiles(
+  baseDir: string,
+  fileName: string,
+  expectedCount: number,
+  timeoutMs = 5000,
+): Promise<Array<{ workspaceDir: string; content: string }>> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(baseDir)) {
+      const results: Array<{ workspaceDir: string; content: string }> = [];
+      for (const entry of fs.readdirSync(baseDir)) {
+        if (!entry.startsWith('sbx-')) continue;
+        const workspaceDir = path.join(baseDir, entry);
+        const filePath = path.join(workspaceDir, fileName);
+        if (fs.existsSync(filePath)) {
+          const content = fs.readFileSync(filePath, 'utf8').trim();
+          if (content.length > 0) {
+            results.push({ workspaceDir, content });
+          }
         }
-        await new Promise<void>(resolve => {
-          const timer = setTimeout(resolve, Math.min(remaining, 100));
-          waiters.push(() => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
       }
-      return messages.slice(0, count);
-    },
-    async close(): Promise<void> {
-      await new Promise<void>(resolve => {
-        server.close(() => resolve());
-      });
-    },
-  };
+      if (results.length >= expectedCount) {
+        return results.slice(0, expectedCount);
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, 15));
+  }
+  throw new Error(`Timed out waiting for ${expectedCount} "${fileName}" files in ${baseDir}`);
 }
 
 function makeRequest(
@@ -142,7 +110,10 @@ describe('Module 6 Core (T2a): ProcessSandboxBackend Execution & Process Tree Ki
       fsMode: 'readwrite_workspace',
       allowChildProcess: false,
     });
-    expect(defaultBackend.buildNodeArgs(resolved)).toEqual(['--max-old-space-size=128']);
+    const nodeArgs = defaultBackend.buildNodeArgs(resolved);
+    expect(nodeArgs).toContain('--max-old-space-size=128');
+    expect(nodeArgs).toContain('--permission');
+    expect(nodeArgs.some(arg => arg.startsWith('--allow-fs-read='))).toBe(true);
 
     expect(() => defaultBackend.resolvePolicy({ timeoutMs: 0 })).toThrow();
     expect(() => defaultBackend.resolvePolicy({ timeoutMs: -10 })).toThrow();
@@ -365,58 +336,46 @@ describe('Module 6 Core (T2a): ProcessSandboxBackend Execution & Process Tree Ki
 
   it('kills both child and spawned grandchild process tree when allowChildProcess=true times out', async () => {
     const { backend, baseDir } = createIsolatedBackend();
-    const channel = await createReportChannel();
 
-    try {
-      const execPromise = backend.execute(
-        makeRequest({
-          toolName: 'spawn_grandchild_timeout',
-          args: { reportPort: channel.port },
-          spec: {
-            policy: { timeoutMs: 800, allowChildProcess: true },
-            entrypoint: {
-              kind: 'script',
-              code: `
-                const { spawn } = await import('node:child_process');
-                const net = await import('node:net');
-                const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
-                  stdio: 'ignore',
-                });
-                await new Promise((resolve, reject) => {
-                  const sock = net.connect(args.reportPort, '127.0.0.1', () => {
-                    sock.end(String(grandchild.pid), resolve);
-                  });
-                  sock.on('error', reject);
-                });
-                await new Promise(() => {});
-              `,
-            },
+    const execPromise = backend.execute(
+      makeRequest({
+        toolName: 'spawn_grandchild_timeout',
+        spec: {
+          policy: { timeoutMs: 800, allowChildProcess: true },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              const { spawn } = await import('node:child_process');
+              const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)'], {
+                stdio: 'ignore',
+              });
+              ctx.sandbox.writeFile('grandchild.pid', String(grandchild.pid));
+              await new Promise(() => {});
+            `,
           },
-        }),
-      );
+        },
+      }),
+    );
 
-      const [pidText] = await channel.waitForMessages(1);
-      const grandchildPid = Number(pidText);
-      expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
-      expect(isProcessAlive(grandchildPid)).toBe(true);
+    const [report] = await waitForWorkspaceFiles(baseDir, 'grandchild.pid', 1);
+    const grandchildPid = Number(report!.content);
+    expect(Number.isInteger(grandchildPid) && grandchildPid > 0).toBe(true);
+    expect(isProcessAlive(grandchildPid)).toBe(true);
 
-      const result = await execPromise;
-      expect(result.outcome.status).toBe('error');
-      if (result.outcome.status === 'error') {
-        expect(result.outcome.code).toBe('TOOL_TIMEOUT');
-      }
-      expect(result.telemetry.killedProcessTree).toBe(true);
-      expect(result.telemetry.killReason).toBe('timeout');
-      expect(result.telemetry.pid).toBeDefined();
-
-      await waitForProcessExit(result.telemetry.pid!);
-      await waitForProcessExit(grandchildPid);
-      expect(isProcessAlive(result.telemetry.pid!)).toBe(false);
-      expect(isProcessAlive(grandchildPid)).toBe(false);
-      expect(fs.readdirSync(baseDir)).toEqual([]);
-    } finally {
-      await channel.close();
+    const result = await execPromise;
+    expect(result.outcome.status).toBe('error');
+    if (result.outcome.status === 'error') {
+      expect(result.outcome.code).toBe('TOOL_TIMEOUT');
     }
+    expect(result.telemetry.killedProcessTree).toBe(true);
+    expect(result.telemetry.killReason).toBe('timeout');
+    expect(result.telemetry.pid).toBeDefined();
+
+    await waitForProcessExit(result.telemetry.pid!);
+    await waitForProcessExit(grandchildPid);
+    expect(isProcessAlive(result.telemetry.pid!)).toBe(false);
+    expect(isProcessAlive(grandchildPid)).toBe(false);
+    expect(fs.readdirSync(baseDir)).toEqual([]);
   });
 
   it('cleans up lingering same-group grandchild process on POSIX normal exit when allowChildProcess=true', async () => {
@@ -464,149 +423,118 @@ describe('Module 6 Core (T2a): ProcessSandboxBackend Execution & Process Tree Ki
 
   it('kills running sandbox process immediately when AbortSignal aborts', async () => {
     const { backend, baseDir } = createIsolatedBackend();
-    const channel = await createReportChannel();
     const controller = new AbortController();
 
-    try {
-      const execPromise = backend.execute(
-        makeRequest({
-          toolName: 'abortable_tool',
-          args: { reportPort: channel.port },
-          abortSignal: controller.signal,
-          spec: {
-            policy: { timeoutMs: 10_000 },
-            entrypoint: {
-              kind: 'script',
-              code: `
-                const net = await import('node:net');
-                await new Promise((resolve, reject) => {
-                  const sock = net.connect(args.reportPort, '127.0.0.1', () => {
-                    sock.end(String(process.pid), resolve);
-                  });
-                  sock.on('error', reject);
-                });
-                while (true) {}
-              `,
-            },
+    const execPromise = backend.execute(
+      makeRequest({
+        toolName: 'abortable_tool',
+        abortSignal: controller.signal,
+        spec: {
+          policy: { timeoutMs: 10_000 },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              ctx.sandbox.writeFile('ready.pid', String(process.pid));
+              while (true) {}
+            `,
           },
-        }),
-      );
+        },
+      }),
+    );
 
-      const [pidText] = await channel.waitForMessages(1);
-      const childPid = Number(pidText);
-      expect(isProcessAlive(childPid)).toBe(true);
+    const [report] = await waitForWorkspaceFiles(baseDir, 'ready.pid', 1);
+    const childPid = Number(report!.content);
+    expect(isProcessAlive(childPid)).toBe(true);
 
-      const abortStartedAt = Date.now();
-      controller.abort();
-      const result = await execPromise;
-      const abortElapsedMs = Date.now() - abortStartedAt;
+    const abortStartedAt = Date.now();
+    controller.abort();
+    const result = await execPromise;
+    const abortElapsedMs = Date.now() - abortStartedAt;
 
-      expect(result.outcome).toEqual({ status: 'aborted' });
-      expect(result.telemetry.status).toBe('aborted');
-      expect(result.telemetry.killedProcessTree).toBe(true);
-      expect(result.telemetry.killReason).toBe('aborted');
-      expect(abortElapsedMs).toBeLessThan(3000);
-      await waitForProcessExit(childPid);
-      expect(fs.readdirSync(baseDir)).toEqual([]);
+    expect(result.outcome).toEqual({ status: 'aborted' });
+    expect(result.telemetry.status).toBe('aborted');
+    expect(result.telemetry.killedProcessTree).toBe(true);
+    expect(result.telemetry.killReason).toBe('aborted');
+    expect(abortElapsedMs).toBeLessThan(3000);
+    await waitForProcessExit(childPid);
+    expect(fs.readdirSync(baseDir)).toEqual([]);
 
-      const preAborted = new AbortController();
-      preAborted.abort();
-      const preAbortedRes = await backend.execute(
-        makeRequest({
-          toolName: 'pre_aborted_tool',
-          abortSignal: preAborted.signal,
-          spec: {
-            policy: { timeoutMs: 5000 },
-            entrypoint: { kind: 'script', code: 'return "should-not-run";' },
-          },
-        }),
-      );
-      expect(preAbortedRes.outcome).toEqual({ status: 'aborted' });
-      expect(preAbortedRes.telemetry.status).toBe('aborted');
-      expect(preAbortedRes.telemetry.pid).toBeUndefined();
-      expect(preAbortedRes.telemetry.killedProcessTree).toBe(false);
-    } finally {
-      await channel.close();
-    }
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const preAbortedRes = await backend.execute(
+      makeRequest({
+        toolName: 'pre_aborted_tool',
+        abortSignal: preAborted.signal,
+        spec: {
+          policy: { timeoutMs: 5000 },
+          entrypoint: { kind: 'script', code: 'return "should-not-run";' },
+        },
+      }),
+    );
+    expect(preAbortedRes.outcome).toEqual({ status: 'aborted' });
+    expect(preAbortedRes.telemetry.status).toBe('aborted');
+    expect(preAbortedRes.telemetry.pid).toBeUndefined();
+    expect(preAbortedRes.telemetry.killedProcessTree).toBe(false);
   });
 
   it('dispose() is strictly idempotent and kills all in-flight processes while cleaning workspaces', async () => {
     const { backend, baseDir } = createIsolatedBackend();
-    const channel = await createReportChannel();
 
-    try {
-      const runOne = backend.execute(
-        makeRequest({
-          toolCallId: 'call_dispose_1',
-          toolName: 'in_flight_1',
-          args: { reportPort: channel.port },
-          spec: {
-            policy: { timeoutMs: 10_000 },
-            entrypoint: {
-              kind: 'script',
-              code: `
-                const net = await import('node:net');
-                await new Promise((resolve, reject) => {
-                  const sock = net.connect(args.reportPort, '127.0.0.1', () => {
-                    sock.end(JSON.stringify({ pid: process.pid, dir: ctx.sandbox.workspaceDir }), resolve);
-                  });
-                  sock.on('error', reject);
-                });
-                while (true) {}
-              `,
-            },
+    const runOne = backend.execute(
+      makeRequest({
+        toolCallId: 'call_dispose_1',
+        toolName: 'in_flight_1',
+        spec: {
+          policy: { timeoutMs: 10_000 },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              ctx.sandbox.writeFile('ready.json', JSON.stringify({ pid: process.pid, dir: ctx.sandbox.workspaceDir }));
+              while (true) {}
+            `,
           },
-        }),
-      );
+        },
+      }),
+    );
 
-      const runTwo = backend.execute(
-        makeRequest({
-          toolCallId: 'call_dispose_2',
-          toolName: 'in_flight_2',
-          args: { reportPort: channel.port },
-          spec: {
-            policy: { timeoutMs: 10_000 },
-            entrypoint: {
-              kind: 'script',
-              code: `
-                const net = await import('node:net');
-                await new Promise((resolve, reject) => {
-                  const sock = net.connect(args.reportPort, '127.0.0.1', () => {
-                    sock.end(JSON.stringify({ pid: process.pid, dir: ctx.sandbox.workspaceDir }), resolve);
-                  });
-                  sock.on('error', reject);
-                });
-                while (true) {}
-              `,
-            },
+    const runTwo = backend.execute(
+      makeRequest({
+        toolCallId: 'call_dispose_2',
+        toolName: 'in_flight_2',
+        spec: {
+          policy: { timeoutMs: 10_000 },
+          entrypoint: {
+            kind: 'script',
+            code: `
+              ctx.sandbox.writeFile('ready.json', JSON.stringify({ pid: process.pid, dir: ctx.sandbox.workspaceDir }));
+              while (true) {}
+            `,
           },
-        }),
-      );
+        },
+      }),
+    );
 
-      const rawReports = await channel.waitForMessages(2);
-      const reports = rawReports.map(raw => JSON.parse(raw) as { pid: number; dir: string });
-      for (const report of reports) {
-        expect(isProcessAlive(report.pid)).toBe(true);
-        expect(fs.existsSync(report.dir)).toBe(true);
-      }
-
-      await Promise.all([backend.dispose(), backend.dispose()]);
-      await backend.dispose();
-
-      const [resOne, resTwo] = await Promise.all([runOne, runTwo]);
-      expect(resOne.outcome).toEqual({ status: 'aborted' });
-      expect(resTwo.outcome).toEqual({ status: 'aborted' });
-      expect(resOne.telemetry.killedProcessTree).toBe(true);
-      expect(resTwo.telemetry.killedProcessTree).toBe(true);
-
-      for (const report of reports) {
-        await waitForProcessExit(report.pid);
-        expect(fs.existsSync(report.dir)).toBe(false);
-      }
-      expect(fs.readdirSync(baseDir)).toEqual([]);
-    } finally {
-      await channel.close();
+    const rawReports = await waitForWorkspaceFiles(baseDir, 'ready.json', 2);
+    const reports = rawReports.map(item => JSON.parse(item.content) as { pid: number; dir: string });
+    for (const report of reports) {
+      expect(isProcessAlive(report.pid)).toBe(true);
+      expect(fs.existsSync(report.dir)).toBe(true);
     }
+
+    await Promise.all([backend.dispose(), backend.dispose()]);
+    await backend.dispose();
+
+    const [resOne, resTwo] = await Promise.all([runOne, runTwo]);
+    expect(resOne.outcome).toEqual({ status: 'aborted' });
+    expect(resTwo.outcome).toEqual({ status: 'aborted' });
+    expect(resOne.telemetry.killedProcessTree).toBe(true);
+    expect(resTwo.telemetry.killedProcessTree).toBe(true);
+
+    for (const report of reports) {
+      await waitForProcessExit(report.pid);
+      expect(fs.existsSync(report.dir)).toBe(false);
+    }
+    expect(fs.readdirSync(baseDir)).toEqual([]);
   });
 
   it('exposes non-serializable args IPC send errors immediately, kills child, and cleans workspace', async () => {

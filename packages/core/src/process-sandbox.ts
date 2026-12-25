@@ -16,7 +16,9 @@ import { ensureSerializable } from './stable-json.js';
 const DEFAULT_MAX_MEMORY_MB = 128;
 const DEFAULT_MAX_OUTPUT_BYTES = 262_144;
 const VALID_FS_MODES = new Set<SandboxFsMode>(['none', 'readonly_workspace', 'readwrite_workspace']);
+const WINDOWS_SYSTEM_ENV_KEYS = ['SYSTEMROOT', 'COMSPEC', 'WINDIR'] as const;
 const CHILD_RUNNER_PATH = fileURLToPath(new URL('./sandbox-child-runner.mjs', import.meta.url));
+const CHILD_RUNNER_REAL_PATH = fs.realpathSync(CHILD_RUNNER_PATH);
 
 export interface ProcessSandboxBackendOptions {
   workspaceBaseDir?: string;
@@ -25,11 +27,17 @@ export interface ProcessSandboxBackendOptions {
   hostEnv?: NodeJS.ProcessEnv;
 }
 
+export interface SandboxNodeArgsContext {
+  workspaceDir?: string;
+  modulePath?: string;
+}
+
 interface ChildResultMessage {
   type: 'result';
   ok: boolean;
   data?: unknown;
   observedLogLines?: unknown;
+  policyViolation?: { violation?: unknown; detail?: unknown };
   error?: { message?: unknown };
 }
 
@@ -165,6 +173,50 @@ function normalizeObservedLogLines(raw: unknown): number[] {
   return Array.from(unique);
 }
 
+function findEnvValue(
+  env: NodeJS.ProcessEnv,
+  targetKey: string,
+  caseInsensitive: boolean,
+): string | undefined {
+  const direct = env[targetKey];
+  if (direct !== undefined) return direct;
+  if (!caseInsensitive) return undefined;
+  const upper = targetKey.toUpperCase();
+  for (const [k, v] of Object.entries(env)) {
+    if (v !== undefined && k.toUpperCase() === upper) {
+      return v;
+    }
+  }
+  return undefined;
+}
+
+function buildChildEnv(
+  hostEnv: NodeJS.ProcessEnv,
+  workspaceDir: string,
+  envAllowlist: readonly string[],
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    NODE_ENV: 'sandbox',
+  };
+  if (process.platform === 'win32') {
+    for (const sysKey of WINDOWS_SYSTEM_ENV_KEYS) {
+      const val = findEnvValue(hostEnv, sysKey, true);
+      if (val !== undefined) {
+        env[sysKey] = val;
+      }
+    }
+  }
+  for (const allowedKey of envAllowlist) {
+    const val = hostEnv[allowedKey];
+    if (val !== undefined) {
+      env[allowedKey] = val;
+    }
+  }
+  env.SANDBOX_MODE = 'process';
+  env.SANDBOX_WORKSPACE_DIR = workspaceDir;
+  return env;
+}
+
 /** 跨平台 OS 子进程树沙箱后端 */
 export class ProcessSandboxBackend implements ToolSandboxBackend {
   readonly name = 'process';
@@ -223,9 +275,39 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
     };
   }
 
-  /** 构造传递给沙箱子进程的 Node V8 启动参数 */
-  buildNodeArgs(policy: ResolvedToolSandboxPolicy): string[] {
-    return [`--max-old-space-size=${policy.maxMemoryMb}`];
+  /** 构造传递给沙箱子进程的 Node V8 与 --permission 权限参数 */
+  buildNodeArgs(
+    policy: ResolvedToolSandboxPolicy,
+    context: SandboxNodeArgsContext = {},
+  ): string[] {
+    const args = [
+      `--max-old-space-size=${policy.maxMemoryMb}`,
+      '--permission',
+    ];
+
+    const readPaths = new Set<string>([CHILD_RUNNER_REAL_PATH]);
+    if (context.modulePath) {
+      readPaths.add(context.modulePath);
+    }
+    if (
+      context.workspaceDir &&
+      (policy.fsMode === 'readonly_workspace' || policy.fsMode === 'readwrite_workspace')
+    ) {
+      readPaths.add(context.workspaceDir);
+    }
+    for (const readPath of readPaths) {
+      args.push(`--allow-fs-read=${readPath}`);
+    }
+
+    if (context.workspaceDir && policy.fsMode === 'readwrite_workspace') {
+      args.push(`--allow-fs-write=${context.workspaceDir}`);
+    }
+
+    if (policy.allowChildProcess) {
+      args.push('--allow-child-process');
+    }
+
+    return args;
   }
 
   async execute(request: SandboxExecutionRequest): Promise<SandboxExecutionResult> {
@@ -301,15 +383,29 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
           };
         }
 
-        const nodeArgs = this.buildNodeArgs(policy);
-        const childEnv: NodeJS.ProcessEnv = {
-          ...this.hostEnv,
-          SANDBOX_MODE: 'process',
-          SANDBOX_WORKSPACE_DIR: workspaceDir,
-          NODE_ENV: 'sandbox',
-        };
+        let resolvedEntrypoint = entrypoint;
+        let moduleRealPath: string | undefined;
+        if (entrypoint.kind === 'module') {
+          moduleRealPath = await fs.promises
+            .realpath(entrypoint.modulePath)
+            .catch(() => entrypoint.modulePath);
+          resolvedEntrypoint = {
+            ...entrypoint,
+            modulePath: moduleRealPath,
+          };
+        }
 
-        const child = spawn(process.execPath, [...nodeArgs, CHILD_RUNNER_PATH], {
+        const nodeArgs = this.buildNodeArgs(policy, {
+          workspaceDir,
+          ...(moduleRealPath !== undefined ? { modulePath: moduleRealPath } : {}),
+        });
+        const childEnv = buildChildEnv(
+          this.hostEnv,
+          workspaceDir,
+          request.spec.policy.envAllowlist ?? [],
+        );
+
+        const child = spawn(process.execPath, [...nodeArgs, CHILD_RUNNER_REAL_PATH], {
           cwd: workspaceDir,
           env: childEnv,
           stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
@@ -317,11 +413,13 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
           windowsHide: true,
         });
 
-        let outputBytes = 0;
+        let streamOutputBytes = 0;
+        let ipcPayloadBytes = 0;
+        let sanitizedSuccessData: unknown = null;
         let exited = false;
         let exitCode: number | null = null;
         let exitSignal: string | null = null;
-        let terminationReason: 'timeout' | 'aborted' | 'ipc_error' | null = null;
+        let terminationReason: 'timeout' | 'aborted' | 'output_limit' | 'ipc_error' | null = null;
         let killedProcessTree = false;
         let killPromise: Promise<void> | null = null;
         let killError: unknown = null;
@@ -338,11 +436,15 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
           }
         };
 
-        const triggerKill = (reason: 'timeout' | 'aborted') => {
+        const triggerKill = (reason: 'timeout' | 'aborted' | 'output_limit') => {
           if (terminationReason !== null || exited) return;
           terminationReason = reason;
           killedProcessTree = true;
           clearTimer();
+          if (reason === 'output_limit') {
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+          }
           killPromise = killProcessTree(child).catch(err => {
             killError = err;
           });
@@ -374,12 +476,14 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
           request.abortSignal.addEventListener('abort', onAbort, { once: true });
         }
 
-        child.stdout?.on('data', (chunk: Buffer | string) => {
-          outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
-        });
-        child.stderr?.on('data', (chunk: Buffer | string) => {
-          outputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
-        });
+        const onOutputChunk = (chunk: Buffer | string) => {
+          streamOutputBytes += typeof chunk === 'string' ? Buffer.byteLength(chunk, 'utf8') : chunk.length;
+          if (streamOutputBytes + ipcPayloadBytes > policy.maxOutputBytes) {
+            triggerKill('output_limit');
+          }
+        };
+        child.stdout?.on('data', onOutputChunk);
+        child.stderr?.on('data', onOutputChunk);
 
         const lifecyclePromise = new Promise<void>((resolve, reject) => {
           child.on('error', err => {
@@ -403,7 +507,7 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
                       toolCallId: request.toolCallId,
                       toolName: request.toolName,
                       args: request.args,
-                      entrypoint,
+                      entrypoint: resolvedEntrypoint,
                       workspaceDir,
                       fsMode: policy.fsMode,
                     },
@@ -421,7 +525,18 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
             }
 
             if (msg.type === 'result') {
-              ipcResult = rawMsg as ChildResultMessage;
+              if (terminationReason !== null) return;
+              const resultMsg = rawMsg as ChildResultMessage;
+              ipcResult = resultMsg;
+              if (resultMsg.ok) {
+                const safeData = ensureSerializable(resultMsg.data);
+                sanitizedSuccessData = safeData === undefined ? null : safeData;
+                ipcPayloadBytes = Buffer.byteLength(JSON.stringify(sanitizedSuccessData), 'utf8');
+                if (streamOutputBytes + ipcPayloadBytes > policy.maxOutputBytes) {
+                  triggerKill('output_limit');
+                  return;
+                }
+              }
               if (child.connected) {
                 child.send({ type: 'shutdown' }, () => {
                   // 子进程已退出时忽略
@@ -489,6 +604,33 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
         const finishedAt = new Date(finishedAtMs).toISOString();
         const durationMs = Math.max(0, finishedAtMs - startedAtMs);
         const pidField = child.pid !== undefined ? { pid: child.pid } : {};
+        const outputBytes = streamOutputBytes + ipcPayloadBytes;
+
+        if (terminationReason === 'output_limit') {
+          return {
+            outcome: {
+              status: 'error',
+              code: 'SANDBOX_OUTPUT_LIMIT',
+              retryable: false,
+              message: `Tool "${request.toolName}" exceeded sandbox output limit (${policy.maxOutputBytes} bytes) and was killed`,
+            },
+            telemetry: {
+              backend: this.name,
+              status: 'output_limit',
+              startedAt,
+              finishedAt,
+              durationMs,
+              ...pidField,
+              exitCode,
+              signal: exitSignal,
+              killedProcessTree: true,
+              killReason: 'output_limit',
+              outputBytes,
+              policy,
+              errorCode: 'SANDBOX_OUTPUT_LIMIT',
+            },
+          };
+        }
 
         if (terminationReason === 'timeout') {
           return {
@@ -538,14 +680,73 @@ export class ProcessSandboxBackend implements ToolSandboxBackend {
 
         if (ipcResult !== null) {
           const resultMsg = ipcResult as ChildResultMessage;
+          if (resultMsg.policyViolation) {
+            const violation =
+              typeof resultMsg.policyViolation.violation === 'string' &&
+              resultMsg.policyViolation.violation.length > 0
+                ? resultMsg.policyViolation.violation
+                : 'POLICY_VIOLATION';
+            const violationDetail =
+              typeof resultMsg.policyViolation.detail === 'string' &&
+              resultMsg.policyViolation.detail.length > 0
+                ? resultMsg.policyViolation.detail
+                : 'Sandbox policy violated';
+            return {
+              outcome: {
+                status: 'error',
+                code: 'SANDBOX_POLICY_VIOLATION',
+                retryable: false,
+                message: `Tool "${request.toolName}" violated sandbox policy (${violation}): ${violationDetail}`,
+              },
+              telemetry: {
+                backend: this.name,
+                status: 'policy_violation',
+                startedAt,
+                finishedAt,
+                durationMs,
+                ...pidField,
+                exitCode,
+                signal: exitSignal,
+                killedProcessTree: false,
+                outputBytes,
+                policy,
+                errorCode: 'SANDBOX_POLICY_VIOLATION',
+                violation,
+                violationDetail,
+              },
+            };
+          }
+
           if (resultMsg.ok) {
-            const safeData = ensureSerializable(resultMsg.data);
-            const normalizedData = safeData === undefined ? null : safeData;
-            outputBytes += Buffer.byteLength(JSON.stringify(normalizedData), 'utf8');
+            if (outputBytes > policy.maxOutputBytes) {
+              return {
+                outcome: {
+                  status: 'error',
+                  code: 'SANDBOX_OUTPUT_LIMIT',
+                  retryable: false,
+                  message: `Tool "${request.toolName}" exceeded sandbox output limit (${policy.maxOutputBytes} bytes) and was killed`,
+                },
+                telemetry: {
+                  backend: this.name,
+                  status: 'output_limit',
+                  startedAt,
+                  finishedAt,
+                  durationMs,
+                  ...pidField,
+                  exitCode,
+                  signal: exitSignal,
+                  killedProcessTree,
+                  killReason: 'output_limit',
+                  outputBytes,
+                  policy,
+                  errorCode: 'SANDBOX_OUTPUT_LIMIT',
+                },
+              };
+            }
             const observedLogLines = normalizeObservedLogLines(resultMsg.observedLogLines);
 
             return {
-              outcome: { status: 'success', data: normalizedData },
+              outcome: { status: 'success', data: sanitizedSuccessData },
               ...(observedLogLines.length > 0 ? { observedLogLines } : {}),
               telemetry: {
                 backend: this.name,
