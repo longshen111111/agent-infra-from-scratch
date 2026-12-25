@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './sandbox.js';
 export * from './stable-json.js';
 export * from './retry.js';
 export * from './idempotency.js';
