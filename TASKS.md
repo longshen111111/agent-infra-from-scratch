@@ -94,12 +94,12 @@
 
 ### 整体审查追加任务（仅追加一轮，来源：`reviewer` 报告 `aepi2bknnyhrrqd3mpajxnkm`）
 
-- [>] **T9** 抽取并复用统一记忆文本分词函数，消除 `core/memory.ts` 与 `api/memory-store.ts` 重复实现（`dev-1`）
+- [x] **T9** 抽取并复用统一记忆文本分词函数，消除 `core/memory.ts` 与 `api/memory-store.ts` 重复实现（`dev-1`，`542c747`）
   - 依赖：T8
   - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/memory-store.ts`
   - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；由 `packages/core/src/memory.ts` 导出统一分词函数并在 `apps/api/src/memory-store.ts` 复用（删除重复的 `TOKEN_PATTERN`/`HAN_RUN_PATTERN`/分词逻辑），分词单测与既有 223 项测试全绿。
 
-- [ ] **T10** 对齐 `GET /memories?limit=...` 路由与 Store 上限（`MAX_LIST_LIMIT = 200`）防止超限返回 500
+- [>] **T10** 对齐 `GET /memories?limit=...` 路由与 Store 上限（`MAX_LIST_LIMIT = 200`）防止超限返回 500（`dev-2`）
   - 依赖：T9
   - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/thread-memory-routes.test.ts`
   - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；从 `apps/api/src/memory-store.ts` 导出 `MAX_LIST_LIMIT`，在 `apps/api/src/thread-memory-routes.ts` 校验 `limit <= MAX_LIST_LIMIT` 对超限（如 `limit=201`）返回 `400`（而非 `500`）并补齐会因未校验上限而失败的回归测试。
