@@ -353,6 +353,44 @@ describe('PgMemoryStore (real PostgreSQL 16)', () => {
     );
   });
 
+  it('uses PostgreSQL content_tsv GIN column to match non-ASCII non-Han lexical tokens', async () => {
+    const idxRes = await pool.query<{ indexdef: string }>(
+      `
+      SELECT indexdef
+      FROM pg_indexes
+      WHERE schemaname = current_schema()
+        AND tablename = 'memory_items'
+        AND indexname = 'idx_memory_items_content_tsv'
+      `,
+    );
+    expect(idxRes.rows).toHaveLength(1);
+    expect(idxRes.rows[0]!.indexdef.toLowerCase()).toContain('using gin (content_tsv)');
+
+    await pgStore.upsertMemory({
+      resourceId: 'res_tsv',
+      kind: 'semantic',
+      content: 'сбой авторизации шлюза платежей',
+      importance: 0.4,
+    });
+    await pgStore.upsertMemory({
+      resourceId: 'res_tsv',
+      kind: 'semantic',
+      content: 'обновление цвета кнопки главной страницы',
+      importance: 0.4,
+    });
+
+    const hits = await pgStore.searchMemories({
+      resourceId: 'res_tsv',
+      query: 'сбой авторизации',
+      minScore: 0.05,
+    });
+    expect(hits).toHaveLength(1);
+    expect(hits[0]!.record.content).toBe('сбой авторизации шлюза платежей');
+    expect(hits[0]!.vectorScore).toBe(0);
+    expect(hits[0]!.lexicalScore).toBe(1);
+    expect(hits[0]!.score).toBe(computeHybridScore(0, 1, 0.4));
+  });
+
   it('excludes expired memories by default and returns them when includeExpired is true', async () => {
     const expiredAt = '2026-05-01T00:00:00.000Z';
     const now = new Date('2026-05-01T00:00:00.000Z');

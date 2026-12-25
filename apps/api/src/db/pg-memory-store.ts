@@ -250,7 +250,8 @@ export class PgMemoryStore implements MemoryStore {
     for (const row of res.rows) {
       const itemVec = parseEmbeddingVector(row.embedding_json, row.memory_id);
       const vectorScore = Math.max(0, cosineSimilarity(queryVec, itemVec));
-      const lexicalScore = computeLexicalScore(valid.query, row.content);
+      const tokenScore = computeLexicalScore(valid.query, row.content);
+      const lexicalScore = row.tsv_matched ? Math.max(tokenScore, 1) : tokenScore;
       const importance = Number(row.importance);
       const score = computeHybridScore(vectorScore, lexicalScore, importance);
       if (score < valid.minScore) {
