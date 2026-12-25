@@ -1,6 +1,6 @@
 ## 门禁
 
-完成的唯一证据是 verify 通过。命令：`<第一条任务确定后写在这里>`
+完成的唯一证据是 verify 通过。命令：`node scripts/verify.mjs`
 
 verify 在 Windows、macOS、Linux 上是同一条命令：用项目自己的语言或任务运行器写，不用 shell 脚本，不写死路径分隔符和系统命令。CI 在这三个系统上各跑一遍 verify。
 

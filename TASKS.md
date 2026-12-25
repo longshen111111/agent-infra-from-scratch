@@ -33,7 +33,7 @@
 
 ## 任务清单
 
-- [>] **T1** 建立最小版跨平台 `verify` 脚本并写入 `AGENTS.md` 门禁（`dev-1`）
+- [x] **T1** 建立最小版跨平台 `verify` 脚本并写入 `AGENTS.md` 门禁（`dev-1`，`d89ff73`）
   - 依赖：无
   - 预计改动文件：`scripts/verify.mjs`, `package.json`, `AGENTS.md`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，依次通过 `tsc --noEmit` 与既有 41 项测试（PG 使用自动创建并自动清理的临时隔离库，不扫描 `.cindy-worktrees/`），且 `AGENTS.md` 门禁命令已填入 `node scripts/verify.mjs`。
