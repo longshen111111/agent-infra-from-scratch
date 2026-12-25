@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import type { DecideApprovalParams, DecideApprovalResult } from '../approvals.js';
 import { isTerminalStatus } from '../state-machine.js';
 import type { RunRecord, RunStore } from '../run-store.js';
 import type { CancelRunResult, CreateRunInput } from '../run-manager.js';
@@ -11,6 +12,7 @@ import type { CancelRunResult, CreateRunInput } from '../run-manager.js';
 export interface RunController {
   createRun(input: CreateRunInput): Promise<RunRecord>;
   cancelRun(runId: string): Promise<CancelRunResult | null>;
+  decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
 }
 
 export interface DistributedCreateRunInput extends CreateRunInput {
@@ -20,6 +22,7 @@ export interface DistributedCreateRunInput extends CreateRunInput {
 export interface DistributedRunManagerOptions {
   store: RunStore;
   defaultMaxAttempts?: number;
+  defaultApprovalTimeoutMs?: number;
 }
 
 const MAX_CANCEL_CAS_RETRIES = 5;
@@ -40,10 +43,12 @@ const MAX_CANCEL_CAS_RETRIES = 5;
 export class DistributedRunManager implements RunController {
   private readonly store: RunStore;
   private readonly defaultMaxAttempts?: number;
+  private readonly defaultApprovalTimeoutMs?: number;
 
   constructor(options: DistributedRunManagerOptions) {
     this.store = options.store;
     this.defaultMaxAttempts = options.defaultMaxAttempts;
+    this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
   }
 
   async getRun(runId: string): Promise<RunRecord | undefined> {
@@ -54,6 +59,7 @@ export class DistributedRunManager implements RunController {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
     const maxAttempts = input.maxAttempts ?? this.defaultMaxAttempts;
+    const approvalTimeoutMs = input.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs;
 
     const { run } = await this.store.createRunWithEvent(
       {
@@ -63,6 +69,7 @@ export class DistributedRunManager implements RunController {
         systemPrompt: input.systemPrompt,
         budget: input.budget,
         ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+        ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
         createdAt: now,
         updatedAt: now,
       },
@@ -71,6 +78,10 @@ export class DistributedRunManager implements RunController {
     );
 
     return run;
+  }
+
+  async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    return this.store.decideApproval(params);
   }
 
   async cancelRun(runId: string): Promise<CancelRunResult | null> {
@@ -110,6 +121,30 @@ export class DistributedRunManager implements RunController {
           return { run: res.run, changed: true, alreadyTerminal: false };
         }
         // CAS 未命中（例如 Worker 刚刚将该任务从 queued 抢占为 running）：重新读取最新状态再处理
+        continue;
+      }
+
+      if (current.status === 'waiting_approval') {
+        const res = await this.store.transitionRunWithEvent({
+          runId,
+          expectedStatuses: ['waiting_approval'],
+          to: 'cancelled',
+          patch: {
+            stopReason: 'cancelled',
+            finishedAt: new Date().toISOString(),
+          },
+          eventType: 'run.cancelled',
+          eventPayload: {
+            status: 'cancelled',
+            reason: 'Cancelled while waiting for approval',
+          },
+        });
+        if (!res) {
+          return null;
+        }
+        if (res.applied) {
+          return { run: res.run, changed: true, alreadyTerminal: false };
+        }
         continue;
       }
 

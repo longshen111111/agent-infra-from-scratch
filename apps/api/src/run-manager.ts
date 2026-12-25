@@ -11,6 +11,7 @@ import {
   type ToolDefinition,
 } from '@agent-infra/core';
 import { mapLoopEvent } from './loop-events.js';
+import type { DecideApprovalParams, DecideApprovalResult } from './approvals.js';
 import { isTerminalStatus } from './state-machine.js';
 import type { RunRecord, RunStore } from './run-store.js';
 
@@ -18,6 +19,7 @@ export interface CreateRunInput {
   userPrompt: string;
   systemPrompt?: string;
   budget?: Partial<BudgetConfig>;
+  approvalTimeoutMs?: number;
 }
 
 export interface CancelRunResult {
@@ -46,6 +48,7 @@ export interface RunManagerOptions {
   createTools?: (input: CreateRunInput, context?: { runId: string; resumed: boolean }) => ToolDefinition[];
   defaultBudget?: BudgetConfig;
   llmRetryPolicy?: Partial<RetryPolicy>;
+  defaultApprovalTimeoutMs?: number;
 }
 
 const DEFAULT_BUDGET: BudgetConfig = {
@@ -67,11 +70,13 @@ const DEFAULT_BUDGET: BudgetConfig = {
 export class RunManager {
   private readonly store: RunStore;
   private readonly executor: RunExecutor;
+  private readonly defaultApprovalTimeoutMs?: number;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly inFlightExecutions = new Map<string, Promise<void>>();
 
   constructor(options: RunManagerOptions) {
     this.store = options.store;
+    this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
     const defaultBudget = options.defaultBudget ?? DEFAULT_BUDGET;
     const llmRetryPolicy = options.llmRetryPolicy;
 
@@ -127,6 +132,7 @@ export class RunManager {
   async createRun(input: CreateRunInput): Promise<RunRecord> {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
+    const approvalTimeoutMs = input.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs;
 
     const { run } = await this.store.createRunWithEvent(
       {
@@ -135,6 +141,7 @@ export class RunManager {
         userPrompt: input.userPrompt,
         systemPrompt: input.systemPrompt,
         budget: input.budget,
+        ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
         createdAt: now,
         updatedAt: now,
       },
@@ -144,10 +151,37 @@ export class RunManager {
 
     // Fire-and-forget 异步调度：HTTP 接口立即返回 202，不阻塞在循环上
     setImmediate(() => {
-      void this.launchRun(runId, input, false);
+      void this.launchRun(
+        runId,
+        {
+          ...input,
+          ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
+        },
+        false,
+      );
     });
 
     return run;
+  }
+
+  async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
+    const result = await this.store.decideApproval(params);
+    if (result.kind === 'applied') {
+      const { run } = result;
+      setImmediate(() => {
+        void this.launchRun(
+          run.runId,
+          {
+            userPrompt: run.userPrompt,
+            systemPrompt: run.systemPrompt,
+            budget: run.budget,
+            approvalTimeoutMs: run.approvalTimeoutMs,
+          },
+          false,
+        );
+      });
+    }
+    return result;
   }
 
   /**
@@ -188,6 +222,7 @@ export class RunManager {
         userPrompt: run.userPrompt,
         systemPrompt: run.systemPrompt,
         budget: run.budget,
+        approvalTimeoutMs: run.approvalTimeoutMs,
       };
       const isResume = run.status === 'running';
       recoveredIds.push(run.runId);
@@ -207,6 +242,7 @@ export class RunManager {
       userPrompt: run.userPrompt,
       systemPrompt: run.systemPrompt,
       budget: run.budget,
+      approvalTimeoutMs: run.approvalTimeoutMs,
     };
     await this.launchRun(runId, input, run.status === 'running');
     return this.store.getRun(runId);
@@ -244,6 +280,29 @@ export class RunManager {
         return { run: res.run, changed: true, alreadyTerminal: false };
       }
       // 并发窗口：期间状态已变，按最新状态重新决策
+      return this.cancelRun(runId);
+    }
+
+    // waiting_approval 阶段取消：无占用槽位，直接原子迁入 cancelled（事务内同步取消 pending 审批单）
+    if (current.status === 'waiting_approval') {
+      const res = await this.store.transitionRunWithEvent({
+        runId,
+        expectedStatuses: ['waiting_approval'],
+        to: 'cancelled',
+        patch: {
+          stopReason: 'aborted',
+          finishedAt: new Date().toISOString(),
+        },
+        eventType: 'run.cancelled',
+        eventPayload: {
+          status: 'cancelled',
+          reason: 'Cancelled while waiting for approval',
+        },
+      });
+      if (!res) return null;
+      if (res.applied) {
+        return { run: res.run, changed: true, alreadyTerminal: false };
+      }
       return this.cancelRun(runId);
     }
 
@@ -301,6 +360,8 @@ export class RunManager {
         restoredMessages: initialState?.messages.length ?? 0,
       });
     } else {
+      initialState = await this.store.loadRecoveryState(runId);
+      const isApprovalResume = initialState !== undefined;
       // 竞态守卫：单事务原子校验 queued -> running，若排队期间已被取消则绝不启动执行
       const started = await this.store.transitionRunWithEvent({
         runId,
@@ -309,8 +370,14 @@ export class RunManager {
         patch: {
           startedAt: new Date().toISOString(),
         },
-        eventType: 'run.started',
-        eventPayload: { status: 'running' },
+        eventType: isApprovalResume ? 'run.resumed' : 'run.started',
+        eventPayload: isApprovalResume
+          ? {
+              status: 'running',
+              resumedFromStep: initialState!.stepCount,
+              restoredMessages: initialState!.messages.length,
+            }
+          : { status: 'running' },
       });
       if (!started || !started.applied) {
         return;
@@ -408,7 +475,20 @@ export class RunManager {
     }
 
     if (outcome.status === 'suspended') {
-      throw new Error('Tool approval suspension is not yet wired in this runtime');
+      const expiresAt =
+        current.approvalTimeoutMs !== undefined
+          ? new Date(Date.now() + current.approvalTimeoutMs).toISOString()
+          : undefined;
+      await this.store.suspendRunForApproval({
+        runId,
+        approvalId: outcome.pendingApproval.approvalId,
+        step: outcome.pendingApproval.step,
+        toolCallId: outcome.pendingApproval.toolCall.id,
+        toolName: outcome.pendingApproval.toolCall.name,
+        arguments: outcome.pendingApproval.toolCall.arguments,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      });
+      return;
     }
 
     if (outcome.status === 'stopped') {

@@ -16,6 +16,14 @@ const CreateRunBodySchema = z.object({
     })
     .optional(),
   maxAttempts: z.number().int().min(1).optional(),
+  approvalTimeoutMs: z.number().int().min(1).optional(),
+});
+
+const DecideApprovalBodySchema = z.object({
+  decision: z.enum(['approved', 'rejected']),
+  decidedBy: z.string().trim().min(1).optional(),
+  comment: z.string().optional(),
+  idempotencyKey: z.string().trim().min(1).optional(),
 });
 
 export interface CreateRunServerOptions {
@@ -49,10 +57,13 @@ async function readJsonBody(req: IncomingMessage): Promise<unknown> {
  * 模块 2：基于原生 node:http 的异步 Run API 服务器
  *
  * 路由表：
- *   POST /runs             -> 202 Accepted + { runId, status: 'queued' }
- *   GET  /runs/:id         -> 200 OK + RunRecord 快照
- *   GET  /runs/:id/events  -> 200 OK (text/event-stream) SSE 进度流与断线续传
- *   POST /runs/:id/cancel  -> 200 OK + 取消结果（遵循状态机与终态幂等保护）
+ *   POST /runs                        -> 202 Accepted + { runId, status: 'queued' }
+ *   GET  /runs/:id                    -> 200 OK + RunRecord 快照
+ *   GET  /runs/:id/events             -> 200 OK (text/event-stream) SSE 进度流与断线续传
+ *   POST /runs/:id/cancel             -> 200 OK + 取消结果（遵循状态机与终态幂等保护）
+ *   GET  /runs/:id/approvals          -> 200 OK + { runId, approvals }
+ *   GET  /approvals/:approvalId       -> 200 OK + ApprovalRecord 详情
+ *   POST /approvals/:approvalId/decision -> 200 OK / 409 Conflict 人工审批决策
  */
 export function createRunServer(options: CreateRunServerOptions): Server {
   const { store, manager, heartbeatMs, eventBus, sseFallbackPollMs } = options;
@@ -129,6 +140,80 @@ export function createRunServer(options: CreateRunServerOptions): Server {
           changed: result.changed,
           alreadyTerminal: result.alreadyTerminal,
         });
+        return;
+      }
+
+      // 3.5 GET /runs/:id/approvals -> 查询 Run 关联的全部审批单
+      const runApprovalsMatch = /^\/runs\/([^/]+)\/approvals$/.exec(pathname);
+      if (method === 'GET' && runApprovalsMatch) {
+        const runId = decodeURIComponent(runApprovalsMatch[1]!);
+        const run = await store.getRun(runId);
+        if (!run) {
+          sendJson(res, 404, { error: `Run "${runId}" not found` });
+          return;
+        }
+        const approvals = await store.listApprovalsByRun(runId);
+        sendJson(res, 200, { runId, approvals });
+        return;
+      }
+
+      // 3.6 POST /approvals/:approvalId/decision -> 提交审批决策并触发恢复入队
+      const decideApprovalMatch = /^\/approvals\/([^/]+)\/decision$/.exec(pathname);
+      if (method === 'POST' && decideApprovalMatch) {
+        const approvalId = decodeURIComponent(decideApprovalMatch[1]!);
+        let rawBody: unknown;
+        try {
+          rawBody = await readJsonBody(req);
+        } catch {
+          sendJson(res, 400, { error: 'Invalid JSON request body' });
+          return;
+        }
+
+        const parsed = DecideApprovalBodySchema.safeParse(rawBody);
+        if (!parsed.success) {
+          sendJson(res, 400, {
+            error: 'Invalid request payload',
+            issues: parsed.error.issues.map(i => `${i.path.join('.') || 'root'}: ${i.message}`),
+          });
+          return;
+        }
+
+        const result = await manager.decideApproval({
+          approvalId,
+          ...parsed.data,
+        });
+        if (result.kind === 'not_found') {
+          sendJson(res, 404, { error: `Approval "${approvalId}" not found` });
+          return;
+        }
+        if (result.kind === 'conflict') {
+          sendJson(res, 409, {
+            error: `Approval "${approvalId}" cannot be decided (approvalStatus=${result.approval.status}, runStatus=${result.run.status})`,
+            approvalStatus: result.approval.status,
+            runStatus: result.run.status,
+          });
+          return;
+        }
+        const isApplied = result.kind === 'applied';
+        sendJson(res, 200, {
+          approval: result.approval,
+          run: { runId: result.run.runId, status: result.run.status },
+          changed: isApplied,
+          alreadyDecided: !isApplied,
+        });
+        return;
+      }
+
+      // 3.7 GET /approvals/:approvalId -> 查询单条审批单详情
+      const getApprovalMatch = /^\/approvals\/([^/]+)$/.exec(pathname);
+      if (method === 'GET' && getApprovalMatch) {
+        const approvalId = decodeURIComponent(getApprovalMatch[1]!);
+        const approval = await store.getApproval(approvalId);
+        if (!approval) {
+          sendJson(res, 404, { error: `Approval "${approvalId}" not found` });
+          return;
+        }
+        sendJson(res, 200, approval);
         return;
       }
 

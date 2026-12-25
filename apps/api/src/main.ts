@@ -49,6 +49,12 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -157,6 +163,7 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
   const port = parsePositiveInt(env.PORT, 3000);
   const host = env.HOST ?? '127.0.0.1';
   const stepDelayMs = parsePositiveInt(env.DEMO_STEP_DELAY_MS, 1200);
+  const defaultApprovalTimeoutMs = parseOptionalPositiveInt(env.APPROVAL_TIMEOUT_MS);
 
   if (mode === 'single') {
     let store: RunStore;
@@ -177,6 +184,7 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
       createModel: () => createDemoModel(stepDelayMs),
       createTools: () => createDemoTools(stepDelayMs),
       llmRetryPolicy: { maxAttempts: 3, baseDelayMs: 100 },
+      defaultApprovalTimeoutMs,
     });
 
     if (databaseUrl) {
@@ -199,6 +207,9 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
       console.log(`  GET  http://${host}:${port}/runs/:id`);
       console.log(`  GET  http://${host}:${port}/runs/:id/events`);
       console.log(`  POST http://${host}:${port}/runs/:id/cancel`);
+      console.log(`  GET  http://${host}:${port}/runs/:id/approvals`);
+      console.log(`  GET  http://${host}:${port}/approvals/:approvalId`);
+      console.log(`  POST http://${host}:${port}/approvals/:approvalId/decision`);
     });
 
     registerSignalHandlers(async () => {
@@ -221,7 +232,7 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
     });
     await eventBus.start();
 
-    const manager = new DistributedRunManager({ store });
+    const manager = new DistributedRunManager({ store, defaultApprovalTimeoutMs });
     const server = createRunServer({
       store,
       manager,
@@ -237,6 +248,9 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
       console.log(`  GET  http://${host}:${port}/runs/:id`);
       console.log(`  GET  http://${host}:${port}/runs/:id/events`);
       console.log(`  POST http://${host}:${port}/runs/:id/cancel`);
+      console.log(`  GET  http://${host}:${port}/runs/:id/approvals`);
+      console.log(`  GET  http://${host}:${port}/approvals/:approvalId`);
+      console.log(`  POST http://${host}:${port}/approvals/:approvalId/decision`);
     });
 
     registerSignalHandlers(async () => {
