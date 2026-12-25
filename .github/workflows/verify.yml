@@ -1,0 +1,133 @@
+name: verify
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Start PostgreSQL 16 (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name pg16 \
+            -e POSTGRES_USER=agent_infra \
+            -e POSTGRES_PASSWORD=agent_infra_dev \
+            -e POSTGRES_DB=agent_infra \
+            -p 5432:5432 \
+            postgres:16-alpine
+          for i in $(seq 1 30); do
+            if docker exec pg16 pg_isready -U agent_infra -d agent_infra >/dev/null 2>&1; then
+              echo "PostgreSQL 16 is ready."
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pg16 || true
+          echo "PostgreSQL 16 failed to become ready in time." >&2
+          exit 1
+
+      - name: Start PostgreSQL 16 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install postgresql@16
+          PGBIN="$(brew --prefix postgresql@16)/bin"
+          PGDATA="${RUNNER_TEMP}/pg16-data"
+          PGLOG="${RUNNER_TEMP}/pg16.log"
+          "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust --encoding=UTF8
+          "$PGBIN/pg_ctl" -D "$PGDATA" -l "$PGLOG" -o "-p 5432 -k /tmp -h 127.0.0.1" start
+          ready=0
+          for i in $(seq 1 30); do
+            if "$PGBIN/pg_isready" -h 127.0.0.1 -p 5432 -U postgres >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            cat "$PGLOG" || true
+            echo "PostgreSQL 16 failed to become ready in time." >&2
+            exit 1
+          fi
+          "$PGBIN/psql" -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres \
+            -c "CREATE ROLE agent_infra WITH LOGIN SUPERUSER CREATEDB PASSWORD 'agent_infra_dev';" \
+            -c "CREATE DATABASE agent_infra OWNER agent_infra;"
+
+      - name: Start PostgreSQL 16 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pgBin = if ($env:PGBIN -and (Test-Path $env:PGBIN)) {
+            $env:PGBIN
+          } elseif (Test-Path 'C:\Program Files\PostgreSQL\16\bin') {
+            'C:\Program Files\PostgreSQL\16\bin'
+          } else {
+            choco install postgresql16 --params '/Password:agent_infra_dev' --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install postgresql16 failed with exit code $LASTEXITCODE" }
+            'C:\Program Files\PostgreSQL\16\bin'
+          }
+          if (-not (Test-Path (Join-Path $pgBin 'initdb.exe'))) {
+            throw "PostgreSQL 16 binaries not found at $pgBin"
+          }
+          Get-Service -Name 'postgresql*' -ErrorAction SilentlyContinue | Stop-Service -Force -ErrorAction SilentlyContinue
+          $pgData = Join-Path $env:RUNNER_TEMP 'pg16-data'
+          $pgLog = Join-Path $env:RUNNER_TEMP 'pg16.log'
+          & (Join-Path $pgBin 'initdb.exe') -D $pgData -U postgres --auth=trust --encoding=UTF8
+          if ($LASTEXITCODE -ne 0) { throw "initdb failed with exit code $LASTEXITCODE" }
+          & (Join-Path $pgBin 'pg_ctl.exe') -D $pgData -l $pgLog -o '-p 5432 -h 127.0.0.1' -w start
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path $pgLog) { Get-Content $pgLog }
+            throw "pg_ctl start failed with exit code $LASTEXITCODE"
+          }
+          $ready = $false
+          for ($i = 0; $i -lt 30; $i++) {
+            & (Join-Path $pgBin 'pg_isready.exe') -h 127.0.0.1 -p 5432 -U postgres | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              $ready = $true
+              break
+            }
+            Start-Sleep -Seconds 1
+          }
+          if (-not $ready) {
+            if (Test-Path $pgLog) { Get-Content $pgLog }
+            throw 'PostgreSQL 16 failed to become ready in time.'
+          }
+          $psql = Join-Path $pgBin 'psql.exe'
+          & $psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE ROLE agent_infra WITH LOGIN SUPERUSER CREATEDB PASSWORD 'agent_infra_dev';"
+          if ($LASTEXITCODE -ne 0) { throw "CREATE ROLE failed with exit code $LASTEXITCODE" }
+          & $psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d postgres -c "CREATE DATABASE agent_infra OWNER agent_infra;"
+          if ($LASTEXITCODE -ne 0) { throw "CREATE DATABASE failed with exit code $LASTEXITCODE" }
+
+      - name: Run verify gate
+        env:
+          TEST_DATABASE_URL: postgresql://agent_infra:agent_infra_dev@127.0.0.1:5432/agent_infra
+        run: node scripts/verify.mjs
