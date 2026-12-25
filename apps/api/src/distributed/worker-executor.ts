@@ -1,6 +1,8 @@
 import {
   runAgentLoop,
   type BudgetConfig,
+  type ContextCompactor,
+  type ContextPolicy,
   type LanguageModel,
   type LoopInitialState,
   type LoopOutcome,
@@ -8,11 +10,19 @@ import {
   type ToolDefinition,
   type ToolSandboxBackend,
 } from '@agent-infra/core';
+import {
+  assembleRunContext,
+  buildTurnAssistantSummary,
+  finalizeRunThreadAndMemory,
+  type ThreadSummaryMode,
+} from '../context-assembly.js';
 import type { PgRunStore } from '../db/pg-run-store.js';
 import { mapLoopEvent } from '../loop-events.js';
+import type { MemoryStore } from '../memory-store.js';
 import type { ClaimedRun, RunRecord } from '../run-store.js';
 import type { SandboxAuditStore } from '../sandbox-audit.js';
 import { InvalidRunTransitionError } from '../state-machine.js';
+import type { ThreadRecord, ThreadStore } from '../thread-store.js';
 import { isLeaseLostError, LeaseLostError, type RunFence } from './fencing.js';
 
 export interface WorkerRunContext {
@@ -40,6 +50,16 @@ export interface WorkerExecutionDeps {
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   sandboxBackend?: ToolSandboxBackend;
   sandboxAuditStore?: SandboxAuditStore;
+  threadStore?: ThreadStore;
+  memoryStore?: MemoryStore;
+  contextPolicy?: ContextPolicy;
+  compactionModel?: LanguageModel;
+  contextCompactor?: ContextCompactor;
+  threadSummaryMode?: ThreadSummaryMode;
+  maxHistoryTurns?: number;
+  memoryTopK?: number;
+  memoryMinScore?: number;
+  scheduleThreadCompaction?: (threadId: string) => void;
   defaultSystemPrompt?: string;
   defaultApprovalTimeoutMs?: number;
   defaultBudget: BudgetConfig;
@@ -134,6 +154,7 @@ export async function executeClaimedRun(
     deps.reportError(err);
   }
 
+  let thread: ThreadRecord | undefined;
   try {
     const initialState = await deps.store.loadRecoveryState(run.runId);
     ensureLeaseAlive(active);
@@ -145,9 +166,31 @@ export async function executeClaimedRun(
       deps.onCancelSignal(run.runId);
     }
     if (active.abortKind === 'cancel') {
-      await finalizeCancelledBeforeLoop(deps, active, initialState);
+      await finalizeCancelledBeforeLoop(deps, active, run, initialState);
       return;
     }
+
+    const emitFencedEvent = async (
+      type: Parameters<typeof deps.store.appendEvent>[1],
+      payload: Record<string, unknown>,
+    ): Promise<void> => {
+      ensureLeaseAlive(active);
+      await deps.store.appendEvent(run.runId, type, payload, fence);
+    };
+
+    const assembled = await assembleRunContext({
+      runId: run.runId,
+      userPrompt: run.userPrompt,
+      isRecovery: Boolean(initialState),
+      threadStore: deps.threadStore,
+      memoryStore: deps.memoryStore,
+      maxHistoryTurns: deps.maxHistoryTurns,
+      memoryTopK: deps.memoryTopK,
+      memoryMinScore: deps.memoryMinScore,
+      emitEvent: emitFencedEvent,
+    });
+    ensureLeaseAlive(active);
+    thread = assembled.thread;
 
     const ctx: WorkerRunContext = { run, fence, isRecovery };
     const model = deps.modelFactory ? deps.modelFactory(ctx) : deps.model!;
@@ -171,6 +214,24 @@ export async function executeClaimedRun(
       abortSignal: active.abortController.signal,
       initialState,
       llmRetryPolicy: deps.llmRetryPolicy,
+      ...(assembled.thread ? { threadId: assembled.thread.threadId } : {}),
+      ...(assembled.priorMessages ? { priorMessages: assembled.priorMessages } : {}),
+      ...(assembled.threadSummary !== undefined ? { threadSummary: assembled.threadSummary } : {}),
+      ...(assembled.recalledMemories ? { recalledMemories: assembled.recalledMemories } : {}),
+      ...(assembled.initialCompactionState
+        ? { initialCompactionState: assembled.initialCompactionState }
+        : {}),
+      ...(deps.contextPolicy ? { contextPolicy: deps.contextPolicy } : {}),
+      ...(deps.compactionModel ? { compactionModel: deps.compactionModel } : {}),
+      ...(deps.contextCompactor ? { contextCompactor: deps.contextCompactor } : {}),
+      ...(deps.threadStore
+        ? {
+            onCompaction: async state => {
+              ensureLeaseAlive(active);
+              await deps.threadStore!.saveRunCompaction(run.runId, state, fence);
+            },
+          }
+        : {}),
       ...(deps.sandboxBackend ? { sandboxBackend: deps.sandboxBackend } : {}),
       ...(deps.sandboxAuditStore
         ? {
@@ -191,15 +252,47 @@ export async function executeClaimedRun(
       },
     });
 
-    await finalizeFromOutcome(deps, active, outcome, run);
+    await finalizeFromOutcome(deps, active, outcome, run, thread);
   } catch (err) {
-    await finalizeFromError(deps, active, err);
+    await finalizeFromError(deps, active, run, err, thread);
   }
+}
+
+async function finalizeNonCompletedThread(
+  deps: WorkerExecutionDeps,
+  active: ActiveRunState,
+  run: RunRecord,
+  params: {
+    status: 'failed' | 'cancelled';
+    stopReason?: string;
+    errorMessage?: string;
+    thread?: ThreadRecord;
+  },
+): Promise<void> {
+  if (!deps.threadStore) {
+    return;
+  }
+  await finalizeRunThreadAndMemory({
+    runId: active.runId,
+    userPrompt: run.userPrompt,
+    status: params.status,
+    stopReason: params.stopReason,
+    errorMessage: params.errorMessage,
+    thread: params.thread,
+    threadStore: deps.threadStore,
+    fence: active.fence,
+    threadSummaryMode: deps.threadSummaryMode ?? 'async',
+    maxHistoryTurns: deps.maxHistoryTurns,
+    contextCompactor: deps.contextCompactor,
+    compactionModel: deps.compactionModel,
+    llmRetryPolicy: deps.llmRetryPolicy,
+  });
 }
 
 async function finalizeCancelledBeforeLoop(
   deps: WorkerExecutionDeps,
   active: ActiveRunState,
+  run: RunRecord,
   initialState?: LoopInitialState,
 ): Promise<void> {
   if (active.abortKind === 'lease_lost' || isLeaseLostError(active.abortController.signal.reason)) {
@@ -215,6 +308,10 @@ async function finalizeCancelledBeforeLoop(
   }
 
   try {
+    await finalizeNonCompletedThread(deps, active, run, {
+      status: 'cancelled',
+      stopReason: 'cancelled',
+    });
     await transitionToCancelled(
       deps,
       active,
@@ -244,6 +341,7 @@ async function finalizeFromOutcome(
   active: ActiveRunState,
   outcome: LoopOutcome,
   run: RunRecord,
+  thread?: ThreadRecord,
 ): Promise<void> {
   const { runId, fence } = active;
 
@@ -270,6 +368,11 @@ async function finalizeFromOutcome(
       (outcome.status === 'suspended' && active.abortController.signal.aborted) ||
       (outcome.status === 'stopped' && outcome.stopReason === 'aborted')
     ) {
+      await finalizeNonCompletedThread(deps, active, run, {
+        status: 'cancelled',
+        stopReason: 'cancelled',
+        thread,
+      });
       await transitionToCancelled(
         deps,
         active,
@@ -308,6 +411,11 @@ async function finalizeFromOutcome(
         });
       } catch (err) {
         if (err instanceof InvalidRunTransitionError && err.from === 'cancelling') {
+          await finalizeNonCompletedThread(deps, active, run, {
+            status: 'cancelled',
+            stopReason: 'cancelled',
+            thread,
+          });
           await transitionToCancelled(
             deps,
             active,
@@ -333,6 +441,57 @@ async function finalizeFromOutcome(
     }
 
     if (outcome.status === 'completed') {
+      const latestBeforeFinalize = await deps.store.getRun(runId);
+      ensureLeaseAlive(active);
+      if (latestBeforeFinalize?.status === 'cancelling') {
+        await finalizeNonCompletedThread(deps, active, run, {
+          status: 'cancelled',
+          stopReason: 'cancelled',
+          thread,
+        });
+        await transitionToCancelled(
+          deps,
+          active,
+          {
+            stopReason: 'cancelled',
+            stepCount: outcome.stepCount,
+            usage: outcome.usage,
+            finishedAt,
+          },
+          {
+            status: 'cancelled',
+            stopReason: 'cancelled',
+            stepCount: outcome.stepCount,
+          },
+        );
+        active.finalized = true;
+        return;
+      }
+
+      const finalizeResult =
+        deps.threadStore || deps.memoryStore
+          ? await finalizeRunThreadAndMemory({
+              runId,
+              userPrompt: run.userPrompt,
+              status: 'completed',
+              report: outcome.report,
+              stopReason: outcome.stopReason,
+              thread,
+              threadStore: deps.threadStore,
+              memoryStore: deps.memoryStore,
+              fence,
+              emitEvent: async (type, payload) => {
+                ensureLeaseAlive(active);
+                await deps.store.appendEvent(runId, type, payload, fence);
+              },
+              threadSummaryMode: deps.threadSummaryMode ?? 'async',
+              maxHistoryTurns: deps.maxHistoryTurns,
+              contextCompactor: deps.contextCompactor,
+              compactionModel: deps.compactionModel,
+              llmRetryPolicy: deps.llmRetryPolicy,
+            })
+          : undefined;
+
       const res = await deps.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running'],
@@ -355,6 +514,19 @@ async function finalizeFromOutcome(
         },
       });
       if (res && !res.applied && res.run.status === 'cancelling') {
+        if (deps.threadStore) {
+          await deps.threadStore.completeTurn(
+            {
+              runId,
+              status: 'cancelled',
+              assistantSummary: buildTurnAssistantSummary({
+                status: 'cancelled',
+                stopReason: 'cancelled',
+              }),
+            },
+            fence,
+          );
+        }
         await transitionToCancelled(
           deps,
           active,
@@ -370,12 +542,23 @@ async function finalizeFromOutcome(
             stepCount: outcome.stepCount,
           },
         );
+        active.finalized = true;
+        return;
+      }
+      if (res?.applied && finalizeResult?.needsAsyncRollingSummary && finalizeResult.threadId) {
+        deps.scheduleThreadCompaction?.(finalizeResult.threadId);
       }
       active.finalized = true;
       return;
     }
 
     if (outcome.status === 'stopped') {
+      await finalizeNonCompletedThread(deps, active, run, {
+        status: 'failed',
+        stopReason: outcome.stopReason,
+        errorMessage: outcome.reasonDetail,
+        thread,
+      });
       await deps.store.transitionRunWithEvent({
         runId,
         expectedStatuses: ['running', 'cancelling'],
@@ -415,7 +598,9 @@ async function finalizeFromOutcome(
 async function finalizeFromError(
   deps: WorkerExecutionDeps,
   active: ActiveRunState,
+  run: RunRecord,
   err: unknown,
+  thread?: ThreadRecord,
 ): Promise<void> {
   const { runId, fence } = active;
 
@@ -443,6 +628,12 @@ async function finalizeFromError(
 
   try {
     if (active.abortKind === 'cancel') {
+      await finalizeNonCompletedThread(deps, active, run, {
+        status: 'cancelled',
+        stopReason: 'cancelled',
+        errorMessage: message,
+        thread,
+      });
       await transitionToCancelled(
         deps,
         active,
@@ -461,6 +652,12 @@ async function finalizeFromError(
       return;
     }
 
+    await finalizeNonCompletedThread(deps, active, run, {
+      status: 'failed',
+      stopReason: 'error',
+      errorMessage: message,
+      thread,
+    });
     await deps.store.transitionRunWithEvent({
       runId,
       expectedStatuses: ['running', 'cancelling'],
