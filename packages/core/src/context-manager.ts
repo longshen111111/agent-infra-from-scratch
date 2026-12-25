@@ -1,6 +1,13 @@
 import type { RecalledMemory } from './memory.js';
-import { withRetry, type RetryPolicy, type RetryScheduledInfo } from './retry.js';
-import type { CompactionMode, CompactionState, LanguageModel, Message, TokenUsage } from './types.js';
+import { isAbortError, withRetry, type RetryPolicy, type RetryScheduledInfo } from './retry.js';
+import type {
+  CompactionMode,
+  CompactionState,
+  LanguageModel,
+  LoopProgressEvent,
+  Message,
+  TokenUsage,
+} from './types.js';
 
 export type { CompactionMode, CompactionState } from './types.js';
 
@@ -332,9 +339,10 @@ export function buildActiveContextView(params: {
   };
 }
 
-export function selectDroppedGroupCount(
+function selectDroppedGroupCountForTarget(
   view: ActiveContextView,
   policy: ResolvedContextPolicy,
+  targetTokens: number,
 ): number {
   const maxEvictableGroups = Math.max(0, view.projectedGroups.length - policy.preserveRecentGroups);
   if (maxEvictableGroups === 0) {
@@ -362,12 +370,19 @@ export function selectDroppedGroupCount(
   while (droppedGroupCount < maxEvictableGroups) {
     remainingGroupTokens -= groupTokens[droppedGroupCount]!;
     droppedGroupCount += 1;
-    if (leadingTokens + projectedSummaryTokens + remainingGroupTokens <= policy.maxContextTokens) {
+    if (leadingTokens + projectedSummaryTokens + remainingGroupTokens <= targetTokens) {
       break;
     }
   }
 
   return droppedGroupCount;
+}
+
+export function selectDroppedGroupCount(
+  view: ActiveContextView,
+  policy: ResolvedContextPolicy,
+): number {
+  return selectDroppedGroupCountForTarget(view, policy, policy.maxContextTokens);
 }
 
 export function applyCompactionOutput(params: {
@@ -478,4 +493,431 @@ export async function prepareModelContext(params: {
     compactionMode: 'sync',
     compactionUsage: output.usage,
   });
+}
+
+function createCompactionAbortError(): Error {
+  const err = new Error('Context compaction aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+function mergeTokenUsage(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
+  if (!a) return b ? { ...b } : undefined;
+  if (!b) return { ...a };
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    totalTokens: a.totalTokens + b.totalTokens,
+  };
+}
+
+interface PendingAsyncCompaction {
+  compactionState: CompactionState;
+  usage?: TokenUsage;
+  droppedGroupCount: number;
+  summaryChars: number;
+}
+
+interface InFlightCompaction {
+  abortController: AbortController;
+  promise: Promise<void>;
+}
+
+export class AsyncCompactionCoordinator {
+  private readonly policy: ResolvedContextPolicy;
+  private readonly compactor: ContextCompactor;
+  private readonly onEvent?: (event: LoopProgressEvent) => Promise<void> | void;
+  private readonly softThreshold: number;
+  private currentState?: CompactionState;
+  private disposed = false;
+  private inFlight?: InFlightCompaction;
+  private pendingCompleted?: PendingAsyncCompaction;
+  private lastBackgroundError?: unknown;
+  private readonly eventPromises = new Set<Promise<void>>();
+
+  constructor(params: {
+    policy: ContextPolicy;
+    compactor: ContextCompactor;
+    initialState?: CompactionState;
+    onEvent?: (event: LoopProgressEvent) => Promise<void> | void;
+  }) {
+    this.policy = resolveContextPolicy(params.policy);
+    this.compactor = params.compactor;
+    this.onEvent = params.onEvent;
+    this.softThreshold = Math.floor(
+      this.policy.maxContextTokens * this.policy.asyncTriggerRatio,
+    );
+    this.currentState = params.initialState ? { ...params.initialState } : undefined;
+  }
+
+  getState(): CompactionState | undefined {
+    return this.currentState ? { ...this.currentState } : undefined;
+  }
+
+  /** 每步调用模型前准备数据面投影：优先零阻塞换入已完成的异步摘要，超硬上限时 Single-Flight 合流或同步兜底 */
+  async prepareForStep(params: {
+    messages: readonly Message[];
+    step: number;
+    abortSignal?: AbortSignal;
+  }): Promise<PreparedContextResult> {
+    const { messages, step, abortSignal } = params;
+    let appliedAsync: PreparedContextResult | undefined;
+
+    if (this.pendingCompleted) {
+      appliedAsync = await this.consumePendingCompleted(messages, step);
+      if (appliedAsync.afterEstimatedTokens <= this.policy.maxContextTokens) {
+        return appliedAsync;
+      }
+    }
+
+    let view = buildActiveContextView({
+      messages,
+      policy: this.policy,
+      compactionState: this.currentState,
+    });
+
+    if (view.estimatedTokens <= this.policy.maxContextTokens) {
+      if (
+        !appliedAsync &&
+        this.policy.compactionMode === 'async' &&
+        view.estimatedTokens >= this.softThreshold
+      ) {
+        this.maybeScheduleBackground({ messages, step, abortSignal });
+      }
+      return appliedAsync ?? buildUncompactedResult(view, this.currentState);
+    }
+
+    if (this.inFlight) {
+      await this.awaitInFlight(this.inFlight, abortSignal);
+      if (this.lastBackgroundError !== undefined) {
+        const err = this.lastBackgroundError;
+        this.lastBackgroundError = undefined;
+        throw err;
+      }
+      if (this.pendingCompleted) {
+        const coalesced = await this.consumePendingCompleted(messages, step);
+        appliedAsync = appliedAsync
+          ? this.combinePreparedResults(appliedAsync, coalesced)
+          : coalesced;
+        if (coalesced.afterEstimatedTokens <= this.policy.maxContextTokens) {
+          return appliedAsync;
+        }
+        view = buildActiveContextView({
+          messages,
+          policy: this.policy,
+          compactionState: this.currentState,
+        });
+      }
+    }
+
+    if (this.lastBackgroundError !== undefined) {
+      const err = this.lastBackgroundError;
+      this.lastBackgroundError = undefined;
+      throw err;
+    }
+
+    const droppedGroupCount = selectDroppedGroupCount(view, this.policy);
+    if (droppedGroupCount === 0) {
+      return appliedAsync ?? buildUncompactedResult(view, this.currentState);
+    }
+
+    const droppedMessages = view.projectedGroups.slice(0, droppedGroupCount).flat();
+    await this.emitEventAsync({
+      type: 'context_compaction_started',
+      step,
+      mode: 'sync',
+      candidateMessageCount: droppedMessages.length,
+      estimatedTokens: view.estimatedTokens,
+    });
+
+    let syncResult: PreparedContextResult;
+    try {
+      const output = await this.compactor.compact({
+        droppedMessages,
+        ...(view.hasActiveCompaction && this.currentState
+          ? { existingSummary: this.currentState.summary }
+          : {}),
+        maxSummaryChars: this.policy.maxSummaryChars,
+        abortSignal,
+      });
+      syncResult = applyCompactionOutput({
+        view,
+        policy: this.policy,
+        droppedGroupCount,
+        summary: output.summary,
+        compactionMode: 'sync',
+        compactionUsage: output.usage,
+      });
+    } catch (err) {
+      if (!abortSignal?.aborted && !isAbortError(err)) {
+        await this.emitEventAsync({
+          type: 'context_compaction_failed',
+          step,
+          mode: 'sync',
+          reason: err instanceof Error ? err.message : String(err),
+        });
+      }
+      throw err;
+    }
+
+    this.currentState = syncResult.compactionState;
+    await this.emitEventAsync({
+      type: 'context_compacted',
+      step,
+      mode: 'sync',
+      beforeMessageCount: syncResult.beforeMessageCount,
+      afterMessageCount: syncResult.afterMessageCount,
+      beforeEstimatedTokens: syncResult.beforeEstimatedTokens,
+      afterEstimatedTokens: syncResult.afterEstimatedTokens,
+      droppedGroupCount: syncResult.droppedGroupCount,
+      summaryChars: syncResult.summaryChars,
+    });
+
+    return appliedAsync ? this.combinePreparedResults(appliedAsync, syncResult) : syncResult;
+  }
+
+  /** 步末检查软阈值并在后台启动异步 LLM 预压缩（Single-Flight，不阻塞主循环） */
+  maybeScheduleBackground(params: {
+    messages: readonly Message[];
+    step: number;
+    abortSignal?: AbortSignal;
+  }): void {
+    const { messages, step, abortSignal } = params;
+    if (this.disposed || this.policy.compactionMode !== 'async') {
+      return;
+    }
+    if (this.inFlight || this.pendingCompleted || this.lastBackgroundError !== undefined) {
+      return;
+    }
+    if (abortSignal?.aborted) {
+      return;
+    }
+
+    const view = buildActiveContextView({
+      messages,
+      policy: this.policy,
+      compactionState: this.currentState,
+    });
+    if (view.estimatedTokens < this.softThreshold) {
+      return;
+    }
+
+    const droppedGroupCount = selectDroppedGroupCountForTarget(
+      view,
+      this.policy,
+      Math.max(0, this.softThreshold - 1),
+    );
+    if (droppedGroupCount === 0) {
+      return;
+    }
+
+    const droppedMessages = view.projectedGroups.slice(0, droppedGroupCount).flat();
+    const existingSummary =
+      view.hasActiveCompaction && this.currentState ? this.currentState.summary : undefined;
+    const childAbortController = new AbortController();
+    const onExternalAbort = () => {
+      childAbortController.abort();
+    };
+    abortSignal?.addEventListener('abort', onExternalAbort, { once: true });
+    const cleanupAbortListener = () => {
+      abortSignal?.removeEventListener('abort', onExternalAbort);
+    };
+
+    this.scheduleEvent({
+      type: 'context_compaction_started',
+      step,
+      mode: 'async',
+      candidateMessageCount: droppedMessages.length,
+      estimatedTokens: view.estimatedTokens,
+    });
+
+    const taskPromise = (async () => {
+      try {
+        const output = await this.compactor.compact({
+          droppedMessages,
+          ...(existingSummary !== undefined ? { existingSummary } : {}),
+          maxSummaryChars: this.policy.maxSummaryChars,
+          abortSignal: childAbortController.signal,
+        });
+        const summaryText = output.summary.trim();
+        if (summaryText.length === 0) {
+          throw new Error(EMPTY_SUMMARY_ERROR);
+        }
+        if (this.disposed || childAbortController.signal.aborted) {
+          return;
+        }
+        const droppedRawCount = view.projectedGroups
+          .slice(0, droppedGroupCount)
+          .reduce((sum, group) => sum + group.length, 0);
+        this.pendingCompleted = {
+          compactionState: {
+            compactedThroughMsgIndex: view.activeStartIndex + droppedRawCount,
+            summary: summaryText,
+          },
+          ...(output.usage ? { usage: output.usage } : {}),
+          droppedGroupCount,
+          summaryChars: summaryText.length,
+        };
+      } catch (err) {
+        if (!this.disposed && !childAbortController.signal.aborted && !isAbortError(err)) {
+          this.lastBackgroundError = err;
+          this.scheduleEvent({
+            type: 'context_compaction_failed',
+            step,
+            mode: 'async',
+            reason: err instanceof Error ? err.message : String(err),
+          });
+        }
+      } finally {
+        cleanupAbortListener();
+        if (this.inFlight?.abortController === childAbortController) {
+          this.inFlight = undefined;
+        }
+      }
+    })();
+
+    this.inFlight = {
+      abortController: childAbortController,
+      promise: taskPromise,
+    };
+  }
+
+  /** 取消并等待在途后台压缩干净退出，确保 Run 结束后 0 悬挂 Promise */
+  async dispose(): Promise<void> {
+    this.disposed = true;
+    const inFlight = this.inFlight;
+    if (inFlight) {
+      inFlight.abortController.abort();
+      await inFlight.promise;
+    }
+    while (this.eventPromises.size > 0) {
+      await Promise.allSettled([...this.eventPromises]);
+    }
+  }
+
+  private async consumePendingCompleted(
+    messages: readonly Message[],
+    step: number,
+  ): Promise<PreparedContextResult> {
+    const pending = this.pendingCompleted!;
+    this.pendingCompleted = undefined;
+    const beforeView = buildActiveContextView({
+      messages,
+      policy: this.policy,
+      compactionState: this.currentState,
+    });
+    this.currentState = pending.compactionState;
+    const afterView = buildActiveContextView({
+      messages,
+      policy: this.policy,
+      compactionState: this.currentState,
+    });
+
+    await this.emitEventAsync({
+      type: 'context_compacted',
+      step,
+      mode: 'async',
+      beforeMessageCount: beforeView.activeViewMessages.length,
+      afterMessageCount: afterView.activeViewMessages.length,
+      beforeEstimatedTokens: beforeView.estimatedTokens,
+      afterEstimatedTokens: afterView.estimatedTokens,
+      droppedGroupCount: pending.droppedGroupCount,
+      summaryChars: pending.summaryChars,
+    });
+
+    return {
+      messages: afterView.activeViewMessages,
+      compacted: true,
+      compactionMode: 'async',
+      compactionState: this.getState(),
+      ...(pending.usage ? { compactionUsage: { ...pending.usage } } : {}),
+      truncatedToolMessageCount: afterView.truncatedToolMessageCount,
+      beforeMessageCount: beforeView.activeViewMessages.length,
+      afterMessageCount: afterView.activeViewMessages.length,
+      beforeEstimatedTokens: beforeView.estimatedTokens,
+      afterEstimatedTokens: afterView.estimatedTokens,
+      droppedGroupCount: pending.droppedGroupCount,
+      summaryChars: pending.summaryChars,
+    };
+  }
+
+  private combinePreparedResults(
+    first: PreparedContextResult,
+    second: PreparedContextResult,
+  ): PreparedContextResult {
+    const compactionUsage = mergeTokenUsage(first.compactionUsage, second.compactionUsage);
+    return {
+      ...second,
+      beforeMessageCount: first.beforeMessageCount,
+      beforeEstimatedTokens: first.beforeEstimatedTokens,
+      droppedGroupCount: first.droppedGroupCount + second.droppedGroupCount,
+      ...(compactionUsage ? { compactionUsage } : {}),
+    };
+  }
+
+  private async awaitInFlight(
+    inFlight: InFlightCompaction,
+    abortSignal?: AbortSignal,
+  ): Promise<void> {
+    if (!abortSignal) {
+      await inFlight.promise;
+      return;
+    }
+    if (abortSignal.aborted) {
+      inFlight.abortController.abort();
+      throw createCompactionAbortError();
+    }
+    let onAbort: (() => void) | undefined;
+    const abortPromise = new Promise<never>((_, reject) => {
+      onAbort = () => {
+        inFlight.abortController.abort();
+        reject(createCompactionAbortError());
+      };
+      abortSignal.addEventListener('abort', onAbort, { once: true });
+    });
+    try {
+      await Promise.race([inFlight.promise, abortPromise]);
+    } finally {
+      if (onAbort) {
+        abortSignal.removeEventListener('abort', onAbort);
+      }
+    }
+  }
+
+  private scheduleEvent(event: LoopProgressEvent): void {
+    if (this.disposed || !this.onEvent) {
+      return;
+    }
+    const promise = Promise.resolve()
+      .then(() => {
+        if (this.disposed || !this.onEvent) return;
+        return this.onEvent(event);
+      })
+      .catch(err => {
+        if (!this.disposed && this.lastBackgroundError === undefined) {
+          this.lastBackgroundError = err;
+        }
+      })
+      .finally(() => {
+        this.eventPromises.delete(promise);
+      });
+    this.eventPromises.add(promise);
+  }
+
+  private async emitEventAsync(event: LoopProgressEvent): Promise<void> {
+    if (this.disposed || !this.onEvent) {
+      return;
+    }
+    const promise = Promise.resolve().then(() => this.onEvent!(event));
+    const tracked = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    this.eventPromises.add(tracked);
+    try {
+      await promise;
+    } finally {
+      this.eventPromises.delete(tracked);
+    }
+  }
 }
