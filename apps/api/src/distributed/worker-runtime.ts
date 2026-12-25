@@ -1,14 +1,19 @@
 import crypto from 'node:crypto';
 import type {
   BudgetConfig,
+  ContextCompactor,
+  ContextPolicy,
   LanguageModel,
   RetryPolicy,
   ToolDefinition,
   ToolSandboxBackend,
 } from '@agent-infra/core';
+import { AsyncThreadCompactionRunner, type ThreadSummaryMode } from '../context-assembly.js';
 import type { PgRunStore } from '../db/pg-run-store.js';
+import type { MemoryStore } from '../memory-store.js';
 import type { ClaimedRun } from '../run-store.js';
 import type { SandboxAuditStore } from '../sandbox-audit.js';
+import type { ThreadStore } from '../thread-store.js';
 import type { ClusterEventBus } from './event-bus.js';
 import type { LeaseLostError } from './fencing.js';
 import {
@@ -31,6 +36,15 @@ export interface WorkerRuntimeOptions {
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   sandboxBackend?: ToolSandboxBackend;
   sandboxAuditStore?: SandboxAuditStore;
+  threadStore?: ThreadStore;
+  memoryStore?: MemoryStore;
+  contextPolicy?: ContextPolicy;
+  compactionModel?: LanguageModel;
+  contextCompactor?: ContextCompactor;
+  threadSummaryMode?: ThreadSummaryMode;
+  maxHistoryTurns?: number;
+  memoryTopK?: number;
+  memoryMinScore?: number;
   maxConcurrency?: number;
   leaseMs?: number;
   heartbeatIntervalMs?: number;
@@ -77,6 +91,7 @@ export class WorkerRuntime {
   private readonly gracefulShutdownMs: number;
   private readonly onLeaseLost?: (err: LeaseLostError) => void;
   private readonly onError?: (err: Error) => void;
+  private readonly threadCompactionRunner?: AsyncThreadCompactionRunner;
   private readonly executionDeps: WorkerExecutionDeps;
 
   private readonly activeRuns = new Map<string, ActiveRunState>();
@@ -133,6 +148,16 @@ export class WorkerRuntime {
     this.gracefulShutdownMs = options.gracefulShutdownMs ?? 10_000;
     this.onLeaseLost = options.onLeaseLost;
     this.onError = options.onError;
+    if (options.threadStore) {
+      this.threadCompactionRunner = new AsyncThreadCompactionRunner({
+        threadStore: options.threadStore,
+        contextCompactor: options.contextCompactor,
+        compactionModel: options.compactionModel,
+        llmRetryPolicy: options.llmRetryPolicy,
+        maxHistoryTurns: options.maxHistoryTurns,
+        onError: err => this.reportError(err),
+      });
+    }
     this.executionDeps = {
       store: options.store,
       model: options.model,
@@ -141,6 +166,18 @@ export class WorkerRuntime {
       toolsFactory: options.toolsFactory,
       sandboxBackend: options.sandboxBackend,
       sandboxAuditStore: options.sandboxAuditStore,
+      threadStore: options.threadStore,
+      memoryStore: options.memoryStore,
+      contextPolicy: options.contextPolicy,
+      compactionModel: options.compactionModel,
+      contextCompactor: options.contextCompactor,
+      threadSummaryMode: options.threadSummaryMode ?? 'async',
+      maxHistoryTurns: options.maxHistoryTurns,
+      memoryTopK: options.memoryTopK,
+      memoryMinScore: options.memoryMinScore,
+      scheduleThreadCompaction: this.threadCompactionRunner
+        ? threadId => this.threadCompactionRunner!.schedule(threadId)
+        : undefined,
       defaultSystemPrompt: options.defaultSystemPrompt,
       defaultApprovalTimeoutMs: options.defaultApprovalTimeoutMs,
       defaultBudget: {
@@ -291,6 +328,9 @@ export class WorkerRuntime {
     }
     if (this.reconcileCancelPromise) {
       await this.reconcileCancelPromise.catch(() => undefined);
+    }
+    if (this.threadCompactionRunner) {
+      await this.threadCompactionRunner.close();
     }
 
     this.running = false;
