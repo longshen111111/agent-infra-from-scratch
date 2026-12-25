@@ -9,8 +9,13 @@ import type { CancelRunResult, CreateRunInput } from '../run-manager.js';
  * 同时由单机版 RunManager 与分布式版 DistributedRunManager 实现，
  * 供 HTTP API 层（createRunServer）解耦调用。
  */
+export interface CreateRunOptions {
+  deferStart?: boolean;
+}
+
 export interface RunController {
-  createRun(input: CreateRunInput): Promise<RunRecord>;
+  createRun(input: CreateRunInput, options?: CreateRunOptions): Promise<RunRecord>;
+  startDeferredRun?(runId: string): void;
   cancelRun(runId: string): Promise<CancelRunResult | null>;
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
 }
@@ -55,11 +60,15 @@ export class DistributedRunManager implements RunController {
     return this.store.getRun(runId);
   }
 
-  async createRun(input: DistributedCreateRunInput): Promise<RunRecord> {
+  async createRun(input: DistributedCreateRunInput, options?: CreateRunOptions): Promise<RunRecord> {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
-    const now = new Date().toISOString();
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
     const maxAttempts = input.maxAttempts ?? this.defaultMaxAttempts;
     const approvalTimeoutMs = input.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs;
+    const nextAttemptAt = options?.deferStart
+      ? new Date(nowMs + 30_000).toISOString()
+      : undefined;
 
     const { run } = await this.store.createRunWithEvent(
       {
@@ -70,6 +79,7 @@ export class DistributedRunManager implements RunController {
         budget: input.budget,
         ...(maxAttempts !== undefined ? { maxAttempts } : {}),
         ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
+        ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
         createdAt: now,
         updatedAt: now,
       },
