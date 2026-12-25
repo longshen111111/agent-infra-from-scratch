@@ -78,12 +78,12 @@
   - 预计改动文件：`tsconfig.base.json`, `packages/core/src/stable-json.ts`, `scripts/verify.mjs`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，输出包含 `noUnusedLocals`/`noUnusedParameters` 类型检查通过与手写源码单文件 ≤ 1000 行检查通过（排除 `node_modules/` 与 `.cindy-worktrees/`），模块 1–4 既有 41 项测试零回归。
 
-- [>] **T10** 跨平台测试兼容改造与「一次真实运行（Smoke Run）」接入 `verify`（`dev-3`）
+- [x] **T10** 跨平台测试兼容改造与「一次真实运行（Smoke Run）」接入 `verify`（`dev-3`，`ecf71eb`）
   - 依赖：T1, T7, T9
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/test-helpers/distributed-worker-proc.ts`, `apps/api/src/durable-execution.pg.test.ts`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`, `scripts/smoke-run.mjs`, `scripts/verify.mjs`
   - 完成标准：`node scripts/smoke-run.mjs` 与 `node scripts/verify.mjs` 退出码均为 0；移除测试与脚本中 Unix 专属 `vite-node` 路径和 `SIGKILL`/`SIGTERM` 平台假设，`main.ts` 支持 `PORT=0` 输出实际绑定地址与跨平台优雅关停，`smoke-run.mjs` 真实启动本地服务走通 `POST /runs` -> SSE `run.completed` 并干净退出。
 
-- [ ] **T11** 添加三平台 CI 工作流（`.github/workflows/verify.yml`）
+- [>] **T11** 添加三平台 CI 工作流（`.github/workflows/verify.yml`）（`dev-1`）
   - 依赖：T10
   - 预计改动文件：`.github/workflows/verify.yml`
   - 完成标准：运行 `node -e "const fs=require('fs');const s=fs.readFileSync('.github/workflows/verify.yml','utf8');for(const k of ['ubuntu-latest','macos-latest','windows-latest','node scripts/verify.mjs'])if(!s.includes(k))process.exit(1);console.log('workflow ok')"` 与 `node scripts/verify.mjs` 退出码均为 0；工作流为三平台均配置本地 PostgreSQL 16 服务并执行同一条 `node scripts/verify.mjs`。
