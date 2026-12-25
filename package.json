@@ -13,7 +13,8 @@
     "dev:worker": "MODE=worker vite-node apps/api/src/main.ts",
     "test": "vitest run --no-file-parallelism",
     "test:watch": "vitest",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "verify": "node scripts/verify.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
