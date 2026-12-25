@@ -6,10 +6,12 @@ import {
   type LoopOutcome,
   type RetryPolicy,
   type ToolDefinition,
+  type ToolSandboxBackend,
 } from '@agent-infra/core';
 import type { PgRunStore } from '../db/pg-run-store.js';
 import { mapLoopEvent } from '../loop-events.js';
 import type { ClaimedRun, RunRecord } from '../run-store.js';
+import type { SandboxAuditStore } from '../sandbox-audit.js';
 import { InvalidRunTransitionError } from '../state-machine.js';
 import { isLeaseLostError, LeaseLostError, type RunFence } from './fencing.js';
 
@@ -36,6 +38,8 @@ export interface WorkerExecutionDeps {
   modelFactory?: (ctx: WorkerRunContext) => LanguageModel;
   tools?: ToolDefinition[];
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
+  sandboxBackend?: ToolSandboxBackend;
+  sandboxAuditStore?: SandboxAuditStore;
   defaultSystemPrompt?: string;
   defaultApprovalTimeoutMs?: number;
   defaultBudget: BudgetConfig;
@@ -167,6 +171,15 @@ export async function executeClaimedRun(
       abortSignal: active.abortController.signal,
       initialState,
       llmRetryPolicy: deps.llmRetryPolicy,
+      ...(deps.sandboxBackend ? { sandboxBackend: deps.sandboxBackend } : {}),
+      ...(deps.sandboxAuditStore
+        ? {
+            onSandboxExecution: async input => {
+              ensureLeaseAlive(active);
+              await deps.sandboxAuditStore!.recordSandboxExecution(input, fence);
+            },
+          }
+        : {}),
       onEvent: async loopEvent => {
         ensureLeaseAlive(active);
         const mapped = mapLoopEvent(loopEvent);
