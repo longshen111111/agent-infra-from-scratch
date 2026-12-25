@@ -1,3 +1,4 @@
+import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
@@ -47,6 +48,12 @@ function parsePositiveInt(raw: string | undefined, fallback: number): number {
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parsePort(raw: string | undefined, fallback: number): number {
+  if (!raw) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed >= 0 && parsed <= 65_535 ? parsed : fallback;
 }
 
 function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
@@ -156,11 +163,14 @@ function registerSignalHandlers(shutdown: () => Promise<void>): void {
   };
   process.on('SIGINT', trigger);
   process.on('SIGTERM', trigger);
+  process.on('message', msg => {
+    if (msg === 'shutdown') trigger();
+  });
 }
 
 export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const { mode, databaseUrl } = validateRuntimeModeConfig(env);
-  const port = parsePositiveInt(env.PORT, 3000);
+  const port = parsePort(env.PORT, 3000);
   const host = env.HOST ?? '127.0.0.1';
   const stepDelayMs = parsePositiveInt(env.DEMO_STEP_DELAY_MS, 1200);
   const defaultApprovalTimeoutMs = parseOptionalPositiveInt(env.APPROVAL_TIMEOUT_MS);
@@ -201,15 +211,17 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
     });
 
     server.listen(port, host, () => {
-      console.log(`[agent-infra-api] listening on http://${host}:${port}`);
+      const address = server.address() as AddressInfo | null;
+      const actualPort = address && typeof address === 'object' ? address.port : port;
+      console.log(`[agent-infra-api] listening on http://${host}:${actualPort}`);
       console.log('Routes:');
-      console.log(`  POST http://${host}:${port}/runs`);
-      console.log(`  GET  http://${host}:${port}/runs/:id`);
-      console.log(`  GET  http://${host}:${port}/runs/:id/events`);
-      console.log(`  POST http://${host}:${port}/runs/:id/cancel`);
-      console.log(`  GET  http://${host}:${port}/runs/:id/approvals`);
-      console.log(`  GET  http://${host}:${port}/approvals/:approvalId`);
-      console.log(`  POST http://${host}:${port}/approvals/:approvalId/decision`);
+      console.log(`  POST http://${host}:${actualPort}/runs`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id/events`);
+      console.log(`  POST http://${host}:${actualPort}/runs/:id/cancel`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id/approvals`);
+      console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
+      console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
     });
 
     registerSignalHandlers(async () => {
@@ -242,15 +254,17 @@ export async function bootstrap(env: NodeJS.ProcessEnv = process.env): Promise<v
     });
 
     server.listen(port, host, () => {
-      console.log(`[agent-infra-api] mode=api (stateless) listening on http://${host}:${port}`);
+      const address = server.address() as AddressInfo | null;
+      const actualPort = address && typeof address === 'object' ? address.port : port;
+      console.log(`[agent-infra-api] mode=api (stateless) listening on http://${host}:${actualPort}`);
       console.log('Routes:');
-      console.log(`  POST http://${host}:${port}/runs`);
-      console.log(`  GET  http://${host}:${port}/runs/:id`);
-      console.log(`  GET  http://${host}:${port}/runs/:id/events`);
-      console.log(`  POST http://${host}:${port}/runs/:id/cancel`);
-      console.log(`  GET  http://${host}:${port}/runs/:id/approvals`);
-      console.log(`  GET  http://${host}:${port}/approvals/:approvalId`);
-      console.log(`  POST http://${host}:${port}/approvals/:approvalId/decision`);
+      console.log(`  POST http://${host}:${actualPort}/runs`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id/events`);
+      console.log(`  POST http://${host}:${actualPort}/runs/:id/cancel`);
+      console.log(`  GET  http://${host}:${actualPort}/runs/:id/approvals`);
+      console.log(`  GET  http://${host}:${actualPort}/approvals/:approvalId`);
+      console.log(`  POST http://${host}:${actualPort}/approvals/:approvalId/decision`);
     });
 
     registerSignalHandlers(async () => {

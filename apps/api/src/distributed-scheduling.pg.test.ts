@@ -34,7 +34,7 @@ const DATABASE_URL =
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_ROOT = path.resolve(__dirname, '../../..');
-const VITE_NODE_BIN = path.resolve(WORKSPACE_ROOT, 'node_modules/.bin/vite-node');
+const VITE_NODE_ENTRY = path.resolve(WORKSPACE_ROOT, 'node_modules', 'vite-node', 'vite-node.mjs');
 const WORKER_PROC_PATH = path.resolve(__dirname, './test-helpers/distributed-worker-proc.ts');
 
 function createDeferred<T = void>() {
@@ -483,7 +483,7 @@ describe('Module 4 Acceptance: Real PG 16 Distributed Scheduling, Multi-Process 
     const runId = created.runId;
 
     // 1. Spawn real child Worker-1: completes Step 1 checkpoint, stalls in Step 2
-    const child1 = spawn(VITE_NODE_BIN, [WORKER_PROC_PATH, 'stall-step2', DATABASE_URL, 'worker-proc-1'], {
+    const child1 = spawn(process.execPath, [VITE_NODE_ENTRY, WORKER_PROC_PATH, 'stall-step2', DATABASE_URL, 'worker-proc-1'], {
       cwd: WORKSPACE_ROOT,
       env: { ...process.env, LEASE_MS: '1000', HEARTBEAT_MS: '300' },
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -510,15 +510,21 @@ describe('Module 4 Acceptance: Real PG 16 Distributed Scheduling, Multi-Process 
     );
     expect(cpBeforeKill.rows.map(r => r.step)).toEqual([1]);
 
-    // 2. Kill Worker-1 with real OS SIGKILL
-    const killSignal = await new Promise<NodeJS.Signals | null>(resolve => {
-      child1.once('exit', (_code, signal) => resolve(signal));
+    // 2. Kill Worker-1 with real OS force kill (POSIX SIGKILL / Windows TerminateProcess)
+    const killExit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child1.once('exit', (code, signal) => resolve({ code, signal }));
       child1.kill('SIGKILL');
     });
-    expect(killSignal).toBe('SIGKILL');
+    if (process.platform === 'win32') {
+      expect(killExit.signal).toBeNull();
+      expect(killExit.code).not.toBeNull();
+      expect(killExit.code).not.toBe(0);
+    } else {
+      expect(killExit.signal).toBe('SIGKILL');
+    }
 
     // 3. Spawn real child Worker-2: waits for lease expiry, reclaims with fencing_token=2, reuses Step 1 checkpoint
-    const child2 = spawn(VITE_NODE_BIN, [WORKER_PROC_PATH, 'complete', DATABASE_URL, 'worker-proc-2'], {
+    const child2 = spawn(process.execPath, [VITE_NODE_ENTRY, WORKER_PROC_PATH, 'complete', DATABASE_URL, 'worker-proc-2'], {
       cwd: WORKSPACE_ROOT,
       env: { ...process.env, LEASE_MS: '2000', HEARTBEAT_MS: '500' },
       stdio: ['ignore', 'pipe', 'pipe'],

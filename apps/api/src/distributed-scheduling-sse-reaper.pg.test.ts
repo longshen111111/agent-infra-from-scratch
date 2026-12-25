@@ -27,7 +27,7 @@ const DATABASE_URL =
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const WORKSPACE_ROOT = path.resolve(__dirname, '../../..');
-const VITE_NODE_BIN = path.resolve(WORKSPACE_ROOT, 'node_modules/.bin/vite-node');
+const VITE_NODE_ENTRY = path.resolve(WORKSPACE_ROOT, 'node_modules', 'vite-node', 'vite-node.mjs');
 const WORKER_PROC_PATH = path.resolve(__dirname, './test-helpers/distributed-worker-proc.ts');
 
 interface ParsedSseFrame {
@@ -488,8 +488,8 @@ describe('Module 4 Acceptance (Part 2): Cross-Node SSE, Reaper & Graceful Shutdo
     });
 
     const killChild = spawn(
-      VITE_NODE_BIN,
-      [WORKER_PROC_PATH, 'stall-cancelling', DATABASE_URL, 'worker-cancel-kill'],
+      process.execPath,
+      [VITE_NODE_ENTRY, WORKER_PROC_PATH, 'stall-cancelling', DATABASE_URL, 'worker-cancel-kill'],
       {
         cwd: WORKSPACE_ROOT,
         env: { ...process.env, LEASE_MS: '600', HEARTBEAT_MS: '200' },
@@ -508,11 +508,17 @@ describe('Module 4 Acceptance (Part 2): Cross-Node SSE, Reaper & Graceful Shutdo
     expect(cancelRes?.run.status).toBe('cancelling');
     expect(cancelRes?.changed).toBe(true);
 
-    const sig = await new Promise<NodeJS.Signals | null>(resolve => {
-      killChild.once('exit', (_code, signal) => resolve(signal));
+    const killExit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      killChild.once('exit', (code, signal) => resolve({ code, signal }));
       killChild.kill('SIGKILL');
     });
-    expect(sig).toBe('SIGKILL');
+    if (process.platform === 'win32') {
+      expect(killExit.signal).toBeNull();
+      expect(killExit.code).not.toBeNull();
+      expect(killExit.code).not.toBe(0);
+    } else {
+      expect(killExit.signal).toBe('SIGKILL');
+    }
 
     // Wait for the 600ms lease to expire naturally in PostgreSQL, then reap via WorkerRuntime's reaper timer
     const reaperBus = new PgListenEventBus({
@@ -552,8 +558,8 @@ describe('Module 4 Acceptance (Part 2): Cross-Node SSE, Reaper & Graceful Shutdo
     // 6c-1: Real OS SIGTERM graceful shutdown -> drains in-flight Run A and refuses to claim queued Run B
     const runA = await manager.createRun({ userPrompt: 'Graceful SIGTERM drain Run A' });
     const drainChild = spawn(
-      VITE_NODE_BIN,
-      [WORKER_PROC_PATH, 'graceful-drain', DATABASE_URL, 'worker-sigterm-drain'],
+      process.execPath,
+      [VITE_NODE_ENTRY, WORKER_PROC_PATH, 'graceful-drain', DATABASE_URL, 'worker-sigterm-drain'],
       {
         cwd: WORKSPACE_ROOT,
         env: {
@@ -563,17 +569,21 @@ describe('Module 4 Acceptance (Part 2): Cross-Node SSE, Reaper & Graceful Shutdo
           LEASE_MS: '3000',
           GRACEFUL_SHUTDOWN_MS: '3000',
         },
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
       },
     );
     spawnedChildren.push(drainChild);
 
     await waitForStdoutMatch(drainChild, new RegExp(`CLAIMED:${runA.runId}:1`), 15_000);
 
-    // Enqueue Run B while Worker is busy with Run A, then immediately send SIGTERM
+    // Enqueue Run B while Worker is busy with Run A, then immediately trigger graceful shutdown
     const runB = await manager.createRun({ userPrompt: 'Queued Run B during SIGTERM' });
     const stoppedMatchPromise = waitForStdoutMatch(drainChild, /GRACEFUL_STOPPED:(\{.*\})/, 10_000);
-    drainChild.kill('SIGTERM');
+    if (process.platform === 'win32') {
+      drainChild.send('shutdown');
+    } else {
+      drainChild.kill('SIGTERM');
+    }
 
     const stoppedMatch = await stoppedMatchPromise;
     const drainExitCode = await new Promise<number | null>(resolve => {

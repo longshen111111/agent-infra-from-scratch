@@ -555,10 +555,10 @@ describe('Module 3 Acceptance: Real PostgreSQL Durable Execution, Crash Recovery
 
   it('AC-5: survives real child-process SIGKILL after action_drafts COMMIT and before Checkpoint, retaining exactly 1 draft via PG UNIQUE(idempotency_key)', async () => {
     const runId = `run_sigkill_${Date.now()}`;
-    const viteNodeBin = path.resolve(WORKSPACE_ROOT, 'node_modules/.bin/vite-node');
+    const viteNodeEntry = path.resolve(WORKSPACE_ROOT, 'node_modules', 'vite-node', 'vite-node.mjs');
 
     // 1. 启动真实独立子进程 #1，跑到 action_drafts COMMIT 后打印 DRAFT_COMMITTED:<draftId>
-    const child1 = spawn(viteNodeBin, [SIGKILL_WORKER_PATH, 'crash', DATABASE_URL, runId], {
+    const child1 = spawn(process.execPath, [viteNodeEntry, SIGKILL_WORKER_PATH, 'crash', DATABASE_URL, runId], {
       cwd: WORKSPACE_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -604,15 +604,21 @@ describe('Module 3 Acceptance: Real PostgreSQL Durable Execution, Crash Recovery
     );
     expect(cpBeforeKill.rows.map(r => r.step)).toEqual([1]);
 
-    // 2. 向子进程 #1 发送真实操作系统 SIGKILL (kill -9)
-    const killSignal = await new Promise<NodeJS.Signals | null>(resolve => {
-      child1.once('exit', (_code, signal) => resolve(signal));
+    // 2. 向子进程 #1 发送真实操作系统强杀信号 (POSIX SIGKILL / Windows TerminateProcess)
+    const killExit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child1.once('exit', (code, signal) => resolve({ code, signal }));
       child1.kill('SIGKILL');
     });
-    expect(killSignal).toBe('SIGKILL');
+    if (process.platform === 'win32') {
+      expect(killExit.signal).toBeNull();
+      expect(killExit.code).not.toBeNull();
+      expect(killExit.code).not.toBe(0);
+    } else {
+      expect(killExit.signal).toBe('SIGKILL');
+    }
 
     // 3. 启动全新独立子进程 #2 从 PostgreSQL 恢复执行（内部刻意改写 LLM summary 文本重调 create_action_draft）
-    const child2 = spawn(viteNodeBin, [SIGKILL_WORKER_PATH, 'resume', DATABASE_URL, runId], {
+    const child2 = spawn(process.execPath, [viteNodeEntry, SIGKILL_WORKER_PATH, 'resume', DATABASE_URL, runId], {
       cwd: WORKSPACE_ROOT,
       stdio: ['ignore', 'pipe', 'pipe'],
     });

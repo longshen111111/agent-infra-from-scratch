@@ -290,7 +290,7 @@ async function main(): Promise<void> {
     });
 
     let shuttingDown = false;
-    process.on('SIGTERM', () => {
+    const triggerShutdown = () => {
       if (shuttingDown) return;
       shuttingDown = true;
       void (async () => {
@@ -306,6 +306,11 @@ async function main(): Promise<void> {
         );
         process.exit(0);
       })();
+    };
+    process.on('SIGTERM', triggerShutdown);
+    process.on('SIGINT', triggerShutdown);
+    process.on('message', msg => {
+      if (msg === 'shutdown') triggerShutdown();
     });
 
     await worker.start();

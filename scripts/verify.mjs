@@ -25,6 +25,7 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(scriptDir, '..');
 const tscBin = path.join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc');
 const vitestBin = path.join(repoRoot, 'node_modules', 'vitest', 'vitest.mjs');
+const smokeRunScript = path.join(repoRoot, 'scripts', 'smoke-run.mjs');
 
 function runNodeScript(label, scriptPath, args, env) {
   console.log(`[verify] Starting ${label}...`);
@@ -200,7 +201,14 @@ async function main() {
     return;
   }
 
-  console.log('[verify] All checks passed (file line limit, typecheck, tests).');
+  const smokeExit = runNodeScript('smoke run', smokeRunScript, [], process.env);
+  if (smokeExit !== 0) {
+    console.error(`[verify] FAILED at smoke run (exit code ${smokeExit}).`);
+    process.exitCode = smokeExit;
+    return;
+  }
+
+  console.log('[verify] All checks passed (file line limit, typecheck, tests, smoke run).');
 }
 
 main().catch(err => {
