@@ -42,12 +42,12 @@
   - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/types.ts`, `packages/core/src/index.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`, `apps/api/src/loop-events.test.ts`, `apps/api/src/db/schema.ts`
   - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/loop-events.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1 与 §3.3 实现 `MemoryKind`、`EmbeddingProvider`、`RecalledMemory`、`cosineSimilarity`（维度不等抛错、零向量返回 0）、`DeterministicHashEmbeddingProvider`（ASCII + CJK 1/2-gram，中英文相似文本余弦显著高于无关文本）、`CompactionMode`、`CompactionState`、6 类新 `LoopProgressEvent` 与 6 类新 `RunEventType` 穷尽映射（零敏感正文泄露），以及 `schema.ts` 新增 4 表（`threads`、`thread_turns`、`memory_items`、`run_compactions`）与索引并更新 `truncateAllTables`（`ensureSchema` 幂等，不触碰 `pg-run-store.ts`）。
 
-- [>] **T2a** 实现原子分组、本地超长工具返回裁剪、`LlmContextCompactor` 与同步水位压缩 `prepareModelContext`（AC-1 同步部分）（`dev-1`）
+- [x] **T2a** 实现原子分组、本地超长工具返回裁剪、`LlmContextCompactor` 与同步水位压缩 `prepareModelContext`（AC-1 同步部分）（`dev-1`，`426fb85`）
   - 依赖：T1
   - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/index.ts`, `packages/core/src/context-manager.test.ts`
   - 完成标准：`npx vitest run packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1/§3.2/§3.5 实现 `estimateMessageTokens`、`truncateToolMessageContent`（仅裁历史 `role: 'tool'` 返回，不裁 `user`/`assistant`）、`groupMessagesAtomically`（绝不拆散 `assistant(toolCalls)` 与匹配 `tool`）、`LlmContextCompactor`（基于 `LanguageModel`、受 `withRetry` 与 `AbortSignal` 保护、返回真实 `usage`、空摘要按 §3.5 原文 Fail-Closed 抛错）、`prepareModelContext`（水位锚点复用、未再超限时 0 次重复调 LLM、§3.5 `[CONTEXT_SUMMARY]` 原文前缀）及初始系统上下文区块构建辅助函数（含 §3.5 `[THREAD_SUMMARY]` 与 `[RECALLED_LONG_TERM_MEMORIES]` 原文块头）。
 
-- [ ] **T2b** 实现单 Run 后台异步预压缩协调器 `AsyncCompactionCoordinator`（AC-1 异步部分）
+- [>] **T2b** 实现单 Run 后台异步预压缩协调器 `AsyncCompactionCoordinator`（AC-1 异步部分）（`dev-1`）
   - 依赖：T2a
   - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/async-compaction.test.ts`
   - 完成标准：`npx vitest run packages/core/src/async-compaction.test.ts packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证软阈值 `[asyncTriggerRatio * maxContextTokens, maxContextTokens]` 触发后台预压缩不阻塞主推理、完成后下一步零延迟换入并推进水位、超硬上限遇在途后台走 Single-Flight 合流（压缩 LLM 精确调用 1 次）、同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并在需要压缩时 Fail-Closed 抛出原错（不吞错、不降级本地拼接）、`AbortSignal` 秒断与 `dispose()` 取消并干净收敛在途任务（0 悬挂 Promise），`context-manager.ts` 行数 `<= 1000`。
