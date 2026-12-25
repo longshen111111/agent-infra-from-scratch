@@ -50,7 +50,7 @@
   - 预计改动文件：`apps/api/src/db/schema.ts`, `apps/api/src/db/pg-side-effects.ts`（仅导出 `withFencedChildTransaction`）, `apps/api/src/sandbox-audit.ts`, `apps/api/src/db/pg-sandbox-audit-store.ts`, `apps/api/src/server.ts`, `apps/api/src/index.ts`, `apps/api/src/sandbox-audit.pg.test.ts`
   - 完成标准：`npx vitest run apps/api/src/sandbox-audit.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `ensureSchema` 幂等创建 `sandbox_executions` 表（含 `seq_id BIGSERIAL` 与 `idx_sandbox_executions_run_order`）、`truncateAllTables` 清空生效、`InMemorySandboxAuditStore` 与 `PgSandboxAuditStore` 按 `(started_at ASC, seq_id ASC)` 有序读写、`PgSandboxAuditStore` 复用 `withFencedChildTransaction`（含 `lease_expires_at IS NULL` 检查）拦截旧 `fencing_token` 并抛出 `LeaseLostError` 且不写入脏行、以及 `GET /runs/:id/sandbox-executions` 的 200/404 行为（不修改 `pg-run-store.ts`）。
 
-- [ ] **T4** 在 `runAgentLoop` 中接入 `ToolSandboxBackend`、Fail-Closed 校验、沙箱事件与 HITL 联动（AC-1）
+- [x] **T4** 在 `runAgentLoop` 中接入 `ToolSandboxBackend`、Fail-Closed 校验、沙箱事件与 HITL 联动（AC-1）（`dev-1`，`28f1c9e`）
   - 依赖：T1, T2b
   - 预计改动文件：`packages/core/src/loop.ts`, `packages/core/src/sandbox-loop.test.ts`
   - 完成标准：`npx vitest run packages/core/src/sandbox-loop.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖既有进程内工具零回归、存在 `tool.sandbox` 但缺 `sandboxBackend` 时立即按 `PRD.md` §3.5 原文 Fail-Closed 抛错、非法 Zod 参数不启动沙箱、正常沙箱执行（含 `module` 与 `script`）回传 `observedLogLines` 通过证据门禁、4 类沙箱错误码确定性回喂模型、`aborted` 返回 `stopped(aborted)`、`onSandboxExecution` 与 4 类沙箱事件按序发射，以及与 `requiresApproval` 组合时挂起前和拒绝后沙箱启动次数严格为 `0`、批准后精确执行 `1` 次。
