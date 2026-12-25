@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   DeterministicHashEmbeddingProvider,
   cosineSimilarity,
+  extractMemoryTokens,
 } from './memory.js';
 
 function l2Norm(vec: readonly number[]): number {
@@ -92,5 +93,37 @@ describe('cosineSimilarity', () => {
     expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0, 6);
     expect(cosineSimilarity([1, 1], [1, 1])).toBeLessThanOrEqual(1);
     expect(cosineSimilarity([1, 1], [-1, -1])).toBeGreaterThanOrEqual(-1);
+  });
+});
+
+describe('extractMemoryTokens', () => {
+  it('lowercases and extracts ASCII tokens with digits and underscores', () => {
+    expect(extractMemoryTokens('PostgreSQL_16 Connection TIMEOUT error!')).toEqual([
+      'postgresql_16',
+      'connection',
+      'timeout',
+      'error',
+    ]);
+  });
+
+  it('extracts CJK 1-grams and 2-grams alongside ASCII tokens', () => {
+    expect(extractMemoryTokens('数据库DB超时')).toEqual([
+      '数',
+      '数据',
+      '据',
+      '据库',
+      '库',
+      'db',
+      '超',
+      '超时',
+      '时',
+    ]);
+    expect(extractMemoryTokens('错')).toEqual(['错']);
+  });
+
+  it('returns empty array for empty, whitespace, or punctuation-only input', () => {
+    expect(extractMemoryTokens('')).toEqual([]);
+    expect(extractMemoryTokens('   \t\n  ')).toEqual([]);
+    expect(extractMemoryTokens('!!!...---,.;:()')).toEqual([]);
   });
 });

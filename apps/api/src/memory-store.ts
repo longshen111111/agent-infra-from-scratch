@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import {
   DeterministicHashEmbeddingProvider,
   cosineSimilarity,
+  extractMemoryTokens,
   type EmbeddingProvider,
   type MemoryKind,
 } from '@agent-infra/core';
@@ -112,36 +113,14 @@ const MAX_TOP_K = 50;
 const DEFAULT_MIN_SCORE = 0.05;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
-const TOKEN_PATTERN = /[a-z0-9_]+|\p{Script=Han}+/gu;
-const HAN_RUN_PATTERN = /^\p{Script=Han}+$/u;
-
-function extractTokenSet(text: string): Set<string> {
-  const normalized = text.toLowerCase();
-  const tokens = new Set<string>();
-  for (const match of normalized.matchAll(TOKEN_PATTERN)) {
-    const part = match[0];
-    if (HAN_RUN_PATTERN.test(part)) {
-      const chars = Array.from(part);
-      for (let i = 0; i < chars.length; i++) {
-        tokens.add(chars[i]!);
-        if (i + 1 < chars.length) {
-          tokens.add(`${chars[i]!}${chars[i + 1]!}`);
-        }
-      }
-    } else {
-      tokens.add(part);
-    }
-  }
-  return tokens;
-}
 
 /** 计算查询词元在文档中的归一化覆盖率（小写 ASCII + CJK 1/2-gram 去重集合）。 */
 export function computeLexicalScore(query: string, content: string): number {
-  const queryTokens = extractTokenSet(query);
+  const queryTokens = new Set(extractMemoryTokens(query));
   if (queryTokens.size === 0) {
     return 0;
   }
-  const contentTokens = extractTokenSet(content);
+  const contentTokens = new Set(extractMemoryTokens(content));
   let matched = 0;
   for (const token of queryTokens) {
     if (contentTokens.has(token)) {

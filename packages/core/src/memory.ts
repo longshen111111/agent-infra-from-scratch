@@ -21,7 +21,7 @@ export interface RecalledMemory {
 const TOKEN_PATTERN = /[a-z0-9_]+|\p{Script=Han}+/gu;
 const HAN_RUN_PATTERN = /^\p{Script=Han}+$/u;
 
-function extractTokens(text: string): string[] {
+export function extractMemoryTokens(text: string): string[] {
   const normalized = text.toLowerCase();
   const tokens: string[] = [];
   for (const match of normalized.matchAll(TOKEN_PATTERN)) {
@@ -79,7 +79,7 @@ export class DeterministicHashEmbeddingProvider implements EmbeddingProvider {
 
   async embed(text: string): Promise<number[]> {
     const vector = new Array<number>(this.dimensions).fill(0);
-    const tokens = extractTokens(text);
+    const tokens = extractMemoryTokens(text);
     if (tokens.length === 0) {
       return vector;
     }
