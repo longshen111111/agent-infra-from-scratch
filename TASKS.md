@@ -38,7 +38,7 @@
   - 预计改动文件：`scripts/verify.mjs`, `package.json`, `AGENTS.md`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，依次通过 `tsc --noEmit` 与既有 41 项测试（PG 使用自动创建并自动清理的临时隔离库，不扫描 `.cindy-worktrees/`），且 `AGENTS.md` 门禁命令已填入 `node scripts/verify.mjs`。
 
-- [>] **T2** 实现 `@agent-infra/core` 工具审批契约与执行循环断点挂起/恢复（AC-1）（`dev-2`）
+- [x] **T2** 实现 `@agent-infra/core` 工具审批契约与执行循环断点挂起/恢复（AC-1）（`dev-2`，`6256af5`）
   - 依赖：T1（先在独立分支开工并 commit，待 T1 合并后 merge 主分支跑 verify）
   - 预计改动文件：`packages/core/src/types.ts`, `packages/core/src/tool.ts`, `packages/core/src/loop.ts`, `packages/core/src/approval.test.ts`, `apps/api/src/run-manager.ts`, `apps/api/src/distributed/worker-runtime.ts`
   - 完成标准：`npx vitest run packages/core/src/approval.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；全仓 `tsc --noEmit` 无错误（对 `run-manager.ts` 与 `worker-runtime.ts` 做 `LoopOutcome` 最小类型收窄）；AC-1 覆盖同轮多工具 `[readLogs, createTicket, postNotice]` 挂起、批准后精确执行 1 次且不重跑 LLM/前置工具与零重复计费、拒绝后严格执行 0 次并回注确定性拒绝消息、非法参数不触发审批与恢复参数缺失显式抛错。
@@ -58,7 +58,7 @@
   - 预计改动文件：`apps/api/src/db/pg-run-store.ts`, `apps/api/src/db/pg-approval-store.ts`, `apps/api/src/db/pg-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/db/pg-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；PG 实现 `approval_timeout_ms` 持久化、`getRun` 返回 `pendingApprovalId`、`commitStepCheckpoint` 同 step `DO UPDATE`、`loadRecoveryState` 关联恢复 `approvalResolution`、`claimNextRun` 对已开始过的 `queued` 任务（`started_at IS NOT NULL`）置 `isRecovery=true` 并发出 `run.resumed`、`suspendRunForApproval` 校验 fence/清租约/回退 `attempt_count`、`decideApproval` 固定锁序（先 `runs` 后 `run_approvals`）并发送 `run_available`/`run_events`、`waiting_approval -> cancelled` 联动取消、`reapExpiredApprovals` 超时收敛，且改动文件均 ≤ 1000 行。
 
-- [ ] **T6** 纯重构拆分 `worker-runtime.ts`（零行为变更，满足 ≤ 1000 行）
+- [>] **T6** 纯重构拆分 `worker-runtime.ts`（零行为变更，满足 ≤ 1000 行）（`dev-1`）
   - 依赖：T1, T2
   - 预计改动文件：`apps/api/src/loop-events.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/distributed/worker-executor.ts`, `apps/api/src/run-manager.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0；抽取共用 `mapLoopEvent` 到 `loop-events.ts` 并拆分单任务执行与收敛逻辑到 `worker-executor.ts`，既有全部测试零回归，且所有改动文件均 ≤ 1000 行。
