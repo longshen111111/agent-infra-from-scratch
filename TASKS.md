@@ -88,7 +88,7 @@
   - 预计改动文件：`.github/workflows/verify.yml`
   - 完成标准：运行 `node -e "const fs=require('fs');const s=fs.readFileSync('.github/workflows/verify.yml','utf8');for(const k of ['ubuntu-latest','macos-latest','windows-latest','node scripts/verify.mjs'])if(!s.includes(k))process.exit(1);console.log('workflow ok')"` 与 `node scripts/verify.mjs` 退出码均为 0；工作流为三平台均配置本地 PostgreSQL 16 服务并执行同一条 `node scripts/verify.mjs`。
 
-- [>] **T12** 修复 Windows CI 中 `child.kill('SIGKILL')` 退出信号断言（CI run `51781766182` 失败修复）（`dev-3`）
+- [x] **T12** 修复 Windows CI 中 `child.kill('SIGKILL')` 退出信号断言（CI run `51781766182` 失败修复）（`dev-3`，`fe8cda6`）
   - 依赖：T11
   - 预计改动文件：`apps/api/src/durable-execution.pg.test.ts`, `apps/api/src/distributed-scheduling.pg.test.ts`, `apps/api/src/distributed-scheduling-sse-reaper.pg.test.ts`
   - 完成标准：`node scripts/verify.mjs` 退出码为 0，三处子进程强杀退出均统一严格断言 `expect(killExit.signal).toBe('SIGKILL')`（与 Node 22 在 Linux/macOS/Windows 的实际 libuv 行为一致），合并推送后三平台 CI 全绿。
