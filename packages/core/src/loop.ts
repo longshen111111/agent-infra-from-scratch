@@ -1,5 +1,12 @@
 import crypto from 'node:crypto';
 import {
+  runToolAuthorizationGate,
+  type AuthPrincipal,
+  type ToolAuthorizationAuditInput,
+  type ToolAuthorizationResult,
+  type ToolPolicyEngine,
+} from './authorization.js';
+import {
   AsyncCompactionCoordinator,
   LlmContextCompactor,
   buildSystemPromptWithContext,
@@ -63,6 +70,9 @@ export interface RunAgentLoopParams {
   contextCompactor?: ContextCompactor;
   initialCompactionState?: CompactionState;
   onCompaction?: (state: CompactionState, step: number) => Promise<void> | void;
+  principal?: AuthPrincipal;
+  toolPolicyEngine?: ToolPolicyEngine;
+  onAuthzAudit?: (audit: ToolAuthorizationAuditInput) => Promise<void> | void;
 }
 
 const DEFAULT_SYSTEM_PROMPT =
@@ -241,12 +251,18 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
     contextCompactor,
     initialCompactionState,
     onCompaction,
+    principal,
+    toolPolicyEngine,
+    onAuthzAudit,
   } = params;
   const runId = params.runId ?? crypto.randomUUID();
 
   // Fail-Fast 配置检查
   if (budget.maxSteps < 1 || budget.maxTotalTokens < 1 || budget.maxRepeatedToolCalls < 1) {
     throw new Error('Budget limits (maxSteps, maxTotalTokens, maxRepeatedToolCalls) must all be >= 1');
+  }
+  if (toolPolicyEngine && !principal) {
+    throw new Error('runAgentLoop requires "principal" when "toolPolicyEngine" is provided');
   }
 
   // 只读工具表与发给模型的工具描述（含沙箱 Fail-Closed 前置校验）
@@ -438,10 +454,29 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
         runId: state.runId,
         step: state.stepCount,
         abortSignal,
+        ...(principal ? { principal } : {}),
         recordObservedLogLines: lines => {
           for (const line of lines) state.observedLogLines.add(line);
         },
       };
+
+      let fgaResult: ToolAuthorizationResult | undefined;
+      if (toolPolicyEngine) {
+        fgaResult = await runToolAuthorizationGate({
+          engine: toolPolicyEngine,
+          principal: principal!,
+          runId: state.runId,
+          step: state.stepCount,
+          toolCallId: call.id,
+          toolName: call.name,
+          args: validation.data,
+          emitEvent: onEvent,
+          onAuthzAudit,
+        });
+        if (fgaResult.decision === 'deny') {
+          return buildStoppedOutcome(state, 'authorization_denied', fgaResult.reason);
+        }
+      }
 
       if (!resolution) {
         let approvalCheck;
@@ -460,7 +495,7 @@ export async function runAgentLoop(params: RunAgentLoopParams): Promise<LoopOutc
             `Tool "${call.name}" approval check interrupted by abort signal`,
           );
         }
-        if (approvalCheck.requiresApproval) {
+        if (fgaResult?.decision === 'require_approval' || approvalCheck.requiresApproval) {
           const pendingApproval: PendingToolApproval = {
             step: state.stepCount,
             toolCall: call,

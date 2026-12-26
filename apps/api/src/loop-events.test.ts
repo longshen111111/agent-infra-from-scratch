@@ -334,3 +334,66 @@ describe('Module 7 API: mapLoopEvent context and memory event mappings', () => {
     expect('summary' in storedMapped.payload).toBe(false);
   });
 });
+
+describe('Module 8 API: mapLoopEvent tool_authorization mapping', () => {
+  it('maps tool_authorization with and without matchedPolicyId and strips raw args or credentials', () => {
+    const defaultDeny = mapLoopEvent({
+      type: 'tool_authorization',
+      step: 1,
+      toolCallId: 'tc_1',
+      toolName: 'delete_db',
+      tenantId: 'tenant-a',
+      subjectId: 'alice',
+      decision: 'deny',
+      reason: 'No matching allow policy for tool "delete_db" (default deny)',
+    });
+    expect(defaultDeny).toEqual({
+      type: 'tool.authorization',
+      payload: {
+        step: 1,
+        toolCallId: 'tc_1',
+        toolName: 'delete_db',
+        tenantId: 'tenant-a',
+        subjectId: 'alice',
+        decision: 'deny',
+        reason: 'No matching allow policy for tool "delete_db" (default deny)',
+      },
+    });
+    expect('matchedPolicyId' in defaultDeny.payload).toBe(false);
+
+    const matchedExtra = {
+      type: 'tool_authorization',
+      step: 2,
+      toolCallId: 'tc_2',
+      toolName: 'deploy_service',
+      tenantId: 'tenant-a',
+      subjectId: 'alice',
+      decision: 'require_approval',
+      matchedPolicyId: 'pol_1',
+      reason: 'Approval required by policy "pol_1" (deploy gate) for tool "deploy_service"',
+      args: { secretToken: 'RAW_SECRET' },
+      credentialId: 'key_raw_123',
+      apiKey: 'ak_raw_456',
+      token: 'jwt_raw_789',
+    } as LoopProgressEvent;
+
+    const mapped = mapLoopEvent(matchedExtra);
+    expect(mapped).toEqual({
+      type: 'tool.authorization',
+      payload: {
+        step: 2,
+        toolCallId: 'tc_2',
+        toolName: 'deploy_service',
+        tenantId: 'tenant-a',
+        subjectId: 'alice',
+        decision: 'require_approval',
+        matchedPolicyId: 'pol_1',
+        reason: 'Approval required by policy "pol_1" (deploy gate) for tool "deploy_service"',
+      },
+    });
+    expect('args' in mapped.payload).toBe(false);
+    expect('credentialId' in mapped.payload).toBe(false);
+    expect('apiKey' in mapped.payload).toBe(false);
+    expect('token' in mapped.payload).toBe(false);
+  });
+});

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { AuthPrincipal, PolicyEffect } from './authorization.js';
 import type { MemoryKind } from './memory.js';
 import type {
   SandboxExecutionStatus,
@@ -62,6 +63,7 @@ export interface ToolExecutionContext {
   runId: string;
   step?: number;
   abortSignal?: AbortSignal;
+  principal?: AuthPrincipal;
   /** 宿主机私有钩子：当只读日志工具成功返回行号时，登记进引擎可信集合 */
   recordObservedLogLines: (lineNumbers: number[]) => void;
 }
@@ -185,6 +187,17 @@ export type LoopProgressEvent =
       finishReason: ProviderFinishReason;
       toolCallCount: number;
       totalTokens: number;
+    }
+  | {
+      type: 'tool_authorization';
+      step: number;
+      toolCallId: string;
+      toolName: string;
+      tenantId: string;
+      subjectId: string;
+      decision: PolicyEffect;
+      matchedPolicyId?: string;
+      reason: string;
     }
   | {
       type: 'tool_started';
