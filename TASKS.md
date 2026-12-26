@@ -105,7 +105,7 @@
 
 ### 整体审查追加任务（仅追加一轮，来源：`reviewer` 报告 `x54fpwzd4yaaton2q61zgr20`）
 
-- [>] **T10** 对齐 `MODE=api` 在 `AUTH_MODE=disabled` 下将 `tenantStore` 接入 `DistributedRunManager`（与 `MODE=single`/`worker` 一致）并补回归测试（`dev-3`）
+- [x] **T10** 对齐 `MODE=api` 在 `AUTH_MODE=disabled` 下将 `tenantStore` 接入 `DistributedRunManager`（与 `MODE=single`/`worker` 一致）并补回归测试（`dev-3`，`b2f8fa9`）
   - 依赖：T9
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/multi-tenant-main.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-main.test.ts apps/api/src/thread-memory-main.test.ts apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`apps/api/src/main.ts` 中 `MODE=api` 无条件将 `tenantStore` 传入 `DistributedRunManager`（与 `MODE=single` 一致），并在 `multi-tenant-main.test.ts` 新增先红后绿回归测试验证 `MODE=api`（`AUTH_MODE=disabled`）下停用 `default` 租户后 `POST /runs` 准确返回 `403`（不产生滞留 `queued` Run）。
