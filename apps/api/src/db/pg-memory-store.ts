@@ -33,6 +33,7 @@ export interface PgMemoryStoreOptions {
 
 interface MemoryRow {
   memory_id: string;
+  tenant_id: string;
   resource_id: string;
   thread_id: string | null;
   source_run_id: string | null;
@@ -58,6 +59,7 @@ function toIso(value: Date | string): string {
 function rowToMemoryRecord(row: MemoryRow): MemoryRecord {
   const record: MemoryRecord = {
     memoryId: row.memory_id,
+    tenantId: row.tenant_id,
     resourceId: row.resource_id,
     kind: row.kind,
     content: row.content,
@@ -89,7 +91,7 @@ function parseEmbeddingVector(raw: unknown, memoryId: string): number[] {
 }
 
 const MEMORY_COLUMNS = `
-  memory_id, resource_id, thread_id, source_run_id, kind, content,
+  memory_id, tenant_id, resource_id, thread_id, source_run_id, kind, content,
   embedding_dim, importance, idempotency_key, created_at, updated_at, expires_at
 `;
 
@@ -128,17 +130,18 @@ export class PgMemoryStore implements MemoryStore {
         const insertRes = await queryable.query<MemoryRow>(
           `
           INSERT INTO memory_items (
-            memory_id, resource_id, thread_id, source_run_id, kind, content,
+            memory_id, tenant_id, resource_id, thread_id, source_run_id, kind, content,
             embedding_json, embedding_dim, importance, idempotency_key,
             created_at, updated_at, expires_at
           )
-          VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13, $14)
           ON CONFLICT (tenant_id, resource_id, idempotency_key) WHERE idempotency_key IS NOT NULL
           DO NOTHING
           RETURNING ${MEMORY_COLUMNS}
           `,
           [
             memoryId,
+            valid.tenantId,
             valid.resourceId,
             valid.threadId ?? null,
             valid.sourceRunId ?? null,
@@ -161,14 +164,14 @@ export class PgMemoryStore implements MemoryStore {
           `
           SELECT ${MEMORY_COLUMNS}
           FROM memory_items
-          WHERE tenant_id = 'default' AND resource_id = $1 AND idempotency_key = $2
+          WHERE tenant_id = $1 AND resource_id = $2 AND idempotency_key = $3
           `,
-          [valid.resourceId, valid.idempotencyKey],
+          [valid.tenantId, valid.resourceId, valid.idempotencyKey],
         );
         const existingRow = existingRes.rows[0];
         if (!existingRow) {
           throw new Error(
-            `Memory idempotency conflict for (${valid.resourceId}, ${valid.idempotencyKey}) but existing row was not found`,
+            `Memory idempotency conflict for (${valid.tenantId}, ${valid.resourceId}, ${valid.idempotencyKey}) but existing row was not found`,
           );
         }
         return { record: rowToMemoryRecord(existingRow), deduplicated: true };
@@ -177,15 +180,16 @@ export class PgMemoryStore implements MemoryStore {
       const insertRes = await queryable.query<MemoryRow>(
         `
         INSERT INTO memory_items (
-          memory_id, resource_id, thread_id, source_run_id, kind, content,
+          memory_id, tenant_id, resource_id, thread_id, source_run_id, kind, content,
           embedding_json, embedding_dim, importance, idempotency_key,
           created_at, updated_at, expires_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, NULL, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, NULL, $11, $12, $13)
         RETURNING ${MEMORY_COLUMNS}
         `,
         [
           memoryId,
+          valid.tenantId,
           valid.resourceId,
           valid.threadId ?? null,
           valid.sourceRunId ?? null,
@@ -219,8 +223,8 @@ export class PgMemoryStore implements MemoryStore {
     const valid = validateSearchMemoriesInput(input);
     const queryVec = await embedAndValidate(this.embeddingProvider, valid.query);
 
-    const conditions: string[] = ['resource_id = $1'];
-    const params: unknown[] = [valid.resourceId, valid.query];
+    const conditions: string[] = ['tenant_id = $1', 'resource_id = $2'];
+    const params: unknown[] = [valid.tenantId, valid.resourceId, valid.query];
 
     if (valid.threadId !== undefined) {
       params.push(valid.threadId);
@@ -237,8 +241,8 @@ export class PgMemoryStore implements MemoryStore {
         ${MEMORY_COLUMNS},
         embedding_json,
         CASE
-          WHEN $2::text = '' THEN FALSE
-          ELSE content_tsv @@ plainto_tsquery('simple', $2::text)
+          WHEN $3::text = '' THEN FALSE
+          ELSE content_tsv @@ plainto_tsquery('simple', $3::text)
         END AS tsv_matched
       FROM memory_items
       WHERE ${conditions.join(' AND ')}
@@ -273,8 +277,8 @@ export class PgMemoryStore implements MemoryStore {
   async listMemories(filter: ListMemoriesFilter): Promise<MemoryRecord[]> {
     const valid = validateListMemoriesFilter(filter);
 
-    const conditions: string[] = ['resource_id = $1'];
-    const params: unknown[] = [valid.resourceId];
+    const conditions: string[] = ['tenant_id = $1', 'resource_id = $2'];
+    const params: unknown[] = [valid.tenantId, valid.resourceId];
 
     if (valid.threadId !== undefined) {
       params.push(valid.threadId);
@@ -300,10 +304,14 @@ export class PgMemoryStore implements MemoryStore {
     return res.rows.map(rowToMemoryRecord);
   }
 
-  async deleteMemory(memoryId: string): Promise<boolean> {
-    const res = await this.pool.query(`DELETE FROM memory_items WHERE memory_id = $1`, [
-      memoryId,
-    ]);
+  async deleteMemory(memoryId: string, tenantId?: string): Promise<boolean> {
+    const res =
+      tenantId !== undefined
+        ? await this.pool.query(
+            `DELETE FROM memory_items WHERE memory_id = $1 AND tenant_id = $2`,
+            [memoryId, tenantId],
+          )
+        : await this.pool.query(`DELETE FROM memory_items WHERE memory_id = $1`, [memoryId]);
     return (res.rowCount ?? 0) > 0;
   }
 }

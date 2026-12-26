@@ -1,4 +1,5 @@
 import {
+  DEFAULT_TENANT_ID,
   LlmContextCompactor,
   estimateMessageTokens,
   isAbortError,
@@ -30,6 +31,7 @@ export type ContextEventEmitter = (
 
 export interface AssembleRunContextParams {
   runId: string;
+  tenantId?: string;
   userPrompt: string;
   isRecovery: boolean;
   threadStore?: ThreadStore;
@@ -58,6 +60,7 @@ export interface TurnSummaryOutcome {
 
 export interface PersistCompletedRunMemoryParams {
   runId: string;
+  tenantId?: string;
   userPrompt: string;
   report: DiagnosticReport;
   thread?: ThreadRecord;
@@ -96,6 +99,7 @@ export interface CompleteThreadTurnResult {
 
 export interface FinalizeRunThreadAndMemoryParams {
   runId: string;
+  tenantId?: string;
   userPrompt: string;
   status: 'completed' | 'failed' | 'cancelled';
   report?: DiagnosticReport;
@@ -243,8 +247,9 @@ export async function assembleRunContext(
   }
 
   const { thread, turn } = threadCtx;
+  const tenantId = params.tenantId ?? thread.tenantId ?? DEFAULT_TENANT_ID;
   const maxHistoryTurns = params.maxHistoryTurns ?? DEFAULT_MAX_HISTORY_TURNS;
-  const turns = await params.threadStore!.listTurns(thread.threadId);
+  const turns = await params.threadStore!.listTurns(thread.threadId, tenantId);
   const completedTurns = turns
     .filter(item => item.status === 'completed' && item.turnSeq < turn.turnSeq)
     .sort((a, b) => a.turnSeq - b.turnSeq);
@@ -259,6 +264,7 @@ export async function assembleRunContext(
   let recalledMemories: RecalledMemory[] | undefined;
   if (params.memoryStore) {
     const hits = await params.memoryStore.searchMemories({
+      tenantId,
       resourceId: thread.resourceId,
       query: params.userPrompt,
       topK: params.memoryTopK ?? DEFAULT_MEMORY_TOP_K,
@@ -323,8 +329,10 @@ export async function persistCompletedRunMemory(
     return undefined;
   }
 
+  const tenantId = params.tenantId ?? params.thread.tenantId ?? DEFAULT_TENANT_ID;
   const upserted = await params.memoryStore.upsertMemory(
     {
+      tenantId,
       resourceId: params.thread.resourceId,
       threadId: params.thread.threadId,
       sourceRunId: params.runId,
@@ -522,6 +530,7 @@ export async function finalizeRunThreadAndMemory(
     if (thread) {
       storedMemory = await persistCompletedRunMemory({
         runId: params.runId,
+        tenantId: params.tenantId ?? thread.tenantId ?? DEFAULT_TENANT_ID,
         userPrompt: params.userPrompt,
         report: params.report,
         thread,

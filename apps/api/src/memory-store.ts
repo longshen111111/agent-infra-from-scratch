@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import {
+  DEFAULT_TENANT_ID,
   DeterministicHashEmbeddingProvider,
   cosineSimilarity,
   extractMemoryTokens,
@@ -10,6 +11,7 @@ import type { RunFence } from './distributed/fencing.js';
 
 export interface MemoryRecord {
   memoryId: string;
+  tenantId: string;
   resourceId: string;
   threadId?: string;
   sourceRunId?: string;
@@ -24,6 +26,7 @@ export interface MemoryRecord {
 }
 
 export interface UpsertMemoryInput {
+  tenantId?: string;
   resourceId: string;
   threadId?: string;
   sourceRunId?: string;
@@ -40,6 +43,7 @@ export interface UpsertMemoryResult {
 }
 
 export interface SearchMemoriesInput {
+  tenantId?: string;
   resourceId: string;
   threadId?: string;
   query: string;
@@ -57,6 +61,7 @@ export interface MemorySearchHit {
 }
 
 export interface ListMemoriesFilter {
+  tenantId?: string;
   resourceId: string;
   threadId?: string;
   includeExpired?: boolean;
@@ -68,7 +73,7 @@ export interface MemoryStore {
   upsertMemory(input: UpsertMemoryInput, fence?: RunFence): Promise<UpsertMemoryResult>;
   searchMemories(input: SearchMemoriesInput): Promise<MemorySearchHit[]>;
   listMemories(filter: ListMemoriesFilter): Promise<MemoryRecord[]>;
-  deleteMemory(memoryId: string): Promise<boolean>;
+  deleteMemory(memoryId: string, tenantId?: string): Promise<boolean>;
 }
 
 export interface InMemoryMemoryStoreOptions {
@@ -76,6 +81,7 @@ export interface InMemoryMemoryStoreOptions {
 }
 
 export interface ValidatedUpsertMemoryInput {
+  tenantId: string;
   resourceId: string;
   threadId?: string;
   sourceRunId?: string;
@@ -87,6 +93,7 @@ export interface ValidatedUpsertMemoryInput {
 }
 
 export interface ValidatedSearchMemoriesInput {
+  tenantId: string;
   resourceId: string;
   threadId?: string;
   query: string;
@@ -98,6 +105,7 @@ export interface ValidatedSearchMemoriesInput {
 }
 
 export interface ValidatedListMemoriesFilter {
+  tenantId: string;
   resourceId: string;
   threadId?: string;
   includeExpired: boolean;
@@ -175,7 +183,12 @@ function normalizeOptionalDateIso(value: string | undefined, field: string): str
   return new Date(ms).toISOString();
 }
 
+function resolveTenantId(tenantId?: string): string {
+  return tenantId === undefined ? DEFAULT_TENANT_ID : assertNonEmpty(tenantId, 'tenantId');
+}
+
 export function validateUpsertMemoryInput(input: UpsertMemoryInput): ValidatedUpsertMemoryInput {
+  const tenantId = resolveTenantId(input.tenantId);
   const resourceId = assertNonEmpty(input.resourceId, 'resourceId');
   const content = assertNonEmpty(input.content, 'content');
   if (!VALID_MEMORY_KINDS.has(input.kind)) {
@@ -194,6 +207,7 @@ export function validateUpsertMemoryInput(input: UpsertMemoryInput): ValidatedUp
   const expiresAt = normalizeOptionalDateIso(input.expiresAt, 'expiresAt');
 
   const validated: ValidatedUpsertMemoryInput = {
+    tenantId,
     resourceId,
     kind: input.kind,
     content,
@@ -217,6 +231,7 @@ export function validateUpsertMemoryInput(input: UpsertMemoryInput): ValidatedUp
 export function validateSearchMemoriesInput(
   input: SearchMemoriesInput,
 ): ValidatedSearchMemoriesInput {
+  const tenantId = resolveTenantId(input.tenantId);
   const resourceId = assertNonEmpty(input.resourceId, 'resourceId');
   if (typeof input.query !== 'string') {
     throw new Error('query must be a string');
@@ -239,6 +254,7 @@ export function validateSearchMemoriesInput(
   }
 
   const validated: ValidatedSearchMemoriesInput = {
+    tenantId,
     resourceId,
     query: input.query,
     topK,
@@ -256,6 +272,7 @@ export function validateSearchMemoriesInput(
 export function validateListMemoriesFilter(
   filter: ListMemoriesFilter,
 ): ValidatedListMemoriesFilter {
+  const tenantId = resolveTenantId(filter.tenantId);
   const resourceId = assertNonEmpty(filter.resourceId, 'resourceId');
 
   const limit = filter.limit ?? DEFAULT_LIST_LIMIT;
@@ -272,6 +289,7 @@ export function validateListMemoriesFilter(
   }
 
   const validated: ValidatedListMemoriesFilter = {
+    tenantId,
     resourceId,
     includeExpired: filter.includeExpired ?? false,
     limit,
@@ -309,13 +327,18 @@ interface StoredMemoryEntry {
   record: MemoryRecord;
 }
 
-function buildIdempotencyTupleKey(resourceId: string, idempotencyKey: string): string {
-  return JSON.stringify([resourceId, idempotencyKey]);
+function buildIdempotencyTupleKey(
+  tenantId: string,
+  resourceId: string,
+  idempotencyKey: string,
+): string {
+  return JSON.stringify([tenantId, resourceId, idempotencyKey]);
 }
 
 function cloneMemoryRecord(record: MemoryRecord): MemoryRecord {
   const cloned: MemoryRecord = {
     memoryId: record.memoryId,
+    tenantId: record.tenantId,
     resourceId: record.resourceId,
     kind: record.kind,
     content: record.content,
@@ -354,7 +377,7 @@ export class InMemoryMemoryStore implements MemoryStore {
     const valid = validateUpsertMemoryInput(input);
     const idempKey =
       valid.idempotencyKey !== undefined
-        ? buildIdempotencyTupleKey(valid.resourceId, valid.idempotencyKey)
+        ? buildIdempotencyTupleKey(valid.tenantId, valid.resourceId, valid.idempotencyKey)
         : undefined;
 
     if (idempKey !== undefined) {
@@ -380,6 +403,7 @@ export class InMemoryMemoryStore implements MemoryStore {
     const nowIso = new Date().toISOString();
     const record: MemoryRecord = {
       memoryId,
+      tenantId: valid.tenantId,
       resourceId: valid.resourceId,
       kind: valid.kind,
       content: valid.content,
@@ -422,7 +446,7 @@ export class InMemoryMemoryStore implements MemoryStore {
     const hits: MemorySearchHit[] = [];
 
     for (const entry of this.entries.values()) {
-      if (entry.record.resourceId !== valid.resourceId) {
+      if (entry.record.tenantId !== valid.tenantId || entry.record.resourceId !== valid.resourceId) {
         continue;
       }
       if (valid.threadId !== undefined && entry.record.threadId !== valid.threadId) {
@@ -456,7 +480,7 @@ export class InMemoryMemoryStore implements MemoryStore {
     const matched: StoredMemoryEntry[] = [];
 
     for (const entry of this.entries.values()) {
-      if (entry.record.resourceId !== valid.resourceId) {
+      if (entry.record.tenantId !== valid.tenantId || entry.record.resourceId !== valid.resourceId) {
         continue;
       }
       if (valid.threadId !== undefined && entry.record.threadId !== valid.threadId) {
@@ -478,14 +502,18 @@ export class InMemoryMemoryStore implements MemoryStore {
     return matched.slice(0, valid.limit).map(entry => cloneMemoryRecord(entry.record));
   }
 
-  async deleteMemory(memoryId: string): Promise<boolean> {
+  async deleteMemory(memoryId: string, tenantId?: string): Promise<boolean> {
     const existing = this.entries.get(memoryId);
-    if (!existing) {
+    if (!existing || (tenantId !== undefined && existing.record.tenantId !== tenantId)) {
       return false;
     }
     if (existing.record.idempotencyKey !== undefined) {
       this.idempotencyIndex.delete(
-        buildIdempotencyTupleKey(existing.record.resourceId, existing.record.idempotencyKey),
+        buildIdempotencyTupleKey(
+          existing.record.tenantId,
+          existing.record.resourceId,
+          existing.record.idempotencyKey,
+        ),
       );
     }
     return this.entries.delete(memoryId);

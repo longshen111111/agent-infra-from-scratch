@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import type { CompactionState, DiagnosticReport } from '@agent-infra/core';
+import { DEFAULT_TENANT_ID, type CompactionState, type DiagnosticReport } from '@agent-infra/core';
 import type { RunFence } from '../distributed/fencing.js';
 import type { RunRecord } from '../run-store.js';
 import { isTerminalStatus, type RunStatus } from '../state-machine.js';
@@ -25,6 +25,7 @@ export interface PgThreadStoreOptions {
 
 interface ThreadRow {
   thread_id: string;
+  tenant_id: string;
   resource_id: string;
   title: string | null;
   status: ThreadStatus;
@@ -53,6 +54,7 @@ interface ThreadTurnRow {
 
 interface ThreadContextRow {
   thread_id: string;
+  tenant_id: string;
   resource_id: string;
   title: string | null;
   thread_status: ThreadStatus;
@@ -93,6 +95,7 @@ function toIso(value: Date | string): string {
 function rowToThread(row: ThreadRow): ThreadRecord {
   const record: ThreadRecord = {
     threadId: row.thread_id,
+    tenantId: row.tenant_id,
     resourceId: row.resource_id,
     status: row.status,
     summaryThroughTurnSeq: row.summary_through_turn_seq,
@@ -266,29 +269,37 @@ export class PgThreadStore implements ThreadStore {
   }
 
   async createThread(input: {
+    tenantId?: string;
     resourceId: string;
     title?: string;
     metadata?: Record<string, unknown>;
   }): Promise<ThreadRecord> {
     const threadId = `thr_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
     const res = await this.pool.query<ThreadRow>(
       `
       INSERT INTO threads (
-        thread_id, resource_id, title, status, summary_through_turn_seq,
+        thread_id, tenant_id, resource_id, title, status, summary_through_turn_seq,
         summary_status, turn_count, metadata_json, created_at, updated_at
       )
-      VALUES ($1, $2, $3, 'active', 0, 'idle', 0, $4::jsonb, clock_timestamp(), clock_timestamp())
+      VALUES ($1, $2, $3, $4, 'active', 0, 'idle', 0, $5::jsonb, clock_timestamp(), clock_timestamp())
       RETURNING *
       `,
-      [threadId, input.resourceId, input.title ?? null, JSON.stringify(input.metadata ?? {})],
+      [threadId, tenantId, input.resourceId, input.title ?? null, JSON.stringify(input.metadata ?? {})],
     );
     return rowToThread(res.rows[0]!);
   }
 
-  async getThread(threadId: string): Promise<ThreadRecord | undefined> {
-    const res = await this.pool.query<ThreadRow>(`SELECT * FROM threads WHERE thread_id = $1`, [
-      threadId,
-    ]);
+  async getThread(threadId: string, tenantId?: string): Promise<ThreadRecord | undefined> {
+    const res =
+      tenantId !== undefined
+        ? await this.pool.query<ThreadRow>(
+            `SELECT * FROM threads WHERE thread_id = $1 AND tenant_id = $2`,
+            [threadId, tenantId],
+          )
+        : await this.pool.query<ThreadRow>(`SELECT * FROM threads WHERE thread_id = $1`, [
+            threadId,
+          ]);
     const row = res.rows[0];
     return row ? rowToThread(row) : undefined;
   }
@@ -303,7 +314,7 @@ export class PgThreadStore implements ThreadStore {
     const res = await this.pool.query<ThreadContextRow>(
       `
       SELECT
-        t.thread_id, t.resource_id, t.title, t.status AS thread_status,
+        t.thread_id, t.tenant_id, t.resource_id, t.title, t.status AS thread_status,
         t.active_run_id, t.summary_text, t.summary_through_turn_seq,
         t.summary_status, t.summary_error, t.turn_count, t.metadata_json,
         t.created_at AS thread_created_at, t.updated_at AS thread_updated_at,
@@ -324,6 +335,7 @@ export class PgThreadStore implements ThreadStore {
     return {
       thread: rowToThread({
         thread_id: row.thread_id,
+        tenant_id: row.tenant_id,
         resource_id: row.resource_id,
         title: row.title,
         status: row.thread_status,
@@ -351,23 +363,38 @@ export class PgThreadStore implements ThreadStore {
     };
   }
 
-  async listTurns(threadId: string): Promise<ThreadTurnRecord[]> {
-    const res = await this.pool.query<ThreadTurnRow>(
-      `
-      SELECT
-        thread_id, turn_seq, run_id, user_prompt, assistant_summary,
-        report_json, status, created_at, completed_at
-      FROM thread_turns
-      WHERE thread_id = $1
-      ORDER BY turn_seq ASC
-      `,
-      [threadId],
-    );
+  async listTurns(threadId: string, tenantId?: string): Promise<ThreadTurnRecord[]> {
+    const res =
+      tenantId !== undefined
+        ? await this.pool.query<ThreadTurnRow>(
+            `
+            SELECT
+              tt.thread_id, tt.turn_seq, tt.run_id, tt.user_prompt, tt.assistant_summary,
+              tt.report_json, tt.status, tt.created_at, tt.completed_at
+            FROM thread_turns tt
+            INNER JOIN threads t ON t.thread_id = tt.thread_id
+            WHERE tt.thread_id = $1 AND t.tenant_id = $2
+            ORDER BY tt.turn_seq ASC
+            `,
+            [threadId, tenantId],
+          )
+        : await this.pool.query<ThreadTurnRow>(
+            `
+            SELECT
+              thread_id, turn_seq, run_id, user_prompt, assistant_summary,
+              report_json, status, created_at, completed_at
+            FROM thread_turns
+            WHERE thread_id = $1
+            ORDER BY turn_seq ASC
+            `,
+            [threadId],
+          );
     return res.rows.map(rowToTurn);
   }
 
   async reserveAndCreateRun(params: {
     threadId: string;
+    tenantId?: string;
     userPrompt: string;
     createRun: () => Promise<RunRecord>;
   }): Promise<BindThreadRunResult & { run?: RunRecord }> {
@@ -383,7 +410,7 @@ export class PgThreadStore implements ThreadStore {
           [params.threadId],
         );
         const rawThread = res.rows[0];
-        if (!rawThread) {
+        if (!rawThread || (params.tenantId !== undefined && rawThread.tenant_id !== params.tenantId)) {
           return { kind: 'not_found' };
         }
 
@@ -580,7 +607,7 @@ export class PgThreadStore implements ThreadStore {
     return this.withTransaction(client => runComplete(client));
   }
 
-  async archiveThread(threadId: string): Promise<ArchiveThreadResult> {
+  async archiveThread(threadId: string, tenantId?: string): Promise<ArchiveThreadResult> {
     return this.withAdvisoryLock(threadId, () =>
       this.withTransaction<ArchiveThreadResult>(async client => {
         const res = await client.query<ThreadRow>(
@@ -588,7 +615,7 @@ export class PgThreadStore implements ThreadStore {
           [threadId],
         );
         const rawThread = res.rows[0];
-        if (!rawThread) {
+        if (!rawThread || (tenantId !== undefined && rawThread.tenant_id !== tenantId)) {
           return { kind: 'not_found' };
         }
 
