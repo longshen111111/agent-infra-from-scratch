@@ -1,8 +1,10 @@
 import crypto from 'node:crypto';
+import { DEFAULT_TENANT_ID } from '@agent-infra/core';
 import type { DecideApprovalParams, DecideApprovalResult } from '../approvals.js';
 import { isTerminalStatus } from '../state-machine.js';
 import type { RunRecord, RunStore } from '../run-store.js';
 import type { CancelRunResult, CreateRunInput } from '../run-manager.js';
+import type { TenantStore } from '../tenant-store.js';
 
 /**
  * 统一的 Run 生命周期控制接口：
@@ -16,7 +18,7 @@ export interface CreateRunOptions {
 export interface RunController {
   createRun(input: CreateRunInput, options?: CreateRunOptions): Promise<RunRecord>;
   startDeferredRun?(runId: string): void;
-  cancelRun(runId: string): Promise<CancelRunResult | null>;
+  cancelRun(runId: string, tenantId?: string): Promise<CancelRunResult | null>;
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
 }
 
@@ -28,6 +30,8 @@ export interface DistributedRunManagerOptions {
   store: RunStore;
   defaultMaxAttempts?: number;
   defaultApprovalTimeoutMs?: number;
+  enforceTenantQuota?: boolean;
+  tenantStore?: TenantStore;
 }
 
 const MAX_CANCEL_CAS_RETRIES = 5;
@@ -49,15 +53,17 @@ export class DistributedRunManager implements RunController {
   private readonly store: RunStore;
   private readonly defaultMaxAttempts?: number;
   private readonly defaultApprovalTimeoutMs?: number;
+  private readonly enforceTenantQuota: boolean;
 
   constructor(options: DistributedRunManagerOptions) {
     this.store = options.store;
     this.defaultMaxAttempts = options.defaultMaxAttempts;
     this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
+    this.enforceTenantQuota = Boolean(options.enforceTenantQuota || options.tenantStore);
   }
 
-  async getRun(runId: string): Promise<RunRecord | undefined> {
-    return this.store.getRun(runId);
+  async getRun(runId: string, tenantId?: string): Promise<RunRecord | undefined> {
+    return this.store.getRun(runId, tenantId);
   }
 
   async createRun(input: DistributedCreateRunInput, options?: CreateRunOptions): Promise<RunRecord> {
@@ -69,10 +75,14 @@ export class DistributedRunManager implements RunController {
     const nextAttemptAt = options?.deferStart
       ? new Date(nowMs + 30_000).toISOString()
       : undefined;
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
 
-    const { run } = await this.store.createRunWithEvent(
-      {
+    const { run } = await this.store.createRunWithEvent({
+      record: {
         runId,
+        tenantId,
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.principal ? { principal: input.principal } : {}),
         status: 'queued',
         userPrompt: input.userPrompt,
         systemPrompt: input.systemPrompt,
@@ -83,9 +93,10 @@ export class DistributedRunManager implements RunController {
         createdAt: now,
         updatedAt: now,
       },
-      'run.queued',
-      { status: 'queued' },
-    );
+      eventType: 'run.queued',
+      eventPayload: { status: 'queued' },
+      ...(this.enforceTenantQuota ? { enforceTenantQuota: true } : {}),
+    });
 
     return run;
   }
@@ -94,9 +105,9 @@ export class DistributedRunManager implements RunController {
     return this.store.decideApproval(params);
   }
 
-  async cancelRun(runId: string): Promise<CancelRunResult | null> {
+  async cancelRun(runId: string, tenantId?: string): Promise<CancelRunResult | null> {
     for (let attempt = 0; attempt < MAX_CANCEL_CAS_RETRIES; attempt += 1) {
-      const current = await this.store.getRun(runId);
+      const current = await this.store.getRun(runId, tenantId);
       if (!current) {
         return null;
       }
@@ -180,7 +191,7 @@ export class DistributedRunManager implements RunController {
       }
     }
 
-    const latest = await this.store.getRun(runId);
+    const latest = await this.store.getRun(runId, tenantId);
     if (!latest) {
       return null;
     }
