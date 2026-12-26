@@ -112,7 +112,7 @@ describe('Module 8 AC-3 (Single-node): RunManager fair scheduling, FGA, and tena
     });
 
     const a1 = await manager.createRun({ tenantId: 'noisy', priority: 10, userPrompt: 'A1' });
-    const a2 = await manager.createRun({ tenantId: 'noisy', priority: 9, userPrompt: 'A2' });
+    const a2 = await manager.createRun({ tenantId: 'noisy', priority: 10, userPrompt: 'A2' });
     const b1 = await manager.createRun({ tenantId: 'quiet', priority: 1, userPrompt: 'B1' });
 
     await a1Started.promise;
