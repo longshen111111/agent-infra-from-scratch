@@ -102,3 +102,13 @@
   - 依赖：T6, T7（与 T8 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/multi-tenant-main.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-main.test.ts apps/api/src/thread-memory-main.test.ts apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `validateRuntimeModeConfig` 对非法 `AUTH_MODE` 与 `AUTH_MODE=required` 缺/短 `AUTH_JWT_SECRET` 按 §3.5 原文 Fail-Fast 抛错并支持可选公平调度与单机并发环境变量；验证 `startRuntime` 在 `single`（内存 & PG 16、`disabled` & `required`）、`api`、`worker` 三模式完整装配 `TenantStore`/`AuthzAuditStore`/`CompositeAuthenticator`/动态 `DefaultToolPolicyEngine`/公平调度并干净停机，启动日志输出 §3.5 新增 10 行路由及 `16-table durable mode`；`apps/api/src/index.ts` 导出全部新增模块；全量测试与 smoke run 通过，全部手写源码文件 `<= 1000` 行。
+
+### 整体审查追加任务（仅追加一轮，来源：`reviewer` 报告 `x54fpwzd4yaaton2q61zgr20`）
+
+- [>] **T10** 对齐 `MODE=api` 在 `AUTH_MODE=disabled` 下将 `tenantStore` 接入 `DistributedRunManager`（与 `MODE=single`/`worker` 一致）并补回归测试（`dev-3`）
+  - 依赖：T9
+  - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/multi-tenant-main.test.ts`
+  - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-main.test.ts apps/api/src/thread-memory-main.test.ts apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`apps/api/src/main.ts` 中 `MODE=api` 无条件将 `tenantStore` 传入 `DistributedRunManager`（与 `MODE=single` 一致），并在 `multi-tenant-main.test.ts` 新增先红后绿回归测试验证 `MODE=api`（`AUTH_MODE=disabled`）下停用 `default` 租户后 `POST /runs` 准确返回 `403`（不产生滞留 `queued` Run）。
+
+### 登记问题与提案
+- `[登记]` `apps/api/src/tenant-auth-routes.ts:150-173` — `parseJsonWithSchema` 与既有 `apps/api/src/thread-memory-routes.ts:55-79` 的 `parseValidatedBody`（以及 `apps/api/src/server.ts` 内联校验）为重复的 JSON + Zod 解析逻辑，属既有路由局部 helper 延续重复（来源：整体审查报告 `x54fpwzd4yaaton2q61zgr20`）。
