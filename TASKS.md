@@ -1,108 +1,80 @@
-# TASKS — 模块 7：多轮会话（Thread）、上下文压缩与长期记忆管理
+# TASKS — 模块 8：多租户隔离、鉴权/RBAC（FGA）与公平调度
 
 ## 目标
-先将模块 7 的 `PRD.md` 提交并推送到 `origin/main`（已完成，基线提交 `d5bf63a`），然后严格按根目录 `PRD.md`（模块 7）在 `@agent-infra/core` 与 `@agent-infra/api`（单机与分布式三模式）中实现多轮会话容器（Thread / ThreadTurn）、本地工具裁剪 + 同步/异步双轨 LLM 水位上下文压缩、可插拔长期记忆混合检索、全链路脱敏 SSE 事件与围栏保护，并保持模块 1–6 全部基线零回归且三平台 `verify` 全绿。
+先将仓库根目录已存在的模块 8 `PRD.md` 提交并推送到 `origin/main`（已完成，基线提交 `60eecdf`），然后严格按根目录 `PRD.md`（模块 8）在 `@agent-infra/core` 与 `@agent-infra/api`（单机与分布式三模式）中实现多租户 `tenant_id` 全链路级联隔离、离线双凭证 AuthN（API Key SHA-256 + HS256 JWT）、5 角色 RBAC、声明式细粒度工具策略引擎（FGA / ABAC + HITL 恢复重检 + 受围栏审计）、多租户入口准入配额以及防饿死加权公平调度（含 `pg-run-store.ts` 调度拆分），并保持模块 1–7 全部基线零回归且三平台 `verify` 全绿。
 
 ### 基线与可度量目标值
-- **基线（`4b0c7ba` / `d5bf63a`）**：本地主分支 `node scripts/verify.mjs` 退出码 `0`（60 个源码文件均 `<= 1000` 行、`tsc --noEmit` 0 错误、22 个测试文件 **132 / 132 通过**、smoke run 通过）。（注：基线 CI run `51829166008` 中 `ubuntu-latest` 与 `windows-latest` 均成功，`macos-latest` 因 runner 未分配排队取消，代码零故障，将在后续提交 CI 中重新验证。）
+- **基线（`cdc528c` / `60eecdf`）**：本地主分支 `node scripts/verify.mjs` 退出码 `0`（79 个源码文件均 `<= 1000` 行、`tsc --noEmit` 0 错误、33 个测试文件 **226 / 226 通过**、smoke run 通过）。（注：基线 CI run `51843801259` 中 `ubuntu-latest` 与 `windows-latest` 均成功，`macos-latest` 因 GitHub runner 未分配排队取消，代码零故障。）
 - **目标值**：
-  1. **本地工具裁剪 + 同步/异步双轨 LLM 水位压缩 100% 保不变量**：仅对超 `maxToolMessageChars` 的历史 `role: 'tool'` 返回做本地头尾裁剪；软阈值 `[asyncTriggerRatio * maxContextTokens, maxContextTokens]` 内后台异步预压缩零阻塞主推理，后续步命中已就绪异步摘要零延迟换入，硬上限遇在途后台走 Single-Flight 合流（压缩 LLM 精确调用 1 次）；0 处孤立 `role: 'tool'` 或未配对 `toolCalls`；压缩 LLM `usage` 真实计入 `LoopState.usage`；水位锚点保证未再超限时 0 次重复调 LLM；Run 退出前 100% 取消收敛后台压缩（0 悬挂 Promise）；Thread 级异步滚动摘要不阻塞 `run.completed`、单调 CAS 防覆盖、未完成前新 Run 0 历史轮次丢失；LLM 压缩失败（同步与异步）严格 Fail-Closed 暴露并记录 `context.compaction_failed` / `summary_status='failed'`。
-  2. **Thread 串行互斥与崩溃自愈**：同一 `active` Thread 并发提交 2 次 `POST /threads/:threadId/runs` 严格 1 个 `202 Accepted`、1 个 `409 Conflict` 且 0 孤儿 Run；`archived` Thread 拒单返回 `409 Conflict`；Worker 遭真实 `SIGKILL` 且 Run 被 Reaper 收敛终态（或分布式直接取消 `queued`/`waiting_approval` 任务）后，Thread 在后续提交或归档时自动自愈释放 `active_run_id`。
-  3. **混合召回与幂等去重**：`searchMemories` 对语义/词法相关记忆排序显著高于无关记忆，过期记忆默认命中数为 `0`；相同 `(resourceId, idempotencyKey)` 并发或故障转移重试写入精确仅保留 1 条记忆；旧 `fencing_token` 在 `completeTurn`、`saveRunCompaction`、`upsertMemory` 上 100% 被 `withFencedChildTransaction` 拦截并抛出 `LeaseLostError`，脏写行数为 `0`。
-  4. **恢复一致性**：从 Checkpoint / HITL 审批恢复的 Run 复用原 `run_messages` 与 `run_compactions` 快照，不二次召回、不重复调 LLM 压缩、不漂移历史前缀，且历史与记忆绝不污染 `observedLogLines` 证据门禁。
-  5. **零回归与三平台门禁**：模块 1–6 既有 **132 / 132** 项测试零回归，模块 7 验收测试（AC-1 ~ AC-6）全量通过，全部手写源码文件 `<= 1000` 行（**严禁修改 `apps/api/src/db/pg-run-store.ts`**），Linux / macOS / Windows 三平台 `node scripts/verify.mjs` 退出码均为 `0`。
+  1. **100% 认证与跨租户零越权**：`AUTH_MODE=required` 下，缺凭证/错签名/`alg: none`/过期/已吊销凭证返回 `401` 率为 100%；缺少路由权限、`tenant_admin` 越权访问他租户管理路由或试图签发 `platform_admin` 密钥、审批人冒名 `decidedBy` 返回 `403` 率为 100%；Tenant B 持合法高权凭证访问 Tenant A 的 `run` / `events` (SSE) / `cancel` / `approval` / `sandbox-executions` / `authz-audits` / `thread` / `memory` 全部返回 `404` 且 0 字节泄露；同 `resourceId` 跨租户记忆召回与 `(tenant_id, resource_id, idempotency_key)` 幂等去重 0 串库。
+  2. **FGA 工具鉴权 100% Fail-Closed 与防绕过**：无匹配策略时 Default-Deny 拦截率 100%；同命中 `allow` 与 `deny` 时 Explicit-Deny 拦截率 100%；`eq_principal_tenant` / `eq_principal_subject` 100% 拦截参数伪造且防原型链污染；被 `deny` 拦截的工具审批单创建次数 0、沙箱启动次数 0、工具执行次数 0，Run 以 `stopReason='authorization_denied'` 硬中断（不回喂模型）；HITL 挂起期间新增 `deny` 策略在批准恢复后工具执行次数严格为 0；失租僵尸 Worker 写入 `authz_audit_logs` 100% 被 `withFencedChildTransaction` 拦截抛出 `LeaseLostError`（0 脏写）。
+  3. **准入配额零穿透与执行并发零超卖**：多并发提交（含跨双无状态 API 节点）面对 `suspended`（`403`）、超 `maxPriority`（`403`）与 `maxQueuedRuns` / `maxRunsPerMinute` / `dailyTokenQuota`（`429`）严格按配额放行 `202`、超额全部拒单（0 穿透、0 孤儿 Run、0 污染 Thread）；多 Worker 并发抢单下任意租户活跃并发严格 `<= maxConcurrentRuns`（0 超卖），崩溃 `SIGKILL` 租约过期后不自锁租户并发配额。
+  4. **公平份额与老化防饿死可证明**：噪声租户 A（`maxConcurrentRuns=1`）满载期间租户 B 立即获得空闲槽位（0 阻塞）；持续涌入高优任务（`priority=10`）时等待超阈值的低优任务（`priority=0`）凭借老化加分超越高优并完成（0 饿死）；同优下 `activeInFlight / schedulingWeight` 更低的租户优先获得槽位；槽位释放时同事务 `pg_notify('run_available')` 秒级唤醒补位。
+  5. **零回归与三平台门禁**：模块 1–7 既有 33 个测试文件（226 / 226）零回归，模块 8 验收测试（AC-1 ~ AC-6）全量通过，全部手写源码文件严格 `<= 1000` 行（`apps/api/src/db/pg-run-store.ts` 拆分调度模块后 `<= 750` 行），Linux / macOS / Windows 三平台 `node scripts/verify.mjs` 退出码均为 `0`。
 
 ### 需人工提供的外部项
-- 无（本地 PostgreSQL 16 服务已就绪，离线 npm 缓存可用，零外部网络 API 依赖）。
+- 无（本地 PostgreSQL 16 服务已就绪，离线双凭证认证与公平调度零外网/IdP/Redis 依赖）。
 
 ### 规则与决策记录
-- **文件归档**：原模块 6 `TASKS.md` 已改名为 `TASKS-module-06.md`。
-- **硬性文件约束**：`apps/api/src/db/pg-run-store.ts` 当前为 995 行，模块 7 全程**严禁修改该文件**；`packages/core/src/loop.ts` 当前为 796 行，将初始上下文系统提示块拼装辅助（含 §3.5 原文块头）放在 `packages/core/src/context-manager.ts`，确保 `loop.ts` 改动后远低于 1000 行。
-- **计划审查修订（吸收 `reviewer` 报告 `u046w8p73j74u7it9u9ppzqm` 全部 2 项阻断与 4 项待修）**：
-  1. **`archiveThread` 互斥与自愈**：`archiveThread` 与 `reserveAndCreateRun` 共享同一 per-thread 锁（PG `pg_advisory_lock` / 内存 per-thread mutex），且对非空 `active_run_id` 执行 `runs` 终态交叉检查与自愈（已终态则同步 `thread_turns` 并释放 `active_run_id` 后允许归档）；`InMemoryThreadStore` 构造接收可选 `{ runStore?: Pick<RunStore, 'getRun'> }`，T8 单机内存模式显式注入 `InMemoryRunStore`。
-  2. **分布式终态沉淀顺序、并发 `cancelling` 回补与条件清空 `active_run_id`**：
-     - 终态沉淀前先核对 `runs.status !== 'cancelling'`，避免给最终取消的 Run 写入 `episodic` 报告记忆；
-     - `completed` 路径严格按 **先 `upsertMemory(..., fence)` + `appendEvent('memory.stored', ..., fence)` -> 再 `completeTurn(..., fence)` -> 最后 `transitionRunWithEvent(..., to: 'completed', fence)`** 顺序执行，确保不提前释放 `active_run_id`、不产生半完成状态，且所有带 `fence` 写入均在 `runs` 迁入终态将 `lease_expires_at` 置 `NULL` 之前完成；
-     - 若 `transitionRunWithEvent` 因并发 `cancel` 返回 `!applied && res.run.status === 'cancelling'`，先在活跃 `fence` 下回补 `completeTurn({ runId, status: 'cancelled' }, fence)`，再调用 `transitionToCancelled`；
-     - `completeTurn` 仅当 `active_run_id = runId` 时条件清空 `active_run_id`，允许同 `runId` 轮次从 `completed` 回补为 `cancelled`，并覆盖 `completed` / `failed` / `cancelled`（含 `finalizeCancelledBeforeLoop` 与 `finalizeFromError`）全部非 `lease_lost`/非 `shutdown` 终态；
-     - 异步 Thread 滚动摘要在 `runs` 成功迁入 `completed` 后派发并用 `updateRollingSummaryCas` 单调推进。
-  3. **零竞态 Thread-Run 绑定与失败回滚清理（不改 `pg-run-store.ts`）**：
-     - `RunController` 扩展可选第二参数 `createRun(input: CreateRunInput, options?: { deferStart?: boolean }): Promise<RunRecord>` 与可选方法 `startDeferredRun?(runId: string): void`；
-     - 单机 `RunManager` 在 `deferStart: true` 时暂存待启动任务，待 `reserveAndCreateRun` 返回 `bound` 后经 `startDeferredRun` 派发；分布式 `DistributedRunManager` 在 `deferStart: true` 时设置 `nextAttemptAt = now + 30s`，由 `PgThreadStore.reserveAndCreateRun` 在写入 `thread_turns` + `active_run_id` 同事务内激活 `next_attempt_at = clock_timestamp()` 并 `pg_notify('run_available', $1)`；
-     - 若 `reserveAndCreateRun` 绑定事务在 `createRun()` 之后异常失败，立即调用 `cancelRun(createdRun.runId)` 清理单机待启动缓存与分布式 `queued` Run，保证 0 孤儿可执行 Run。
-  4. **同步/异步双轨完整覆盖**：T5b 同时覆盖 `threadSummaryMode: 'async'` 与 `'sync'`（经 `completeTurn(..., { rollingSummary })`）；T4 同时覆盖 `compactionMode: 'sync'` 与 `'async'` 失败发射 `context_compaction_failed` 并 Fail-Closed 暴露。
+- **PRD 提交与推送**：已将仓库根目录模块 8 `PRD.md` 提交并推送到 `origin/main`（`60eecdf`）。
+- **历史任务归档**：原模块 7 `TASKS.md` 已改名为 `TASKS-module-07.md`。
+- **单文件 1000 行治理边界**：
+  - `packages/core/src/loop.ts`（现 891 行）：将 FGA 判定与审计辅助逻辑收敛在 `packages/core/src/authorization.ts`，确保 `loop.ts` 严格 `<= 1000` 行；
+  - `apps/api/src/db/pg-run-store.ts`（现 995 行）：在 T4 将 `claimNextRun`、`renewLeases`、`releaseLease`、`reapExpiredRuns` 抽离至 `apps/api/src/db/pg-scheduler.ts`，确保 `pg-run-store.ts <= 750` 行且 `pg-scheduler.ts <= 1000` 行；
+  - `apps/api/src/run-manager.ts`（现 895 行）与 `apps/api/src/run-store.ts`（现 799 行）：将公平调度选单辅助逻辑与配额错误/校验辅助放在 `apps/api/src/fair-scheduling.ts`，确保所有源码文件严格 `<= 1000` 行。
 - **配置核查**：`AGENTS.md` 无冲突；`CLAUDE.md`（`@AGENTS.md`）、`.worktreeinclude`（`.env`）、`.gitattributes`（`* text=auto eol=lf`）均已提交在主分支。
+- **用户可见文案**：`PRD.md` §3.5 已给出全部 12 类用户可见错误、事件/默认原因与启动日志原文模板，全部任务严格按原文下发，无需额外撰写。
 
 ---
 
 ## 任务清单
 
-- [x] **T1** 实现 `@agent-infra/core` 记忆向量契约、上下文/事件类型映射与 PG 12 表 Schema（`dev-1`，`b3042e5`）
+- [ ] **T1** 实现 `@agent-infra/core` 声明式 FGA 策略引擎与 `runAgentLoop` 工具鉴权闸门（AC-1 核心部分）
   - 依赖：无
-  - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/types.ts`, `packages/core/src/index.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`, `apps/api/src/loop-events.test.ts`, `apps/api/src/db/schema.ts`
-  - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/loop-events.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1 与 §3.3 实现 `MemoryKind`、`EmbeddingProvider`、`RecalledMemory`、`cosineSimilarity`（维度不等抛错、零向量返回 0）、`DeterministicHashEmbeddingProvider`（ASCII + CJK 1/2-gram，中英文相似文本余弦显著高于无关文本）、`CompactionMode`、`CompactionState`、6 类新 `LoopProgressEvent` 与 6 类新 `RunEventType` 穷尽映射（零敏感正文泄露），以及 `schema.ts` 新增 4 表（`threads`、`thread_turns`、`memory_items`、`run_compactions`）与索引并更新 `truncateAllTables`（`ensureSchema` 幂等，不触碰 `pg-run-store.ts`）。
+  - 预计改动文件：`packages/core/src/authorization.ts`, `packages/core/src/types.ts`, `packages/core/src/loop.ts`, `packages/core/src/index.ts`, `packages/core/src/authorization.test.ts`
+  - 完成标准：`npx vitest run packages/core/src/authorization.test.ts packages/core/src/loop.test.ts packages/core/src/approval.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1/§3.2/§3.5 实现 `DEFAULT_TENANT_ID`、`RbacRole`、`ALL_RBAC_ROLES`、`AuthPrincipal`、`ToolPolicyRule`、`DefaultToolPolicyEngine`（租户隔离、Default-Deny 原文、Explicit-Deny-Overrides、`require_approval`、通配符、`eq_principal_tenant`/`eq_principal_subject` 及 `__proto__`/`constructor`/`prototype` 防护）、`ToolExecutionContext.principal`、`LoopProgressEvent` 新增 `tool_authorization`，并在 `runAgentLoop` 中实现缺 `principal` Fail-Fast 原文抛错、参数校验后/审批与沙箱前的 FGA Gate（`deny` 立即以 `authorization_denied` 硬中断且 0 审批/0 沙箱/0 工具执行/不回喂模型，`require_approval` 触发 HITL 挂起）及 HITL 批准恢复二次 FGA 重检；`packages/core/src/loop.ts` 行数 `<= 1000`。
 
-- [x] **T2a** 实现原子分组、本地超长工具返回裁剪、`LlmContextCompactor` 与同步水位压缩 `prepareModelContext`（AC-1 同步部分）（`dev-1`，`426fb85`）
-  - 依赖：T1
-  - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/index.ts`, `packages/core/src/context-manager.test.ts`
-  - 完成标准：`npx vitest run packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1/§3.2/§3.5 实现 `estimateMessageTokens`、`truncateToolMessageContent`（仅裁历史 `role: 'tool'` 返回，不裁 `user`/`assistant`）、`groupMessagesAtomically`（绝不拆散 `assistant(toolCalls)` 与匹配 `tool`）、`LlmContextCompactor`（基于 `LanguageModel`、受 `withRetry` 与 `AbortSignal` 保护、返回真实 `usage`、空摘要按 §3.5 原文 Fail-Closed 抛错）、`prepareModelContext`（水位锚点复用、未再超限时 0 次重复调 LLM、§3.5 `[CONTEXT_SUMMARY]` 原文前缀）及初始系统上下文区块构建辅助函数（含 §3.5 `[THREAD_SUMMARY]` 与 `[RECALLED_LONG_TERM_MEMORIES]` 原文块头）。
+- [ ] **T2** 实现 PostgreSQL 16 表多租户 Schema 升级与公平调度评分/配额错误核心模块（AC-2 Schema + AC-3 算法部分）
+  - 依赖：无（与 T1 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/db/schema.ts`, `apps/api/src/fair-scheduling.ts`, `apps/api/src/fair-scheduling.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/fair-scheduling.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.3/§3.5 完成 `schema.ts` 5 张既有表幂等增量加列与索引升级（`runs`/`run_approvals`/`sandbox_executions`/`threads`/`memory_items`，替换 `uq_memory_items_tenant_resource_idempotency`）、新增 4 张治理表（`tenants`/`tenant_api_keys`/`tool_policies`/`authz_audit_logs`）并更新 `truncateAllTables`（共 16 表，重复执行 `ensureSchema` 幂等且兼容旧数据）；实现 `TenantQuotaConfig`、`DEFAULT_TENANT_QUOTA`、`FairSchedulingPolicy`、`DEFAULT_FAIR_SCHEDULING_POLICY`、`computeEffectiveScheduleScore`、单机公平候选排序辅助及 4 类准入错误（严格使用 §3.5 原文）。
 
-- [x] **T2b** 实现单 Run 后台异步预压缩协调器 `AsyncCompactionCoordinator`（AC-1 异步部分）（`dev-1`，`5913e02`）
-  - 依赖：T2a
-  - 预计改动文件：`packages/core/src/context-manager.ts`, `packages/core/src/async-compaction.test.ts`
-  - 完成标准：`npx vitest run packages/core/src/async-compaction.test.ts packages/core/src/context-manager.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证软阈值 `[asyncTriggerRatio * maxContextTokens, maxContextTokens]` 触发后台预压缩不阻塞主推理、完成后下一步零延迟换入并推进水位、超硬上限遇在途后台走 Single-Flight 合流（压缩 LLM 精确调用 1 次）、同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并在需要压缩时 Fail-Closed 抛出原错（不吞错、不降级本地拼接）、`AbortSignal` 秒断与 `dispose()` 取消并干净收敛在途任务（0 悬挂 Promise），`context-manager.ts` 行数 `<= 1000`。
+- [ ] **T3a** 实现 AuthN/RBAC、`tool.authorization` 事件映射、`TenantStore` 与受围栏 `AuthzAuditStore`（AC-1 AuthN/RBAC + AC-2 治理存储）
+  - 依赖：T1, T2
+  - 预计改动文件：`apps/api/src/auth.ts`, `apps/api/src/run-store.ts`（仅增 `RunEventType` `'tool.authorization'`）, `apps/api/src/loop-events.ts`, `apps/api/src/loop-events.test.ts`, `apps/api/src/tenant-store.ts`, `apps/api/src/db/pg-tenant-store.ts`, `apps/api/src/authz-audit.ts`, `apps/api/src/db/pg-authz-audit-store.ts`, `apps/api/src/auth-tenant-store.pg.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/loop-events.test.ts apps/api/src/auth-tenant-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 HS256 JWT 签发与校验（拒绝错签名、`alg: none`、过期、缺失必填声明、非法角色）、API Key SHA-256 哈希落库（库内无明文、`timingSafeEqual`、吊销即刻失效，且 `verifyApiKey` 仅校验 key 状态与过期以便停用租户在提交 Run 时准确返回 403）、5 角色 RBAC 权限矩阵、`tool_authorization -> 'tool.authorization'` 脱敏映射、`InMemoryTenantStore` / `PgTenantStore` 全 CRUD 与 `getEffectiveTenant('default')` 回退，以及 `PgAuthzAuditStore.recordAuthzAudit` 在旧 `fencing_token` / 失租下被 `withFencedChildTransaction` 拦截抛出 `LeaseLostError` 且零脏写。
 
-- [x] **T3a** 实现 `ThreadStore` 契约、`InMemoryThreadStore` 与 `PgThreadStore`（AC-2 Thread 部分）（`dev-2`，`286108d`）
-  - 依赖：T1（与 T2a、T3b 并行，零文件重叠）
-  - 预计改动文件：`apps/api/src/thread-store.ts`, `apps/api/src/db/pg-thread-store.ts`, `apps/api/src/thread-store.pg.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现（`InMemoryThreadStore` 构造接收可选 `{ runStore?: Pick<RunStore, 'getRun'> }`）上验证 `ensureSchema` 12 表幂等、`truncateAllTables` 清空、同 Thread 并发 2 次 `reserveAndCreateRun` 及并发 `reserveAndCreateRun` 与 `archiveThread` 共享同一 per-thread 锁（PG `pg_advisory_lock` / 内存 mutex）严格互斥且 0 孤儿 Run（含激活延迟 `next_attempt_at`）、`reserveAndCreateRun` 与 `archiveThread` 对终态遗留 `active_run_id` 自动自愈、`completeTurn` 条件清空 `active_run_id`（仅当 `active_run_id = runId`）并允许同 `runId` 轮次从 `completed` 回补为 `cancelled`、`run_compactions` 读写与 `updateRollingSummaryCas` 单调 CAS 并发防覆盖及 `summary_status`/`summary_error` 追踪，以及旧 `fencing_token` 在 `completeTurn`（锁序 `runs FOR SHARE -> threads FOR UPDATE -> thread_turns UPDATE`）与 `saveRunCompaction` 上均抛 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
+- [ ] **T3b** 补齐既有子存储（Thread / Memory / SandboxAudit）与 `context-assembly` 的 `tenant_id` 全链路隔离（AC-2 隔离部分）
+  - 依赖：T1, T2（与 T3a 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/thread-store.ts`, `apps/api/src/db/pg-thread-store.ts`, `apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/sandbox-audit.ts`, `apps/api/src/db/pg-sandbox-audit-store.ts`, `apps/api/src/context-assembly.ts`, `apps/api/src/tenant-isolation-stores.pg.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/tenant-isolation-stores.pg.test.ts apps/api/src/thread-store.pg.test.ts apps/api/src/memory-store.pg.test.ts apps/api/src/sandbox-audit.pg.test.ts apps/api/src/context-assembly.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在内存与真实 PG 16 双实现上验证 `ThreadStore`、`MemoryStore`、`SandboxAuditStore` 与 `context-assembly` 默认 `'default'` 租户向后兼容，传入不同 `tenantId` 时跨租户按 ID 读写/归档/删除返回 `undefined`/`not_found`/`false`，同 `resourceId` 跨租户的记忆检索、`listMemories` 与 `(tenant_id, resource_id, idempotency_key)` 幂等去重 100% 物理逻辑隔离。
 
-- [x] **T3b** 实现 `MemoryStore` 契约、`InMemoryMemoryStore` 与 `PgMemoryStore`（AC-2 Memory 部分）（`dev-3`，`f196390`）
-  - 依赖：T1（与 T2a、T3a 并行，零文件重叠）
-  - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/memory-store.pg.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 与内存双实现上验证 `0.65 * vectorScore + 0.25 * lexicalScore + 0.10 * importance` 混合打分排序（含 PG `content_tsv` 词法命中）、`expiresAt <= now` 默认过滤与 `includeExpired: true` 显式放行、`(resourceId, idempotencyKey)` 并发幂等去重返回 `deduplicated: true`、`listMemories` / `deleteMemory`，以及 `PgMemoryStore.upsertMemory` 在旧 `fencing_token` 下由 `withFencedChildTransaction` 拦截并抛出 `LeaseLostError` 且零脏写（不修改 `pg-run-store.ts`）。
+- [ ] **T4** 拆分 `PgScheduler` 公平调度器、升级 `RunStore` / `PgRunStore` / `PgApprovalStore` 租户隔离与原子准入配额（AC-2 拆分 + AC-3 准入与 PG 公平调度）
+  - 依赖：T2, T3a（可与 T3b 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/approvals.ts`, `apps/api/src/db/pg-scheduler.ts`, `apps/api/src/db/pg-run-store.ts`, `apps/api/src/db/pg-approval-store.ts`, `apps/api/src/fair-scheduling.pg.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/fair-scheduling.pg.test.ts apps/api/src/durable-execution.pg.test.ts apps/api/src/distributed-scheduling.pg.test.ts apps/api/src/pg-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`apps/api/src/db/pg-run-store.ts` 抽离调度/租约/收割后行数 `<= 750` 且 `pg-scheduler.ts <= 1000`、`run-store.ts <= 1000`；在内存与真实 PG 16 上验证 `RunRecord` 持久 `tenantId`/`priority`/`principal`、跨租户 `getRun`/`getApproval`/`listApprovalsByRun`/`decideApproval` 隔离返回未找到、单事务租户锁原子准入（`suspended` / 超 `maxPriority` / `maxQueuedRuns` / `maxRunsPerMinute` / `dailyTokenQuota` 并发 0 穿透）、PG 公平调度 4 不变量（同租户优先级、多 Worker 并发抢单 `activeInFlight <= maxConcurrentRuns` 0 超卖且租约过期不自锁、加权公平份额、等待老化防饿死），以及终态/挂起/回收/释放租约时同事务 `pg_notify('run_available')` 唤醒。
 
-- [x] **T4** 在 `runAgentLoop` 中集成跨轮上下文注入、同步/异步双轨 LLM 压缩计账与恢复一致性（AC-3）（`dev-1`，`02d124f`）
-  - 依赖：T2b
-  - 预计改动文件：`packages/core/src/loop.ts`, `packages/core/src/context-loop.test.ts`
-  - 完成标准：`npx vitest run packages/core/src/context-loop.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `priorMessages` / `threadSummary` / `recalledMemories` 按序注入且不污染 `observedLogLines` 证据门禁；覆盖 `compactionMode: 'sync'` 与 `'async'` 正常路径（发射 `context_compaction_started` / `context_compacted`、将压缩 LLM `usage` 真实计入 `LoopState.usage` 并受 `maxTotalTokens` 约束、调用 `onCompaction` 持久化水位且 `run_messages` 原始账本无损）及失败路径（同步与异步失败均发射对应 `mode` 的 `context_compaction_failed` 并 Fail-Closed 终止 Run）；Run 提前结束/取消/挂起时 `finally` 干净 `dispose()` 后台压缩；Checkpoint 与 HITL 恢复时复用 `initialState.messages` + `initialCompactionState`、忽略 `priorMessages`/`threadSummary`/`recalledMemories` 且不重复调 LLM 压缩；`packages/core/src/loop.ts` 行数 `<= 1000`。
+- [ ] **T5** 单机 `RunManager` 接入公平调度队列、FGA 与租户隔离，并升级 `DistributedRunManager`（AC-3 单机部分）
+  - 依赖：T3b, T4
+  - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/fair-scheduling-single.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/fair-scheduling-single.test.ts apps/api/src/thread-memory-single.test.ts apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `RunManager` 在未配 `maxConcurrency` 与 `tenantStore` 时完全保持旧行为，配置后严格按 `effectiveScore` + 单租户 `maxConcurrentRuns` + 全局 `maxConcurrency` 公平调度（验证优先级、并发硬上限、加权公平份额与老化防饿死），并贯通 `principal`、`toolPolicyEngine`、`authzAuditStore`、`tenantId`（含 `cancelRun`/`decideApproval` 租户隔离）；`DistributedRunManager` 贯通 `tenantId`/`priority`/`principal`/`enforceTenantQuota` 与 `cancelRun`/`decideApproval` 租户隔离；`apps/api/src/run-manager.ts` 行数 `<= 1000`。
 
-- [x] **T5a** 实现 9 条 Thread & Memory HTTP 路由并接入 `server.ts`（含 `RunController` 零竞态延迟派发契约与失败清理）（`dev-2`，`e404a38`）
-  - 依赖：T3a, T3b（与 T2b、T4、T5b 并行，零文件重叠）
-  - 预计改动文件：`apps/api/src/thread-memory-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/thread-memory-routes.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts apps/api/src/run-api.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖 `PRD.md` §3.4 全部 9 条路由（`/threads`、`/threads/:threadId`、`/threads/:threadId/runs` GET/POST、`/threads/:threadId/archive`、`/memories` POST/GET、`/memories/search`、`/memories/:memoryId` DELETE），全部 400/404/409/501 错误响应严格匹配 `PRD.md` §3.5 原文；扩展 `RunController` 支持可选 `createRun(input, options?: { deferStart?: boolean })` 与可选 `startDeferredRun?(runId: string): void`，`DistributedRunManager` 在 `deferStart: true` 时设置未来 `nextAttemptAt`（30s），且绑定事务在 `createRun` 后异常失败时调用 `cancelRun` 清理孤儿 Run。
+- [ ] **T6** 分布式 `WorkerExecutor` / `WorkerRuntime` 接入 FGA 策略引擎、受围栏鉴权审计与多租户上下文透传（AC-5 Worker 部分）
+  - 依赖：T3b, T4（与 T5 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/worker-authz-fencing.pg.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/worker-authz-fencing.pg.test.ts apps/api/src/thread-memory-distributed.pg.test.ts apps/api/src/sandbox-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 将 `run.principal`、`toolPolicyEngine`、受 `fence` 保护的 `onAuthzAudit`（遇 `LeaseLostError` 立即触发 `triggerLeaseLost` 且零脏写 `authz_audit_logs`）以及 `run.tenantId`（透传至 `sandboxAuditStore` 与 `contextAssembly`）接入 `runAgentLoop`；真实 PG 16 验证 FGA 拦截硬中断 `authorization_denied`、HITL 批准恢复重检 FGA，以及单槽位 Worker 遭崩溃/租约过期后不自锁租户并发配额、新 Worker 沿用 `runs.principal_json` 接管完成。
 
-- [x] **T5b** 实现统一上下文组装、终态沉淀与同步/异步 Thread 滚动摘要（`context-assembly.ts`）（`dev-3`，`cfe9510`）
-  - 依赖：T2a, T3a, T3b（与 T2b、T4、T5a 并行，零文件重叠）
-  - 预计改动文件：`apps/api/src/context-assembly.ts`, `apps/api/src/context-assembly.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/context-assembly.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 Run 前上下文组装（无间隙保留所有 `turnSeq > summaryThroughTurnSeq` 已完成轮次、按 `resourceId` 召回记忆并发射脱敏 `memory.recalled` / `context.assembled`、恢复 Run 仅加载 `run_compactions` 不重召回）、Run 终态轮次同步与 `mem:${runId}:report` 幂等 `episodic` 记忆写入（支持透传 `fence`，且 `completed` 严格先 `upsertMemory` 再 `completeTurn`）、超 `maxHistoryTurns` 时缺 `contextCompactor`/`compactionModel` 按 §3.5 原文 Fail-Closed 抛错、同时覆盖 `threadSummaryMode: 'sync'`（经 `completeTurn(..., { rollingSummary })` 同步推进）与 `'async'`（`AsyncThreadCompactionRunner` 按 `threadId` Single-Flight 推进 `updateRollingSummaryCas`、失败写入 `summary_status='failed'` + `summary_error` 并回调 `onError`、以及 `waitForIdle()` / `close()` 干净取消排空）。
+- [ ] **T7** 实现统一 AuthN/RBAC 守卫、跨租户 HTTP/SSE 隔离与 10 条租户/密钥/策略/审计路由（AC-4）
+  - 依赖：T5（可与 T6 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/tenant-auth-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/multi-tenant-http-single.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/multi-tenant-http-single.test.ts apps/api/src/run-api.test.ts apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；完整实现 `PRD.md` §3.4 10 条新路由与全部既有路由的 AuthN/RBAC/跨租户隔离（含 `CreateRunBodySchema.priority`、严禁 URL query 传凭证、`decidedBy` 防伪造、禁止非 `platform_admin` 签发 `platform_admin` 密钥、全部 401/403/404/409/429/501 错误严格匹配 §3.5 原文，以及 Thread 提交遇准入拒单零污染 Thread）；通过 AC-4 全量单机 HTTP/SSE 端到端测试（覆盖全部 12 类跨租户 404 路由、同 `resourceId` 记忆隔离与动态 FGA 策略 + SSE `tool.authorization` + `/authz-audits` 查询）。
 
-- [x] **T6** 单机 `RunManager` 接入 Thread / Memory / 上下文压缩与单机 HTTP/SSE 全链路验收（AC-4）（`dev-1`，`35addf7`）
-  - 依赖：T4, T5a, T5b
-  - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/thread-memory-single.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-memory-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；覆盖 `RunManager` 零竞态延迟派发（`createRun(..., { deferStart })` + `startDeferredRun` + `cancelRun` 清理待启动缓存）、上下文组装与恢复加载 `run_compactions`、`contextPolicy` / `compactionModel` / `contextCompactor` / `threadSummaryMode`（同步与异步）接入、全终态路径（含排队/等待审批取消与崩溃恢复取消）释放 `active_run_id`、`close()` 排空后台滚动摘要，以及完整 AC-4 端到端测试（多轮继承、异步滚动摘要不阻塞 `run.completed`、异步未完成前新 Run 无间隙保留历史、异步失败暴露 `summaryStatus='failed'` + `summaryError`、跨 Thread 同 `resourceId` 记忆召回、并发 `409`、归档 `409` 与 `/memories` CRUD/search）。
-
-- [x] **T7** 分布式 `WorkerRuntime` / `WorkerExecutor` 接入 Thread / Memory / 围栏终态沉淀与 PG 16 多节点验收（AC-5）（`dev-2`，`5850c18`）
-  - 依赖：T4, T5a, T5b（与 T6 并行，零文件重叠）
-  - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/thread-memory-distributed.pg.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-memory-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 在 `runs` 迁入终态**之前**完成带 `fence` 的 `saveRunCompaction` / `upsertMemory` + `memory.stored` 事件 / `completeTurn`（`completed` 路径先核对非 `cancelling`、先写记忆与事件再 `completeTurn` 再迁终态；若 `transitionRunWithEvent` 遭遇并发 `cancelling` 则在 `transitionToCancelled` 前用活跃 `fence` 回补 `completeTurn(cancelled, fence)`；覆盖 `completed`/`failed`/`cancelled` 含 `finalizeCancelledBeforeLoop` 与 `finalizeFromError` 全部非 `lease_lost`/非 `shutdown` 路径），终态后派发异步滚动摘要且 `WorkerRuntime.stop()` 排空取消后台任务；真实 PG 16 + 双无状态 API + 多 Worker 验收覆盖跨节点查询/SSE/搜索、跨 API 并发提交同 Thread 严格 1 `202` + 1 `409`、失租僵尸 Worker-1 零脏写 `thread_turns`/`memory_items`、Worker-2 接管精确沉淀 1 条 `mem:${runId}:report`，以及真实子进程 `SIGKILL` + Reaper 收敛后 Thread 自动自愈接受新一轮 Run（含归档自愈）。
-
-- [x] **T8** `main.ts` 三模式贯通 Thread / Memory 装配、导出汇总与全量门禁验收（AC-6）（`dev-3`，`dddd2ef`）
+- [ ] **T8** 真实 PostgreSQL 16 双无状态 API + 多 Worker 分布式多租户与公平调度验收（AC-5）
   - 依赖：T6, T7
-  - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/thread-memory-main.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-memory-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `startRuntime` 在 `single`（内存模式将 `InMemoryRunStore` 注入 `InMemoryThreadStore`；PG 模式装配 `PgThreadStore`/`PgMemoryStore`）、`api`、`worker` 三模式下完整装配 `DeterministicHashEmbeddingProvider`、`ThreadStore`、`MemoryStore`、`createDemoCompactionModel()`、启动日志输出 §3.5 新增 9 行路由且 `close()` 先排空后台摘要与停机再释放数据库连接；`apps/api/src/index.ts` 导出新增模块；模块 1–6 既有 132 项与模块 7 全量测试全绿，全部手写源码文件 `<= 1000` 行，smoke run 通过。
+  - 预计改动文件：`apps/api/src/multi-tenant-distributed.pg.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/multi-tenant-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 + 双无状态 API（`API-1`/`API-2`）+ 多独立 Worker 集群上完整验证 AC-5 全部 4 项场景：跨节点租户注册/密钥吊销/配额与 FGA 策略热更新零延迟一致、跨双 API 并发洪峰命中 `maxQueuedRuns`/`maxRunsPerMinute` 零穿透与跨节点 SSE 404 隔离、噪声租户满载下他租户零阻塞 + 槽位释放 `pg_notify('run_available')` 秒级唤醒 + 老化防饿死，以及真实子进程 `SIGKILL` 故障转移（`maxConcurrentRuns=1` 不自锁、Worker-2 沿用 `runs.principal_json` 执行 FGA 完成、失租僵尸 Worker-1 向 `authz_audit_logs` 写入零脏行）。
 
-### 整体审查追加任务（仅追加一轮，来源：`reviewer` 报告 `aepi2bknnyhrrqd3mpajxnkm`）
-
-- [x] **T9** 抽取并复用统一记忆文本分词函数，消除 `core/memory.ts` 与 `api/memory-store.ts` 重复实现（`dev-1`，`542c747`）
-  - 依赖：T8
-  - 预计改动文件：`packages/core/src/memory.ts`, `packages/core/src/memory.test.ts`, `apps/api/src/memory-store.ts`
-  - 完成标准：`npx vitest run packages/core/src/memory.test.ts apps/api/src/memory-store.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；由 `packages/core/src/memory.ts` 导出统一分词函数并在 `apps/api/src/memory-store.ts` 复用（删除重复的 `TOKEN_PATTERN`/`HAN_RUN_PATTERN`/分词逻辑），分词单测与既有 223 项测试全绿。
-
-- [x] **T10** 对齐 `GET /memories?limit=...` 路由与 Store 上限（`MAX_LIST_LIMIT = 200`）防止超限返回 500（`dev-2`，`a78c8cd`）
-  - 依赖：T9
-  - 预计改动文件：`apps/api/src/memory-store.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/thread-memory-routes.test.ts`
-  - 完成标准：`npx vitest run apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；从 `apps/api/src/memory-store.ts` 导出 `MAX_LIST_LIMIT`，在 `apps/api/src/thread-memory-routes.ts` 校验 `limit <= MAX_LIST_LIMIT` 对超限（如 `limit=201`）返回 `400`（而非 `500`）并补齐会因未校验上限而失败的回归测试。
-
-### 登记问题与提案
-- `[登记]` `apps/api/src/main.ts:350` — `MODE=single` 启用 PG 时的启动日志仍写 `6-table durable mode`（模块 5/6 已扩至 8 表、模块 7 现为 12 表；属本模块改动前既有历史滞后日志，按 REVIEW.md 仅登记）。
+- [ ] **T9** `main.ts` 三模式贯通多租户 AuthN/FGA/公平调度装配、导出汇总与全量门禁验收（AC-6）
+  - 依赖：T6, T7（与 T8 并行，零文件重叠）
+  - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/multi-tenant-main.test.ts`
+  - 完成标准：`npx vitest run apps/api/src/multi-tenant-main.test.ts apps/api/src/thread-memory-main.test.ts apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `validateRuntimeModeConfig` 对非法 `AUTH_MODE` 与 `AUTH_MODE=required` 缺/短 `AUTH_JWT_SECRET` 按 §3.5 原文 Fail-Fast 抛错并支持可选公平调度与单机并发环境变量；验证 `startRuntime` 在 `single`（内存 & PG 16、`disabled` & `required`）、`api`、`worker` 三模式完整装配 `TenantStore`/`AuthzAuditStore`/`CompositeAuthenticator`/动态 `DefaultToolPolicyEngine`/公平调度并干净停机，启动日志输出 §3.5 新增 10 行路由及 `16-table durable mode`；`apps/api/src/index.ts` 导出全部新增模块；全量测试与 smoke run 通过，全部手写源码文件 `<= 1000` 行。
