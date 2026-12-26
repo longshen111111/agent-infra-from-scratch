@@ -35,7 +35,7 @@
 
 ## 任务清单
 
-- [>] **T1** 实现 `@agent-infra/core` 声明式 FGA 策略引擎、`runAgentLoop` 工具鉴权闸门与 `tool.authorization` 事件映射（AC-1 核心部分）（`dev-1`）
+- [x] **T1** 实现 `@agent-infra/core` 声明式 FGA 策略引擎、`runAgentLoop` 工具鉴权闸门与 `tool.authorization` 事件映射（AC-1 核心部分）（`dev-1`，`7b15bfa`）
   - 依赖：无
   - 预计改动文件：`packages/core/src/authorization.ts`, `packages/core/src/types.ts`, `packages/core/src/loop.ts`, `packages/core/src/index.ts`, `packages/core/src/authorization.test.ts`, `apps/api/src/run-store.ts`, `apps/api/src/loop-events.ts`, `apps/api/src/loop-events.test.ts`
   - 完成标准：`npx vitest run packages/core/src/authorization.test.ts packages/core/src/loop.test.ts packages/core/src/approval.test.ts apps/api/src/loop-events.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.1/§3.2/§3.5 实现 `DEFAULT_TENANT_ID`、`RbacRole`、`ALL_RBAC_ROLES`、`AuthPrincipal`、`ToolPolicyRule`、`DefaultToolPolicyEngine`（租户隔离、Default-Deny 原文、Explicit-Deny-Overrides、`require_approval`、通配符、`eq_principal_tenant`/`eq_principal_subject` 及 `__proto__`/`constructor`/`prototype` 防护）、`ToolExecutionContext.principal`、`LoopProgressEvent` 新增 `tool_authorization` 并在 `run-store.ts`/`loop-events.ts` 完成 `'tool.authorization'` 脱敏穷尽映射，以及在 `runAgentLoop` 中实现缺 `principal` Fail-Fast 原文抛错、参数校验后/审批与沙箱前的 FGA Gate（`deny` 立即以 `authorization_denied` 硬中断且 0 审批/0 沙箱/0 工具执行/不回喂模型，`require_approval` 触发 HITL 挂起）及 HITL 批准恢复二次 FGA 重检；`packages/core/src/loop.ts` 行数 `<= 1000`。
