@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import type { CompactionState, DiagnosticReport } from '@agent-infra/core';
+import { DEFAULT_TENANT_ID, type CompactionState, type DiagnosticReport } from '@agent-infra/core';
 import type { RunFence } from './distributed/fencing.js';
 import type { RunRecord, RunStore } from './run-store.js';
 import { isTerminalStatus } from './state-machine.js';
@@ -10,6 +10,7 @@ export type ThreadTurnStatus = 'running' | 'completed' | 'failed' | 'cancelled';
 
 export interface ThreadRecord {
   threadId: string;
+  tenantId: string;
   resourceId: string;
   title?: string;
   status: ThreadStatus;
@@ -60,11 +61,12 @@ export interface CompleteThreadTurnInput {
 
 export interface ThreadStore {
   createThread(input: {
+    tenantId?: string;
     resourceId: string;
     title?: string;
     metadata?: Record<string, unknown>;
   }): Promise<ThreadRecord>;
-  getThread(threadId: string): Promise<ThreadRecord | undefined>;
+  getThread(threadId: string, tenantId?: string): Promise<ThreadRecord | undefined>;
   getThreadContextByRunId(runId: string): Promise<
     | {
         thread: ThreadRecord;
@@ -72,14 +74,15 @@ export interface ThreadStore {
       }
     | undefined
   >;
-  listTurns(threadId: string): Promise<ThreadTurnRecord[]>;
+  listTurns(threadId: string, tenantId?: string): Promise<ThreadTurnRecord[]>;
   reserveAndCreateRun(params: {
     threadId: string;
+    tenantId?: string;
     userPrompt: string;
     createRun: () => Promise<RunRecord>;
   }): Promise<BindThreadRunResult & { run?: RunRecord }>;
   completeTurn(input: CompleteThreadTurnInput, fence?: RunFence): Promise<ThreadTurnRecord | undefined>;
-  archiveThread(threadId: string): Promise<ArchiveThreadResult>;
+  archiveThread(threadId: string, tenantId?: string): Promise<ArchiveThreadResult>;
   saveRunCompaction(runId: string, state: CompactionState, fence?: RunFence): Promise<void>;
   getRunCompaction(runId: string): Promise<CompactionState | undefined>;
   updateRollingSummaryCas(params: {
@@ -110,6 +113,7 @@ export function assertValidCompactionState(state: CompactionState): void {
 function cloneThread(thread: ThreadRecord): ThreadRecord {
   const cloned: ThreadRecord = {
     threadId: thread.threadId,
+    tenantId: thread.tenantId,
     resourceId: thread.resourceId,
     status: thread.status,
     summaryThroughTurnSeq: thread.summaryThroughTurnSeq,
@@ -225,6 +229,7 @@ export class InMemoryThreadStore implements ThreadStore {
   }
 
   async createThread(input: {
+    tenantId?: string;
     resourceId: string;
     title?: string;
     metadata?: Record<string, unknown>;
@@ -233,6 +238,7 @@ export class InMemoryThreadStore implements ThreadStore {
     const threadId = `thr_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
     const record: ThreadRecord = {
       threadId,
+      tenantId: input.tenantId ?? DEFAULT_TENANT_ID,
       resourceId: input.resourceId,
       status: 'active',
       summaryThroughTurnSeq: 0,
@@ -248,9 +254,12 @@ export class InMemoryThreadStore implements ThreadStore {
     return cloneThread(record);
   }
 
-  async getThread(threadId: string): Promise<ThreadRecord | undefined> {
+  async getThread(threadId: string, tenantId?: string): Promise<ThreadRecord | undefined> {
     const thread = this.threads.get(threadId);
-    return thread ? cloneThread(thread) : undefined;
+    if (!thread || (tenantId !== undefined && thread.tenantId !== tenantId)) {
+      return undefined;
+    }
+    return cloneThread(thread);
   }
 
   async getThreadContextByRunId(runId: string): Promise<
@@ -274,7 +283,13 @@ export class InMemoryThreadStore implements ThreadStore {
     };
   }
 
-  async listTurns(threadId: string): Promise<ThreadTurnRecord[]> {
+  async listTurns(threadId: string, tenantId?: string): Promise<ThreadTurnRecord[]> {
+    if (tenantId !== undefined) {
+      const thread = this.threads.get(threadId);
+      if (!thread || thread.tenantId !== tenantId) {
+        return [];
+      }
+    }
     const turns = this.turnsByThread.get(threadId);
     if (!turns || turns.length === 0) {
       return [];
@@ -284,12 +299,13 @@ export class InMemoryThreadStore implements ThreadStore {
 
   async reserveAndCreateRun(params: {
     threadId: string;
+    tenantId?: string;
     userPrompt: string;
     createRun: () => Promise<RunRecord>;
   }): Promise<BindThreadRunResult & { run?: RunRecord }> {
     return this.withThreadLock(params.threadId, async () => {
       const thread = this.threads.get(params.threadId);
-      if (!thread) {
+      if (!thread || (params.tenantId !== undefined && thread.tenantId !== params.tenantId)) {
         return { kind: 'not_found' };
       }
 
@@ -402,10 +418,10 @@ export class InMemoryThreadStore implements ThreadStore {
     });
   }
 
-  async archiveThread(threadId: string): Promise<ArchiveThreadResult> {
+  async archiveThread(threadId: string, tenantId?: string): Promise<ArchiveThreadResult> {
     return this.withThreadLock(threadId, async () => {
       const thread = this.threads.get(threadId);
-      if (!thread) {
+      if (!thread || (tenantId !== undefined && thread.tenantId !== tenantId)) {
         return { kind: 'not_found' };
       }
 

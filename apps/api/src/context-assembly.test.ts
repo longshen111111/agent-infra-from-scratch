@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { DiagnosticReport, LanguageModel } from '@agent-infra/core';
+import { DEFAULT_TENANT_ID, type DiagnosticReport, type LanguageModel } from '@agent-infra/core';
 import {
   AsyncThreadCompactionRunner,
   DEFAULT_MAX_HISTORY_TURNS,
@@ -467,6 +467,7 @@ describe('context-assembly', () => {
         return {
           record: {
             memoryId: 'mem_fin_1',
+            tenantId: input.tenantId ?? DEFAULT_TENANT_ID,
             resourceId: input.resourceId,
             threadId: input.threadId,
             sourceRunId: input.sourceRunId,

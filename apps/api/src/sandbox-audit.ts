@@ -1,14 +1,16 @@
 import crypto from 'node:crypto';
-import type {
-  ResolvedToolSandboxPolicy,
-  SandboxExecutionAuditInput,
-  SandboxExecutionStatus,
-  ToolErrorCode,
+import {
+  DEFAULT_TENANT_ID,
+  type ResolvedToolSandboxPolicy,
+  type SandboxExecutionAuditInput,
+  type SandboxExecutionStatus,
+  type ToolErrorCode,
 } from '@agent-infra/core';
 import type { RunFence } from './distributed/fencing.js';
 
 export interface SandboxExecutionRecord {
   executionId: string;
+  tenantId: string;
   runId: string;
   step: number;
   toolCallId: string;
@@ -29,10 +31,10 @@ export interface SandboxExecutionRecord {
 
 export interface SandboxAuditStore {
   recordSandboxExecution(
-    input: SandboxExecutionAuditInput,
+    input: SandboxExecutionAuditInput & { tenantId?: string },
     fence?: RunFence,
   ): Promise<SandboxExecutionRecord>;
-  listSandboxExecutionsByRun(runId: string): Promise<SandboxExecutionRecord[]>;
+  listSandboxExecutionsByRun(runId: string, tenantId?: string): Promise<SandboxExecutionRecord[]>;
 }
 
 interface StoredEntry {
@@ -59,6 +61,7 @@ function sanitizePolicy(policy: ResolvedToolSandboxPolicy): ResolvedToolSandboxP
 function cloneRecord(record: SandboxExecutionRecord): SandboxExecutionRecord {
   const cloned: SandboxExecutionRecord = {
     executionId: record.executionId,
+    tenantId: record.tenantId,
     runId: record.runId,
     step: record.step,
     toolCallId: record.toolCallId,
@@ -91,7 +94,7 @@ export class InMemorySandboxAuditStore implements SandboxAuditStore {
   private nextSeqId = 1;
 
   async recordSandboxExecution(
-    input: SandboxExecutionAuditInput,
+    input: SandboxExecutionAuditInput & { tenantId?: string },
     _fence?: RunFence,
   ): Promise<SandboxExecutionRecord> {
     const { telemetry } = input;
@@ -101,6 +104,7 @@ export class InMemorySandboxAuditStore implements SandboxAuditStore {
 
     const record: SandboxExecutionRecord = {
       executionId,
+      tenantId: input.tenantId ?? DEFAULT_TENANT_ID,
       runId: input.runId,
       step: input.step,
       toolCallId: input.toolCallId,
@@ -137,13 +141,19 @@ export class InMemorySandboxAuditStore implements SandboxAuditStore {
     return cloneRecord(record);
   }
 
-  async listSandboxExecutionsByRun(runId: string): Promise<SandboxExecutionRecord[]> {
+  async listSandboxExecutionsByRun(
+    runId: string,
+    tenantId?: string,
+  ): Promise<SandboxExecutionRecord[]> {
     const entries = this.entriesByRun.get(runId);
     if (!entries || entries.length === 0) {
       return [];
     }
 
-    return [...entries]
+    const filtered =
+      tenantId !== undefined ? entries.filter(entry => entry.record.tenantId === tenantId) : entries;
+
+    return [...filtered]
       .sort((a, b) => {
         if (a.startedAtMs !== b.startedAtMs) {
           return a.startedAtMs - b.startedAtMs;

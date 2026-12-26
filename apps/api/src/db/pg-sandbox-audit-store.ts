@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import type {
-  ResolvedToolSandboxPolicy,
-  SandboxExecutionAuditInput,
-  SandboxExecutionStatus,
-  ToolErrorCode,
+import {
+  DEFAULT_TENANT_ID,
+  type ResolvedToolSandboxPolicy,
+  type SandboxExecutionAuditInput,
+  type SandboxExecutionStatus,
+  type ToolErrorCode,
 } from '@agent-infra/core';
 import type { RunFence } from '../distributed/fencing.js';
 import type { SandboxAuditStore, SandboxExecutionRecord } from '../sandbox-audit.js';
@@ -17,6 +18,7 @@ export interface PgSandboxAuditStoreOptions {
 
 interface SandboxExecutionRow {
   execution_id: string;
+  tenant_id: string;
   run_id: string;
   step: number;
   tool_call_id: string;
@@ -53,6 +55,7 @@ function sanitizePolicy(policy: ResolvedToolSandboxPolicy): ResolvedToolSandboxP
 function rowToSandboxExecution(row: SandboxExecutionRow): SandboxExecutionRecord {
   const record: SandboxExecutionRecord = {
     executionId: row.execution_id,
+    tenantId: row.tenant_id,
     runId: row.run_id,
     step: row.step,
     toolCallId: row.tool_call_id,
@@ -98,11 +101,12 @@ export class PgSandboxAuditStore implements SandboxAuditStore {
   }
 
   async recordSandboxExecution(
-    input: SandboxExecutionAuditInput,
+    input: SandboxExecutionAuditInput & { tenantId?: string },
     fence?: RunFence,
   ): Promise<SandboxExecutionRecord> {
     const { telemetry } = input;
     const executionId = `sbx_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
     const policyJson = JSON.stringify(sanitizePolicy(telemetry.policy));
     const startedAt = toIso(telemetry.startedAt);
     const finishedAt = toIso(telemetry.finishedAt);
@@ -113,20 +117,21 @@ export class PgSandboxAuditStore implements SandboxAuditStore {
       const res = await queryable.query<SandboxExecutionRow>(
         `
         INSERT INTO sandbox_executions (
-          execution_id, run_id, step, tool_call_id, tool_name, backend,
+          execution_id, tenant_id, run_id, step, tool_call_id, tool_name, backend,
           status, duration_ms, exit_code, signal, killed_process_tree,
           output_bytes, policy_json, error_code, violation_detail,
           started_at, finished_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
         RETURNING
-          execution_id, run_id, step, tool_call_id, tool_name, backend,
+          execution_id, tenant_id, run_id, step, tool_call_id, tool_name, backend,
           status, duration_ms, exit_code, signal, killed_process_tree,
           output_bytes, policy_json, error_code, violation_detail,
           started_at, finished_at
         `,
         [
           executionId,
+          tenantId,
           input.runId,
           input.step,
           input.toolCallId,
@@ -158,20 +163,38 @@ export class PgSandboxAuditStore implements SandboxAuditStore {
     return runInsert(this.pool);
   }
 
-  async listSandboxExecutionsByRun(runId: string): Promise<SandboxExecutionRecord[]> {
-    const res = await this.pool.query<SandboxExecutionRow>(
-      `
-      SELECT
-        execution_id, run_id, step, tool_call_id, tool_name, backend,
-        status, duration_ms, exit_code, signal, killed_process_tree,
-        output_bytes, policy_json, error_code, violation_detail,
-        started_at, finished_at
-      FROM sandbox_executions
-      WHERE run_id = $1
-      ORDER BY started_at ASC, seq_id ASC
-      `,
-      [runId],
-    );
+  async listSandboxExecutionsByRun(
+    runId: string,
+    tenantId?: string,
+  ): Promise<SandboxExecutionRecord[]> {
+    const res =
+      tenantId !== undefined
+        ? await this.pool.query<SandboxExecutionRow>(
+            `
+            SELECT
+              execution_id, tenant_id, run_id, step, tool_call_id, tool_name, backend,
+              status, duration_ms, exit_code, signal, killed_process_tree,
+              output_bytes, policy_json, error_code, violation_detail,
+              started_at, finished_at
+            FROM sandbox_executions
+            WHERE run_id = $1 AND tenant_id = $2
+            ORDER BY started_at ASC, seq_id ASC
+            `,
+            [runId, tenantId],
+          )
+        : await this.pool.query<SandboxExecutionRow>(
+            `
+            SELECT
+              execution_id, tenant_id, run_id, step, tool_call_id, tool_name, backend,
+              status, duration_ms, exit_code, signal, killed_process_tree,
+              output_bytes, policy_json, error_code, violation_detail,
+              started_at, finished_at
+            FROM sandbox_executions
+            WHERE run_id = $1
+            ORDER BY started_at ASC, seq_id ASC
+            `,
+            [runId],
+          );
     return res.rows.map(rowToSandboxExecution);
   }
 }
