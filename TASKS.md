@@ -67,17 +67,17 @@
   - 预计改动文件：`apps/api/src/db/pg-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/db/pg-approval-store.test.ts` 连续运行 5 遍与 `node scripts/verify.mjs` 退出码均为 0；当并发竞态循环中 `decideApproval` 胜出将 `run_t5_race_i` 重新入队（`queued`）时，在进入下轮前显式将该遗留 `queued` Run 认领或取消清理（不删断言、不加 sleep、不放宽检查），并补充能稳定复现「上一轮 `decideApproval` 胜出后下一轮 `claimNextRun` 准确认领新 Run」的确定性用例。
 
-- [>] **T4** 拆分 `PgScheduler` 公平调度器、升级 `RunStore` / `PgRunStore` / `PgApprovalStore` 租户隔离与原子准入配额（AC-2 拆分 + AC-3 准入与 PG 公平调度）（`dev-2`）
+- [x] **T4** 拆分 `PgScheduler` 公平调度器、升级 `RunStore` / `PgRunStore` / `PgApprovalStore` 租户隔离与原子准入配额（AC-2 拆分 + AC-3 准入与 PG 公平调度）（`dev-2`，`9f0ebff`）
   - 依赖：T2, T3a, CI-1（可与 T3b、T3c 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/approvals.ts`, `apps/api/src/db/pg-scheduler.ts`, `apps/api/src/db/pg-run-store.ts`, `apps/api/src/db/pg-approval-store.ts`, `apps/api/src/fair-scheduling.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/fair-scheduling.pg.test.ts apps/api/src/durable-execution.pg.test.ts apps/api/src/distributed-scheduling.pg.test.ts apps/api/src/db/pg-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`apps/api/src/db/pg-run-store.ts` 抽离调度/租约/收割后行数 `<= 750` 且 `pg-scheduler.ts <= 1000`、`run-store.ts <= 1000`；在内存与真实 PG 16 上验证 `RunRecord` 持久 `tenantId`/`priority`/`principal`、跨租户 `getRun`/`getApproval`/`listApprovalsByRun`/`decideApproval` 隔离返回未找到、单事务租户锁原子准入（`suspended` / 超 `maxPriority` / `maxQueuedRuns` / `maxRunsPerMinute` / `dailyTokenQuota` 并发 0 穿透）、PG 公平调度 4 不变量（同租户优先级、多 Worker 并发抢单 `activeInFlight <= maxConcurrentRuns` 0 超卖且租约过期不自锁、加权公平份额、等待老化防饿死），以及终态/挂起/回收/释放租约时同事务 `pg_notify('run_available')` 唤醒。
 
-- [ ] **T5** 单机 `RunManager` 接入公平调度队列、FGA 与租户隔离，并升级 `DistributedRunManager`（AC-3 单机部分）
+- [>] **T5** 单机 `RunManager` 接入公平调度队列、FGA 与租户隔离，并升级 `DistributedRunManager`（AC-3 单机部分）（`dev-1`）
   - 依赖：T3b, T4
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/fair-scheduling-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/fair-scheduling-single.test.ts apps/api/src/thread-memory-single.test.ts apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `RunManager` 在未配 `maxConcurrency` 与 `tenantStore` 时完全保持旧行为，配置后严格按 `effectiveScore` + 单租户 `maxConcurrentRuns` + 全局 `maxConcurrency` 公平调度（验证优先级、并发硬上限、加权公平份额与老化防饿死），并贯通 `principal`、`toolPolicyEngine`、`authzAuditStore`、`tenantId`（含 `cancelRun`/`decideApproval` 租户隔离）；`DistributedRunManager` 贯通 `tenantId`/`priority`/`principal`/`enforceTenantQuota` 与 `cancelRun`/`decideApproval` 租户隔离；`apps/api/src/run-manager.ts` 行数 `<= 1000`。
 
-- [ ] **T6** 分布式 `WorkerExecutor` / `WorkerRuntime` 接入 FGA 策略引擎、受围栏鉴权审计与多租户上下文透传（AC-5 Worker 部分）
+- [>] **T6** 分布式 `WorkerExecutor` / `WorkerRuntime` 接入 FGA 策略引擎、受围栏鉴权审计与多租户上下文透传（AC-5 Worker 部分）（`dev-3`）
   - 依赖：T3b, T4（与 T5 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/worker-authz-fencing.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/worker-authz-fencing.pg.test.ts apps/api/src/thread-memory-distributed.pg.test.ts apps/api/src/sandbox-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 将 `run.principal`、`toolPolicyEngine`、受 `fence` 保护的 `onAuthzAudit`（遇 `LeaseLostError` 立即触发 `triggerLeaseLost` 且零脏写 `authz_audit_logs`）以及 `run.tenantId`（透传至 `sandboxAuditStore` 与 `contextAssembly`）接入 `runAgentLoop`；真实 PG 16 验证 FGA 拦截硬中断 `authorization_denied`、HITL 批准恢复重检 FGA，以及单槽位 Worker 遭崩溃/租约过期后不自锁租户并发配额、新 Worker 沿用 `runs.principal_json` 接管完成。
