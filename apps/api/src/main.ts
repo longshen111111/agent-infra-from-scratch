@@ -88,7 +88,7 @@ export function validateRuntimeModeConfig(env: NodeJS.ProcessEnv = process.env):
   }
 
   const agingIntervalMs = parseOptionalPositiveInt(env.FAIR_SCHEDULING_AGING_INTERVAL_MS);
-  const maxAgingBoost = parseOptionalNonNegativeInt(env.FAIR_SCHEDULING_MAX_AGING_BOOST);
+  const maxAgingBoost = parseOptionalPositiveInt(env.FAIR_SCHEDULING_MAX_AGING_BOOST);
   const fairSharePenalty = parseOptionalNonNegativeInt(env.FAIR_SCHEDULING_PENALTY);
   const fairSchedulingPolicy: Partial<FairSchedulingPolicy> = {
     ...(agingIntervalMs !== undefined ? { agingIntervalMs } : {}),
@@ -436,7 +436,7 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       } else {
         tenantStore = new InMemoryTenantStore();
         authzAuditStore = new InMemoryAuthzAuditStore();
-        store = new InMemoryRunStore(enforceTenantQuota ? { tenantStore } : undefined);
+        store = new InMemoryRunStore({ tenantStore });
         sandboxAuditStore = new InMemorySandboxAuditStore();
         threadStore = new InMemoryThreadStore({ runStore: store });
         memoryStore = new InMemoryMemoryStore({ embeddingProvider });

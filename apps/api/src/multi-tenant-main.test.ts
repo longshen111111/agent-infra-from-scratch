@@ -184,7 +184,7 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
         AUTH_MODE: 'required',
         AUTH_JWT_SECRET: JWT_SECRET,
         FAIR_SCHEDULING_AGING_INTERVAL_MS: '500',
-        FAIR_SCHEDULING_MAX_AGING_BOOST: '0',
+        FAIR_SCHEDULING_MAX_AGING_BOOST: '25',
         FAIR_SCHEDULING_PENALTY: '12',
         SINGLE_MAX_CONCURRENCY: '3',
       });
@@ -192,7 +192,7 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
       expect(cfg.authJwtSecret).toBe(JWT_SECRET);
       expect(cfg.fairSchedulingPolicy).toEqual({
         agingIntervalMs: 500,
-        maxAgingBoost: 0,
+        maxAgingBoost: 25,
         fairSharePenalty: 12,
       });
       expect(cfg.singleMaxConcurrency).toBe(3);
@@ -200,12 +200,18 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
       const invalid = validateRuntimeModeConfig({
         MODE: 'single',
         FAIR_SCHEDULING_AGING_INTERVAL_MS: '0',
-        FAIR_SCHEDULING_MAX_AGING_BOOST: '-1',
+        FAIR_SCHEDULING_MAX_AGING_BOOST: '0',
         FAIR_SCHEDULING_PENALTY: '10abc',
         SINGLE_MAX_CONCURRENCY: 'invalid',
       });
       expect(invalid.fairSchedulingPolicy).toBeUndefined();
       expect(invalid.singleMaxConcurrency).toBeUndefined();
+
+      const negativeBoost = validateRuntimeModeConfig({
+        MODE: 'single',
+        FAIR_SCHEDULING_MAX_AGING_BOOST: '-1',
+      });
+      expect(negativeBoost.fairSchedulingPolicy).toBeUndefined();
     });
   });
 
@@ -218,6 +224,7 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
       HOST: '127.0.0.1',
       DATABASE_URL: '',
       DEMO_STEP_DELAY_MS: '5',
+      FAIR_SCHEDULING_MAX_AGING_BOOST: '0',
     });
     activeRuntimes.push(runtime);
 
@@ -235,6 +242,20 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
     const { runId } = (await createRes.json()) as { runId: string };
     const completed = await waitForRunTerminal(runtime.address!, runId, {});
     expect(completed.status).toBe('completed');
+
+    const suspendRes = await fetch(`${runtime.address}/tenants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenantId: 'default', status: 'suspended' }),
+    });
+    expect(suspendRes.status).toBe(201);
+
+    const blockedRes = await fetch(`${runtime.address}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Should be rejected when default tenant is suspended' }),
+    });
+    expect(blockedRes.status).toBe(403);
   });
 
   it('MODE=single (InMemory, AUTH_MODE=required) enforces AuthN, FGA allow/deny, and authz audit query', async () => {
