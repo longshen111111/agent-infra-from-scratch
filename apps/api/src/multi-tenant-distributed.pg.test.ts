@@ -456,6 +456,57 @@ describe('Module 8 AC-5: Dual-API + Multi-Worker Distributed Multi-Tenancy & Fai
     expect(revokedCheck.status).toBe(401);
     expect(await revokedCheck.json()).toEqual({ error: INVALID_CREDENTIALS_MESSAGE });
 
+    // Hot-update tenant_b quota/status on API-1 -> API-2 enforces immediately with zero delay
+    const putSuspend = await fetch(`${api1}/tenants/tenant_b/quota`, {
+      method: 'PUT',
+      headers: platformHeaders(),
+      body: JSON.stringify({ status: 'suspended' }),
+    });
+    expect(putSuspend.status).toBe(200);
+    const suspendedSubmit = await postJson<{ error: string }>(
+      `${api2}/runs`,
+      apiKeyHeaders(keyB.rawKey),
+      { userPrompt: 'Blocked while suspended' },
+    );
+    expect(suspendedSubmit.status).toBe(403);
+    expect(suspendedSubmit.body).toEqual({
+      error: 'Tenant "tenant_b" is suspended and cannot accept new runs',
+    });
+
+    const putQuota = await fetch(`${api1}/tenants/tenant_b/quota`, {
+      method: 'PUT',
+      headers: platformHeaders(),
+      body: JSON.stringify({ status: 'active', maxPriority: 3, maxQueuedRuns: 2 }),
+    });
+    expect(putQuota.status).toBe(200);
+    const overPrioSubmit = await postJson<{ error: string }>(
+      `${api2}/runs`,
+      apiKeyHeaders(keyB.rawKey),
+      { userPrompt: 'Priority too high', priority: 4 },
+    );
+    expect(overPrioSubmit.status).toBe(403);
+    expect(overPrioSubmit.body).toEqual({
+      error: 'Requested priority 4 exceeds tenant "tenant_b" maxPriority (3)',
+    });
+    const okPrioSubmit = await postJson<{ runId: string }>(
+      `${api2}/runs`,
+      apiKeyHeaders(keyB.rawKey),
+      { userPrompt: 'Allowed at new maxPriority', priority: 3 },
+    );
+    expect(okPrioSubmit.status).toBe(202);
+    const overQueueSubmit = await postJson<{ error: string }>(
+      `${api2}/runs`,
+      apiKeyHeaders(keyB.rawKey),
+      { userPrompt: 'Exceeds updated maxQueuedRuns', priority: 1 },
+    );
+    expect(overQueueSubmit.status).toBe(429);
+    expect(overQueueSubmit.body).toEqual({
+      error: 'Tenant "tenant_b" exceeded max_queued_runs quota (2/2)',
+      quotaType: 'max_queued_runs',
+      limit: 2,
+      current: 2,
+    });
+
     // Hot-add FGA deny policy on API-1 -> Worker immediately denies new Tenant A run
     let toolExecCount = 0;
     const workerBus = new PgListenEventBus({
