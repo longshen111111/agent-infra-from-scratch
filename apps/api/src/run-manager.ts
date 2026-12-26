@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
 import {
+  DEFAULT_TENANT_ID,
   runAgentLoop,
+  type AuthPrincipal,
   type BudgetConfig,
   type CompactionState,
   type ContextCompactor,
@@ -14,9 +16,12 @@ import {
   type RetryPolicy,
   type SandboxExecutionAuditInput,
   type StepCommitData,
+  type ToolAuthorizationAuditInput,
   type ToolDefinition,
+  type ToolPolicyEngine,
   type ToolSandboxBackend,
 } from '@agent-infra/core';
+import type { AuthzAuditStore } from './authz-audit.js';
 import {
   AsyncThreadCompactionRunner,
   assembleRunContext,
@@ -27,12 +32,21 @@ import {
   type ThreadSummaryMode,
 } from './context-assembly.js';
 import type { CreateRunOptions, RunController } from './distributed/distributed-run-manager.js';
+import {
+  DEFAULT_TENANT_QUOTA,
+  resolveFairSchedulingPolicy,
+  selectNextFairCandidate,
+  type FairScheduleCandidate,
+  type FairScheduleTenantState,
+  type FairSchedulingPolicy,
+} from './fair-scheduling.js';
 import { mapLoopEvent } from './loop-events.js';
 import type { DecideApprovalParams, DecideApprovalResult } from './approvals.js';
 import type { MemoryStore } from './memory-store.js';
 import { isTerminalStatus } from './state-machine.js';
 import type { RunRecord, RunStore } from './run-store.js';
 import type { SandboxAuditStore } from './sandbox-audit.js';
+import type { TenantStore } from './tenant-store.js';
 import type { ThreadStore } from './thread-store.js';
 
 export interface CreateRunInput {
@@ -40,6 +54,9 @@ export interface CreateRunInput {
   systemPrompt?: string;
   budget?: Partial<BudgetConfig>;
   approvalTimeoutMs?: number;
+  tenantId?: string;
+  priority?: number;
+  principal?: AuthPrincipal;
 }
 
 export interface CancelRunResult {
@@ -57,6 +74,9 @@ export interface RunExecutionFactoryParams {
   onCheckpoint: (data: StepCommitData) => Promise<void>;
   sandboxBackend?: ToolSandboxBackend;
   onSandboxExecution?: (input: SandboxExecutionAuditInput) => Promise<void>;
+  principal?: AuthPrincipal;
+  toolPolicyEngine?: ToolPolicyEngine;
+  onAuthzAudit?: (audit: ToolAuthorizationAuditInput) => Promise<void> | void;
   threadId?: string;
   priorMessages?: readonly Message[];
   threadSummary?: string;
@@ -92,6 +112,17 @@ export interface RunManagerOptions {
   memoryTopK?: number;
   memoryMinScore?: number;
   onThreadCompactionError?: (err: Error, threadId: string) => void;
+  maxConcurrency?: number;
+  tenantStore?: TenantStore;
+  fairSchedulingPolicy?: Partial<FairSchedulingPolicy>;
+  toolPolicyEngine?: ToolPolicyEngine;
+  authzAuditStore?: AuthzAuditStore;
+  enforceTenantQuota?: boolean;
+}
+
+interface PendingQueueEntry extends FairScheduleCandidate {
+  input: CreateRunInput;
+  isResume: boolean;
 }
 
 const DEFAULT_BUDGET: BudgetConfig = {
@@ -127,11 +158,25 @@ export class RunManager implements RunController {
   private readonly memoryMinScore?: number;
   private readonly llmRetryPolicy?: Partial<RetryPolicy>;
   private readonly threadCompactionRunner?: AsyncThreadCompactionRunner;
+  private readonly maxConcurrency?: number;
+  private readonly tenantStore?: TenantStore;
+  private readonly fairSchedulingPolicy: FairSchedulingPolicy;
+  private readonly toolPolicyEngine?: ToolPolicyEngine;
+  private readonly authzAuditStore?: AuthzAuditStore;
+  private readonly enforceTenantQuota: boolean;
+  private readonly useFairQueue: boolean;
   private readonly activeControllers = new Map<string, AbortController>();
   private readonly inFlightExecutions = new Map<string, Promise<void>>();
-  private readonly deferredRuns = new Map<string, CreateRunInput>();
+  private readonly activeCountByTenant = new Map<string, number>();
+  private readonly pendingQueue = new Map<string, PendingQueueEntry>();
+  private readonly deferredRuns = new Map<string, PendingQueueEntry>();
+  private drainInFlight = false;
+  private drainRequested = false;
 
   constructor(options: RunManagerOptions) {
+    if (options.maxConcurrency !== undefined && (!Number.isInteger(options.maxConcurrency) || options.maxConcurrency < 1)) {
+      throw new RangeError(`maxConcurrency must be a positive integer, got ${options.maxConcurrency}`);
+    }
     this.store = options.store;
     this.defaultApprovalTimeoutMs = options.defaultApprovalTimeoutMs;
     this.sandboxBackend = options.sandboxBackend;
@@ -146,6 +191,13 @@ export class RunManager implements RunController {
     this.memoryTopK = options.memoryTopK;
     this.memoryMinScore = options.memoryMinScore;
     this.llmRetryPolicy = options.llmRetryPolicy;
+    this.maxConcurrency = options.maxConcurrency;
+    this.tenantStore = options.tenantStore;
+    this.fairSchedulingPolicy = resolveFairSchedulingPolicy(options.fairSchedulingPolicy);
+    this.toolPolicyEngine = options.toolPolicyEngine;
+    this.authzAuditStore = options.authzAuditStore;
+    this.enforceTenantQuota = Boolean(options.enforceTenantQuota || options.tenantStore);
+    this.useFairQueue = options.maxConcurrency !== undefined || options.tenantStore !== undefined;
     const defaultBudget = options.defaultBudget ?? DEFAULT_BUDGET;
     const llmRetryPolicy = options.llmRetryPolicy;
 
@@ -177,6 +229,9 @@ export class RunManager implements RunController {
         onCheckpoint,
         sandboxBackend,
         onSandboxExecution,
+        principal,
+        toolPolicyEngine,
+        onAuthzAudit,
         threadId,
         priorMessages,
         threadSummary,
@@ -208,6 +263,9 @@ export class RunManager implements RunController {
           onCheckpoint,
           sandboxBackend,
           onSandboxExecution,
+          principal,
+          toolPolicyEngine,
+          onAuthzAudit,
           threadId,
           priorMessages,
           threadSummary,
@@ -222,8 +280,8 @@ export class RunManager implements RunController {
     }
   }
 
-  async getRun(runId: string): Promise<RunRecord | undefined> {
-    return this.store.getRun(runId);
+  async getRun(runId: string, tenantId?: string): Promise<RunRecord | undefined> {
+    return this.store.getRun(runId, tenantId);
   }
 
   getActiveControllerCount(): number {
@@ -250,14 +308,13 @@ export class RunManager implements RunController {
     const runId = `run_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = new Date().toISOString();
     const approvalTimeoutMs = input.approvalTimeoutMs ?? this.defaultApprovalTimeoutMs;
-    const normalizedInput: CreateRunInput = {
-      ...input,
-      ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
-    };
-
-    const { run } = await this.store.createRunWithEvent(
-      {
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
+    const { run } = await this.store.createRunWithEvent({
+      record: {
         runId,
+        tenantId,
+        ...(input.priority !== undefined ? { priority: input.priority } : {}),
+        ...(input.principal ? { principal: input.principal } : {}),
         status: 'queued',
         userPrompt: input.userPrompt,
         systemPrompt: input.systemPrompt,
@@ -266,49 +323,34 @@ export class RunManager implements RunController {
         createdAt: now,
         updatedAt: now,
       },
-      'run.queued',
-      { status: 'queued' },
-    );
-
+      eventType: 'run.queued',
+      eventPayload: { status: 'queued' },
+      ...(this.enforceTenantQuota ? { enforceTenantQuota: true } : {}),
+    });
+    const entry = this.toQueueEntry(run, false, {
+      ...input,
+      tenantId,
+      ...(approvalTimeoutMs !== undefined ? { approvalTimeoutMs } : {}),
+    });
     if (options?.deferStart) {
-      this.deferredRuns.set(runId, normalizedInput);
+      this.deferredRuns.set(runId, entry);
       return run;
     }
-
-    setImmediate(() => {
-      void this.launchRun(runId, normalizedInput, false);
-    });
-
+    this.enqueueOrLaunch(entry);
     return run;
   }
 
   startDeferredRun(runId: string): void {
-    const input = this.deferredRuns.get(runId);
-    if (!input) {
-      return;
-    }
+    const entry = this.deferredRuns.get(runId);
+    if (!entry) return;
     this.deferredRuns.delete(runId);
-    setImmediate(() => {
-      void this.launchRun(runId, input, false);
-    });
+    this.enqueueOrLaunch(entry);
   }
 
   async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
     const result = await this.store.decideApproval(params);
     if (result.kind === 'applied') {
-      const { run } = result;
-      setImmediate(() => {
-        void this.launchRun(
-          run.runId,
-          {
-            userPrompt: run.userPrompt,
-            systemPrompt: run.systemPrompt,
-            budget: run.budget,
-            approvalTimeoutMs: run.approvalTimeoutMs,
-          },
-          false,
-        );
-      });
+      this.enqueueOrLaunch(this.toQueueEntry(result.run, false));
     }
     return result;
   }
@@ -358,17 +400,18 @@ export class RunManager implements RunController {
         continue;
       }
 
-      const input: CreateRunInput = {
-        userPrompt: run.userPrompt,
-        systemPrompt: run.systemPrompt,
-        budget: run.budget,
-        approvalTimeoutMs: run.approvalTimeoutMs,
-      };
-      const isResume = run.status === 'running';
+      const entry = this.toQueueEntry(run, run.status === 'running');
       recoveredIds.push(run.runId);
-      void this.launchRun(run.runId, input, isResume);
+      if (this.useFairQueue) {
+        this.pendingQueue.set(entry.runId, entry);
+      } else {
+        void this.launchRun(entry.runId, entry.input, entry.isResume);
+      }
     }
 
+    if (this.useFairQueue && this.pendingQueue.size > 0) {
+      this.scheduleDrain();
+    }
     return recoveredIds;
   }
 
@@ -378,18 +421,13 @@ export class RunManager implements RunController {
     if (!run || isTerminalStatus(run.status)) {
       return run;
     }
-    const input: CreateRunInput = {
-      userPrompt: run.userPrompt,
-      systemPrompt: run.systemPrompt,
-      budget: run.budget,
-      approvalTimeoutMs: run.approvalTimeoutMs,
-    };
-    await this.launchRun(runId, input, run.status === 'running');
+    const entry = this.toQueueEntry(run, run.status === 'running');
+    await this.launchRun(runId, entry.input, entry.isResume);
     return this.store.getRun(runId);
   }
 
-  async cancelRun(runId: string): Promise<CancelRunResult | null> {
-    const current = await this.store.getRun(runId);
+  async cancelRun(runId: string, tenantId?: string): Promise<CancelRunResult | null> {
+    const current = await this.store.getRun(runId, tenantId);
     if (!current) {
       return null;
     }
@@ -399,75 +437,32 @@ export class RunManager implements RunController {
       return { run: current, changed: false, alreadyTerminal: true };
     }
 
-    // queued 阶段取消：单事务原子迁入 cancelled 终态
-    if (current.status === 'queued') {
+    // queued / waiting_approval 阶段取消：无占用槽位，直接原子迁入 cancelled 终态
+    if (current.status === 'queued' || current.status === 'waiting_approval') {
+      const reason =
+        current.status === 'queued' ? 'Cancelled while queued' : 'Cancelled while waiting for approval';
       const res = await this.store.transitionRunWithEvent({
         runId,
-        expectedStatuses: ['queued'],
+        expectedStatuses: [current.status],
         to: 'cancelled',
-        patch: {
-          stopReason: 'aborted',
-          finishedAt: new Date().toISOString(),
-        },
+        patch: { stopReason: 'aborted', finishedAt: new Date().toISOString() },
         eventType: 'run.cancelled',
-        eventPayload: {
-          status: 'cancelled',
-          reason: 'Cancelled while queued',
-        },
+        eventPayload: { status: 'cancelled', reason },
       });
       if (!res) return null;
       if (res.applied) {
         this.deferredRuns.delete(runId);
+        this.pendingQueue.delete(runId);
         if (this.threadStore) {
           await this.threadStore.completeTurn({
             runId,
             status: 'cancelled',
-            assistantSummary: buildTurnAssistantSummary({
-              status: 'cancelled',
-              stopReason: 'aborted',
-              errorMessage: 'Cancelled while queued',
-            }),
+            assistantSummary: buildTurnAssistantSummary({ status: 'cancelled', stopReason: 'aborted', errorMessage: reason }),
           });
         }
         return { run: res.run, changed: true, alreadyTerminal: false };
       }
-      // 并发窗口：期间状态已变，按最新状态重新决策
-      return this.cancelRun(runId);
-    }
-
-    // waiting_approval 阶段取消：无占用槽位，直接原子迁入 cancelled（事务内同步取消 pending 审批单）
-    if (current.status === 'waiting_approval') {
-      const res = await this.store.transitionRunWithEvent({
-        runId,
-        expectedStatuses: ['waiting_approval'],
-        to: 'cancelled',
-        patch: {
-          stopReason: 'aborted',
-          finishedAt: new Date().toISOString(),
-        },
-        eventType: 'run.cancelled',
-        eventPayload: {
-          status: 'cancelled',
-          reason: 'Cancelled while waiting for approval',
-        },
-      });
-      if (!res) return null;
-      if (res.applied) {
-        this.deferredRuns.delete(runId);
-        if (this.threadStore) {
-          await this.threadStore.completeTurn({
-            runId,
-            status: 'cancelled',
-            assistantSummary: buildTurnAssistantSummary({
-              status: 'cancelled',
-              stopReason: 'aborted',
-              errorMessage: 'Cancelled while waiting for approval',
-            }),
-          });
-        }
-        return { run: res.run, changed: true, alreadyTerminal: false };
-      }
-      return this.cancelRun(runId);
+      return this.cancelRun(runId, tenantId);
     }
 
     // cancelling 阶段重复取消：幂等返回
@@ -496,14 +491,114 @@ export class RunManager implements RunController {
     return { run: res.run, changed: true, alreadyTerminal: false };
   }
 
+  private toQueueEntry(run: RunRecord, isResume: boolean, base?: CreateRunInput): PendingQueueEntry {
+    const tenantId = run.tenantId ?? base?.tenantId ?? DEFAULT_TENANT_ID;
+    const principal = run.principal ?? base?.principal;
+    const priority = run.priority ?? base?.priority ?? DEFAULT_TENANT_QUOTA.defaultPriority;
+    return {
+      runId: run.runId,
+      tenantId,
+      priority,
+      createdAtMs: Date.parse(run.createdAt),
+      ...(run.nextAttemptAt ? { nextAttemptAtMs: Date.parse(run.nextAttemptAt) } : {}),
+      isResume,
+      input: {
+        userPrompt: run.userPrompt,
+        systemPrompt: run.systemPrompt,
+        budget: run.budget,
+        approvalTimeoutMs: run.approvalTimeoutMs,
+        tenantId,
+        priority,
+        ...(principal ? { principal } : {}),
+      },
+    };
+  }
+
+  private enqueueOrLaunch(entry: PendingQueueEntry): void {
+    if (!this.useFairQueue) {
+      setImmediate(() => {
+        void this.launchRun(entry.runId, entry.input, entry.isResume);
+      });
+      return;
+    }
+    if (this.inFlightExecutions.has(entry.runId)) return;
+    this.pendingQueue.set(entry.runId, entry);
+    this.scheduleDrain();
+  }
+
+  private scheduleDrain(): void {
+    this.drainRequested = true;
+    if (this.drainInFlight) return;
+    setImmediate(() => {
+      void this.drainFairQueue();
+    });
+  }
+
+  private async drainFairQueue(): Promise<void> {
+    if (this.drainInFlight) {
+      this.drainRequested = true;
+      return;
+    }
+    this.drainInFlight = true;
+    try {
+      while (this.drainRequested) {
+        this.drainRequested = false;
+        while (this.pendingQueue.size > 0) {
+          if (this.maxConcurrency !== undefined && this.inFlightExecutions.size >= this.maxConcurrency) {
+            return;
+          }
+          const candidates = [...this.pendingQueue.values()];
+          const tenantStates = new Map<string, FairScheduleTenantState>();
+          for (const candidate of candidates) {
+            if (tenantStates.has(candidate.tenantId)) continue;
+            const tenant = this.tenantStore
+              ? await this.tenantStore.getEffectiveTenant(candidate.tenantId)
+              : undefined;
+            tenantStates.set(candidate.tenantId, {
+              status: this.tenantStore ? (tenant?.status ?? 'suspended') : 'active',
+              maxConcurrentRuns: tenant?.maxConcurrentRuns ?? DEFAULT_TENANT_QUOTA.maxConcurrentRuns,
+              schedulingWeight: tenant?.schedulingWeight ?? DEFAULT_TENANT_QUOTA.schedulingWeight,
+              activeInFlight: this.activeCountByTenant.get(candidate.tenantId) ?? 0,
+            });
+          }
+          const selected = selectNextFairCandidate({
+            candidates,
+            tenantStates,
+            nowMs: Date.now(),
+            policy: this.fairSchedulingPolicy,
+          });
+          if (!selected) break;
+          const entry = this.pendingQueue.get(selected.candidate.runId);
+          this.pendingQueue.delete(selected.candidate.runId);
+          if (!entry) continue;
+          void this.launchRun(entry.runId, entry.input, entry.isResume);
+        }
+      }
+    } finally {
+      this.drainInFlight = false;
+      if (this.drainRequested && this.pendingQueue.size > 0) this.scheduleDrain();
+    }
+  }
+
   private launchRun(runId: string, input: CreateRunInput, isResume: boolean): Promise<void> {
     const existing = this.inFlightExecutions.get(runId);
     if (existing) {
       return existing;
     }
 
+    const tenantId = input.tenantId ?? DEFAULT_TENANT_ID;
+    this.activeCountByTenant.set(tenantId, (this.activeCountByTenant.get(tenantId) ?? 0) + 1);
     const execution = this.executeRun(runId, input, isResume).finally(() => {
       this.inFlightExecutions.delete(runId);
+      const nextCount = (this.activeCountByTenant.get(tenantId) ?? 1) - 1;
+      if (nextCount <= 0) {
+        this.activeCountByTenant.delete(tenantId);
+      } else {
+        this.activeCountByTenant.set(tenantId, nextCount);
+      }
+      if (this.useFairQueue && this.pendingQueue.size > 0) {
+        this.scheduleDrain();
+      }
     });
     this.inFlightExecutions.set(runId, execution);
     return execution;
@@ -511,12 +606,14 @@ export class RunManager implements RunController {
 
   private async executeRun(runId: string, input: CreateRunInput, isResume: boolean): Promise<void> {
     let initialState: LoopInitialState | undefined;
+    let activeRun: RunRecord;
 
     if (isResume) {
       const snapshot = await this.store.getRun(runId);
       if (!snapshot || snapshot.status !== 'running') {
         return;
       }
+      activeRun = snapshot;
       initialState = await this.store.loadRecoveryState(runId);
       await this.store.appendEvent(runId, 'run.resumed', {
         status: 'running',
@@ -546,8 +643,11 @@ export class RunManager implements RunController {
       if (!started || !started.applied) {
         return;
       }
+      activeRun = started.run;
     }
 
+    const tenantId = activeRun.tenantId ?? input.tenantId ?? DEFAULT_TENANT_ID;
+    const principal = activeRun.principal ?? input.principal;
     const controller = new AbortController();
     this.activeControllers.set(runId, controller);
     let assembled: AssembledRunContext | undefined;
@@ -561,6 +661,7 @@ export class RunManager implements RunController {
     try {
       assembled = await assembleRunContext({
         runId,
+        tenantId,
         userPrompt: input.userPrompt,
         isRecovery: Boolean(initialState),
         threadStore: this.threadStore,
@@ -585,30 +686,33 @@ export class RunManager implements RunController {
         },
         ...(this.sandboxBackend ? { sandboxBackend: this.sandboxBackend } : {}),
         ...(this.sandboxAuditStore
+          ? { onSandboxExecution: async auditInput => { await this.sandboxAuditStore!.recordSandboxExecution({ ...auditInput, tenantId }); } }
+          : {}),
+        ...(principal ? { principal } : {}),
+        ...(this.toolPolicyEngine ? { toolPolicyEngine: this.toolPolicyEngine } : {}),
+        ...(this.authzAuditStore
           ? {
-              onSandboxExecution: async auditInput => {
-                await this.sandboxAuditStore!.recordSandboxExecution(auditInput);
+              onAuthzAudit: async audit => {
+                await this.authzAuditStore!.recordAuthzAudit({
+                  tenantId: audit.tenantId, runId: audit.runId, step: audit.step,
+                  toolCallId: audit.toolCallId, subjectId: audit.subjectId, roles: audit.roles,
+                  action: 'tool:execute', resource: audit.toolName, decision: audit.decision,
+                  ...(audit.matchedPolicyId !== undefined ? { matchedPolicyId: audit.matchedPolicyId } : {}),
+                  reason: audit.reason,
+                });
               },
             }
           : {}),
         ...(assembled.thread ? { threadId: assembled.thread.threadId } : {}),
         ...(assembled.priorMessages ? { priorMessages: assembled.priorMessages } : {}),
-        ...(assembled.threadSummary !== undefined
-          ? { threadSummary: assembled.threadSummary }
-          : {}),
+        ...(assembled.threadSummary !== undefined ? { threadSummary: assembled.threadSummary } : {}),
         ...(assembled.recalledMemories ? { recalledMemories: assembled.recalledMemories } : {}),
         ...(this.contextPolicy ? { contextPolicy: this.contextPolicy } : {}),
         ...(this.compactionModel ? { compactionModel: this.compactionModel } : {}),
         ...(this.contextCompactor ? { contextCompactor: this.contextCompactor } : {}),
-        ...(assembled.initialCompactionState
-          ? { initialCompactionState: assembled.initialCompactionState }
-          : {}),
+        ...(assembled.initialCompactionState ? { initialCompactionState: assembled.initialCompactionState } : {}),
         ...(this.threadStore
-          ? {
-              onCompaction: async state => {
-                await this.threadStore!.saveRunCompaction(runId, state);
-              },
-            }
+          ? { onCompaction: async state => { await this.threadStore!.saveRunCompaction(runId, state); } }
           : {}),
       });
 
@@ -640,6 +744,7 @@ export class RunManager implements RunController {
     }
 
     const finishedAt = new Date().toISOString();
+    const tenantId = current.tenantId ?? DEFAULT_TENANT_ID;
 
     if (
       wasAborted ||
@@ -648,6 +753,7 @@ export class RunManager implements RunController {
     ) {
       await finalizeRunThreadAndMemory({
         runId,
+        tenantId,
         userPrompt: current.userPrompt,
         status: 'cancelled',
         stopReason: 'aborted',
@@ -682,6 +788,7 @@ export class RunManager implements RunController {
     if (outcome.status === 'completed') {
       const finalized = await finalizeRunThreadAndMemory({
         runId,
+        tenantId,
         userPrompt: current.userPrompt,
         status: 'completed',
         report: outcome.report,
@@ -778,6 +885,7 @@ export class RunManager implements RunController {
     if (outcome.status === 'stopped') {
       await finalizeRunThreadAndMemory({
         runId,
+        tenantId,
         userPrompt: current.userPrompt,
         status: 'failed',
         stopReason: outcome.stopReason,
@@ -822,55 +930,21 @@ export class RunManager implements RunController {
     emitEvent?: ContextEventEmitter,
   ): Promise<void> {
     const current = await this.store.getRun(runId);
-    if (!current || isTerminalStatus(current.status)) {
-      return;
-    }
-
+    if (!current || isTerminalStatus(current.status)) return;
     const finishedAt = new Date().toISOString();
+    const tenantId = current.tenantId ?? DEFAULT_TENANT_ID;
     const message = err instanceof Error ? err.message : String(err);
-
-    if (wasAborted || current.status === 'cancelling') {
-      await finalizeRunThreadAndMemory({
-        runId,
-        userPrompt: current.userPrompt,
-        status: 'cancelled',
-        stopReason: 'aborted',
-        errorMessage: message,
-        assistantSummary: buildTurnAssistantSummary({
-          status: 'cancelled',
-          stopReason: 'aborted',
-          errorMessage: message,
-        }),
-        thread: assembled?.thread,
-        threadStore: this.threadStore,
-        emitEvent,
-      });
-      await this.store.transitionRunWithEvent({
-        runId,
-        expectedStatuses: ['running', 'cancelling'],
-        to: 'cancelled',
-        patch: {
-          stopReason: 'aborted',
-          errorMessage: message,
-          finishedAt,
-        },
-        eventType: 'run.cancelled',
-        eventPayload: {
-          status: 'cancelled',
-          stopReason: 'aborted',
-          reason: message,
-        },
-      });
-      return;
-    }
-
+    const isCancel = wasAborted || current.status === 'cancelling';
     await finalizeRunThreadAndMemory({
       runId,
+      tenantId,
       userPrompt: current.userPrompt,
-      status: 'failed',
+      status: isCancel ? 'cancelled' : 'failed',
+      ...(isCancel ? { stopReason: 'aborted' } : {}),
       errorMessage: message,
       assistantSummary: buildTurnAssistantSummary({
-        status: 'failed',
+        status: isCancel ? 'cancelled' : 'failed',
+        ...(isCancel ? { stopReason: 'aborted' } : {}),
         errorMessage: message,
       }),
       thread: assembled?.thread,
@@ -880,16 +954,12 @@ export class RunManager implements RunController {
     await this.store.transitionRunWithEvent({
       runId,
       expectedStatuses: ['running', 'cancelling'],
-      to: 'failed',
-      patch: {
-        errorMessage: message,
-        finishedAt,
-      },
-      eventType: 'run.failed',
-      eventPayload: {
-        status: 'failed',
-        errorMessage: message,
-      },
+      to: isCancel ? 'cancelled' : 'failed',
+      patch: { ...(isCancel ? { stopReason: 'aborted' } : {}), errorMessage: message, finishedAt },
+      eventType: isCancel ? 'run.cancelled' : 'run.failed',
+      eventPayload: isCancel
+        ? { status: 'cancelled', stopReason: 'aborted', reason: message }
+        : { status: 'failed', errorMessage: message },
     });
   }
 }
