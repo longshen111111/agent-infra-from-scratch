@@ -14,9 +14,11 @@ import type {
 } from '../approvals.js';
 import type { RunEvent, RunRecord } from '../run-store.js';
 import type { RunEventRow, RunRow } from './pg-run-store.js';
+import { notifyTenantQueueIfAvailable } from './pg-scheduler.js';
 
 interface ApprovalRow {
   approval_id: string;
+  tenant_id: string;
   run_id: string;
   step: number;
   tool_call_id: string;
@@ -59,6 +61,7 @@ function toIso(value: Date | string): string {
 function rowToApprovalRecord(row: ApprovalRow): ApprovalRecord {
   const record: ApprovalRecord = {
     approvalId: row.approval_id,
+    tenantId: row.tenant_id,
     runId: row.run_id,
     step: Number(row.step),
     toolCallId: row.tool_call_id,
@@ -186,14 +189,15 @@ export async function suspendRunForApproval(
       const insertedApproval = await client.query<ApprovalRow>(
         `
         INSERT INTO run_approvals (
-          approval_id, run_id, step, tool_call_id, tool_name,
+          approval_id, tenant_id, run_id, step, tool_call_id, tool_name,
           arguments_json, status, expires_at, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'pending', $7::timestamptz, clock_timestamp())
+        VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'pending', $8::timestamptz, clock_timestamp())
         RETURNING *
         `,
         [
           approvalId,
+          current.tenant_id,
           params.runId,
           params.step,
           params.toolCallId,
@@ -253,6 +257,7 @@ export async function suspendRunForApproval(
       );
 
       await client.query(`SELECT pg_notify('run_events', $1)`, [params.runId]);
+      await notifyTenantQueueIfAvailable(client, current.tenant_id);
 
       const approval = rowToApprovalRecord(insertedApproval.rows[0]!);
       const run = ctx.rowToRunRecord(updatedRun.rows[0]!);
@@ -279,10 +284,16 @@ export async function decideApproval(
   ctx: PgApprovalStoreContext,
   params: DecideApprovalParams,
 ): Promise<DecideApprovalResult> {
-  const lookup = await ctx.pool.query<{ run_id: string }>(
-    `SELECT run_id FROM run_approvals WHERE approval_id = $1`,
-    [params.approvalId],
-  );
+  const lookup =
+    params.tenantId !== undefined
+      ? await ctx.pool.query<{ run_id: string }>(
+          `SELECT run_id FROM run_approvals WHERE approval_id = $1 AND tenant_id = $2`,
+          [params.approvalId, params.tenantId],
+        )
+      : await ctx.pool.query<{ run_id: string }>(
+          `SELECT run_id FROM run_approvals WHERE approval_id = $1`,
+          [params.approvalId],
+        );
   const runId = lookup.rows[0]?.run_id;
   if (!runId) {
     return { kind: 'not_found' };
@@ -295,7 +306,7 @@ export async function decideApproval(
       [runId],
     );
     const runRow = lockedRun.rows[0];
-    if (!runRow) {
+    if (!runRow || (params.tenantId !== undefined && runRow.tenant_id !== params.tenantId)) {
       return { kind: 'not_found' as const };
     }
 
@@ -304,7 +315,7 @@ export async function decideApproval(
       [params.approvalId],
     );
     const approvalRow = lockedApproval.rows[0];
-    if (!approvalRow) {
+    if (!approvalRow || (params.tenantId !== undefined && approvalRow.tenant_id !== params.tenantId)) {
       return { kind: 'not_found' as const };
     }
 
@@ -427,11 +438,17 @@ export async function decideApproval(
 export async function getApproval(
   pool: Pool,
   approvalId: string,
+  tenantId?: string,
 ): Promise<ApprovalRecord | undefined> {
-  const res = await pool.query<ApprovalRow>(
-    `SELECT * FROM run_approvals WHERE approval_id = $1`,
-    [approvalId],
-  );
+  const res =
+    tenantId !== undefined
+      ? await pool.query<ApprovalRow>(
+          `SELECT * FROM run_approvals WHERE approval_id = $1 AND tenant_id = $2`,
+          [approvalId, tenantId],
+        )
+      : await pool.query<ApprovalRow>(`SELECT * FROM run_approvals WHERE approval_id = $1`, [
+          approvalId,
+        ]);
   const row = res.rows[0];
   return row ? rowToApprovalRecord(row) : undefined;
 }
@@ -439,11 +456,18 @@ export async function getApproval(
 export async function listApprovalsByRun(
   pool: Pool,
   runId: string,
+  tenantId?: string,
 ): Promise<ApprovalRecord[]> {
-  const res = await pool.query<ApprovalRow>(
-    `SELECT * FROM run_approvals WHERE run_id = $1 ORDER BY created_at ASC`,
-    [runId],
-  );
+  const res =
+    tenantId !== undefined
+      ? await pool.query<ApprovalRow>(
+          `SELECT * FROM run_approvals WHERE run_id = $1 AND tenant_id = $2 ORDER BY created_at ASC`,
+          [runId, tenantId],
+        )
+      : await pool.query<ApprovalRow>(
+          `SELECT * FROM run_approvals WHERE run_id = $1 ORDER BY created_at ASC`,
+          [runId],
+        );
   return res.rows.map(rowToApprovalRecord);
 }
 

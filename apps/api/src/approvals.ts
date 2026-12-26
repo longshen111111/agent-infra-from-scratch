@@ -7,6 +7,7 @@ export type ApprovalDecision = 'approved' | 'rejected';
 
 export interface ApprovalRecord {
   approvalId: string;
+  tenantId?: string;
   runId: string;
   step: number;
   toolCallId: string;
@@ -39,6 +40,7 @@ export interface SuspendRunForApprovalResult {
 
 export interface DecideApprovalParams {
   approvalId: string;
+  tenantId?: string;
   decision: ApprovalDecision;
   decidedBy?: string;
   comment?: string;
