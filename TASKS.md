@@ -77,12 +77,18 @@
   - 预计改动文件：`apps/api/src/run-manager.ts`, `apps/api/src/distributed/distributed-run-manager.ts`, `apps/api/src/fair-scheduling-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/fair-scheduling-single.test.ts apps/api/src/thread-memory-single.test.ts apps/api/src/hitl-single.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `RunManager` 在未配 `maxConcurrency` 与 `tenantStore` 时完全保持旧行为，配置后严格按 `effectiveScore` + 单租户 `maxConcurrentRuns` + 全局 `maxConcurrency` 公平调度（验证优先级、并发硬上限、加权公平份额与老化防饿死），并贯通 `principal`、`toolPolicyEngine`、`authzAuditStore`、`tenantId`（含 `cancelRun`/`decideApproval` 租户隔离）；`DistributedRunManager` 贯通 `tenantId`/`priority`/`principal`/`enforceTenantQuota` 与 `cancelRun`/`decideApproval` 租户隔离；`apps/api/src/run-manager.ts` 行数 `<= 1000`。
 
-- [>] **T6** 分布式 `WorkerExecutor` / `WorkerRuntime` 接入 FGA 策略引擎、受围栏鉴权审计与多租户上下文透传（AC-5 Worker 部分）（`dev-3`）
+- [x] **T6** 分布式 `WorkerExecutor` / `WorkerRuntime` 接入 FGA 策略引擎、受围栏鉴权审计与多租户上下文透传（AC-5 Worker 部分）（`dev-3`，`f074df6`）
   - 依赖：T3b, T4（与 T5 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/worker-authz-fencing.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/worker-authz-fencing.pg.test.ts apps/api/src/thread-memory-distributed.pg.test.ts apps/api/src/sandbox-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 将 `run.principal`、`toolPolicyEngine`、受 `fence` 保护的 `onAuthzAudit`（遇 `LeaseLostError` 立即触发 `triggerLeaseLost` 且零脏写 `authz_audit_logs`）以及 `run.tenantId`（透传至 `sandboxAuditStore` 与 `contextAssembly`）接入 `runAgentLoop`；真实 PG 16 验证 FGA 拦截硬中断 `authorization_denied`、HITL 批准恢复重检 FGA，以及单槽位 Worker 遭崩溃/租约过期后不自锁租户并发配额、新 Worker 沿用 `runs.principal_json` 接管完成。
 
+- [x] **T5-fix** 修复 `apps/api/src/fair-scheduling-single.test.ts` 中 `A1`/`A2` 同毫秒同优先级按随机 `runId` 打破平局导致的偶发抖动（`dev-2`，`879ffe2`）
+  - 依赖：T5
+  - 预计改动文件：`apps/api/src/fair-scheduling-single.test.ts`
+  - 完成标准：`for i in 1 2 3 4 5; do npx vitest run apps/api/src/fair-scheduling-single.test.ts || exit 1; done` 与 `node scripts/verify.mjs` 退出码均为 0；在不删断言、不加 sleep 的前提下消除 `A1`/`A2` 同毫秒同优先级随机 `runId` 竞态（明确区分两者优先级或断言允许 `A1`/`A2` 任一先占单槽位，同时严格断言 Tenant A 活跃并发永不超过 1 且 Tenant B 立即占第 2 槽位零阻塞），确保确定性 100% 通过。
+
 - [>] **T7** 实现统一 AuthN/RBAC 守卫、跨租户 HTTP/SSE 隔离与 10 条租户/密钥/策略/审计路由（AC-4）（`dev-1`）
+  - 登记：`apps/api/src/fair-scheduling-single.test.ts:114-120` 既有同毫秒同优随机 `runId` 抖动（已单独拆出 `T5-fix` 处理）。
   - 依赖：T3c, T5（可与 T6 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/tenant-auth-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/multi-tenant-http-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/multi-tenant-http-single.test.ts apps/api/src/run-api.test.ts apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；完整实现 `PRD.md` §3.4 10 条新路由与全部既有路由的 AuthN/RBAC/跨租户隔离（含 `CreateRunBodySchema.priority`、严禁 URL query 传凭证、`decidedBy` 防伪造、禁止非 `platform_admin` 签发 `platform_admin` 密钥、全部 401/403/404/409/429/501 错误严格匹配 §3.5 原文，以及 Thread 提交遇准入拒单零污染 Thread）；通过 AC-4 全量单机 HTTP/SSE 端到端测试（覆盖全部 12 类跨租户 404 路由、同 `resourceId` 记忆隔离与动态 FGA 策略 + SSE `tool.authorization` + `/authz-audits` 查询）。

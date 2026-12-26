@@ -1,4 +1,5 @@
 import {
+  DEFAULT_TENANT_ID,
   runAgentLoop,
   type BudgetConfig,
   type ContextCompactor,
@@ -8,8 +9,10 @@ import {
   type LoopOutcome,
   type RetryPolicy,
   type ToolDefinition,
+  type ToolPolicyEngine,
   type ToolSandboxBackend,
 } from '@agent-infra/core';
+import type { AuthzAuditStore } from '../authz-audit.js';
 import {
   assembleRunContext,
   buildTurnAssistantSummary,
@@ -51,6 +54,8 @@ export interface WorkerExecutionDeps {
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   sandboxBackend?: ToolSandboxBackend;
   sandboxAuditStore?: SandboxAuditStore;
+  toolPolicyEngine?: ToolPolicyEngine;
+  authzAuditStore?: AuthzAuditStore;
   threadStore?: ThreadStore;
   memoryStore?: MemoryStore;
   contextPolicy?: ContextPolicy;
@@ -148,6 +153,7 @@ export async function executeClaimedRun(
   active: ActiveRunState,
 ): Promise<void> {
   const { run, fence, isRecovery } = claimed;
+  const tenantId = run.tenantId ?? DEFAULT_TENANT_ID;
 
   try {
     deps.onRunClaimed?.(claimed);
@@ -181,6 +187,7 @@ export async function executeClaimedRun(
 
     const assembled = await assembleRunContext({
       runId: run.runId,
+      tenantId,
       userPrompt: run.userPrompt,
       isRecovery: Boolean(initialState),
       threadStore: deps.threadStore,
@@ -215,6 +222,40 @@ export async function executeClaimedRun(
       abortSignal: active.abortController.signal,
       initialState,
       llmRetryPolicy: deps.llmRetryPolicy,
+      ...(run.principal ? { principal: run.principal } : {}),
+      ...(deps.toolPolicyEngine ? { toolPolicyEngine: deps.toolPolicyEngine } : {}),
+      ...(deps.authzAuditStore
+        ? {
+            onAuthzAudit: async audit => {
+              ensureLeaseAlive(active);
+              try {
+                await deps.authzAuditStore!.recordAuthzAudit(
+                  {
+                    tenantId: audit.tenantId,
+                    runId: audit.runId,
+                    step: audit.step,
+                    toolCallId: audit.toolCallId,
+                    subjectId: audit.subjectId,
+                    roles: audit.roles,
+                    action: 'tool:execute',
+                    resource: audit.toolName,
+                    decision: audit.decision,
+                    ...(audit.matchedPolicyId !== undefined
+                      ? { matchedPolicyId: audit.matchedPolicyId }
+                      : {}),
+                    reason: audit.reason,
+                  },
+                  fence,
+                );
+              } catch (err) {
+                if (isLeaseLostError(err)) {
+                  triggerLeaseLost(active, err.message, deps.onLeaseLost, deps.reportError, err);
+                }
+                throw err;
+              }
+            },
+          }
+        : {}),
       ...(assembled.thread ? { threadId: assembled.thread.threadId } : {}),
       ...(assembled.priorMessages ? { priorMessages: assembled.priorMessages } : {}),
       ...(assembled.threadSummary !== undefined ? { threadSummary: assembled.threadSummary } : {}),
@@ -238,7 +279,14 @@ export async function executeClaimedRun(
         ? {
             onSandboxExecution: async input => {
               ensureLeaseAlive(active);
-              await deps.sandboxAuditStore!.recordSandboxExecution(input, fence);
+              try {
+                await deps.sandboxAuditStore!.recordSandboxExecution({ ...input, tenantId }, fence);
+              } catch (err) {
+                if (isLeaseLostError(err)) {
+                  triggerLeaseLost(active, err.message, deps.onLeaseLost, deps.reportError, err);
+                }
+                throw err;
+              }
             },
           }
         : {}),
@@ -275,6 +323,7 @@ async function finalizeNonCompletedThread(
   }
   await finalizeRunThreadAndMemory({
     runId: active.runId,
+    tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
     userPrompt: run.userPrompt,
     status: params.status,
     stopReason: params.stopReason,
@@ -474,6 +523,7 @@ async function finalizeFromOutcome(
         try {
           finalizeResult = await finalizeRunThreadAndMemory({
             runId,
+            tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
             userPrompt: run.userPrompt,
             status: 'completed',
             report: outcome.report,
