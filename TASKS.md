@@ -62,12 +62,12 @@
 
 ### CI 修复任务（优先级最高，来源：CI run `51900258723` `macos-latest` 失败）
 
-- [>] **CI-1** 修复 `apps/api/src/db/pg-approval-store.test.ts` 并发竞态循环中前轮 `decideApproval` 胜出遗留 `queued` Run 污染下轮 `claimNextRun` 的缺陷（`dev-3`）
+- [x] **CI-1** 修复 `apps/api/src/db/pg-approval-store.test.ts` 并发竞态循环中前轮 `decideApproval` 胜出遗留 `queued` Run 污染下轮 `claimNextRun` 的缺陷（`dev-3`，`cc36b1c`）
   - 依赖：无（高优插队）
   - 预计改动文件：`apps/api/src/db/pg-approval-store.test.ts`
   - 完成标准：`npx vitest run apps/api/src/db/pg-approval-store.test.ts` 连续运行 5 遍与 `node scripts/verify.mjs` 退出码均为 0；当并发竞态循环中 `decideApproval` 胜出将 `run_t5_race_i` 重新入队（`queued`）时，在进入下轮前显式将该遗留 `queued` Run 认领或取消清理（不删断言、不加 sleep、不放宽检查），并补充能稳定复现「上一轮 `decideApproval` 胜出后下一轮 `claimNextRun` 准确认领新 Run」的确定性用例。
 
-- [ ] **T4** 拆分 `PgScheduler` 公平调度器、升级 `RunStore` / `PgRunStore` / `PgApprovalStore` 租户隔离与原子准入配额（AC-2 拆分 + AC-3 准入与 PG 公平调度）
+- [>] **T4** 拆分 `PgScheduler` 公平调度器、升级 `RunStore` / `PgRunStore` / `PgApprovalStore` 租户隔离与原子准入配额（AC-2 拆分 + AC-3 准入与 PG 公平调度）（`dev-2`）
   - 依赖：T2, T3a, CI-1（可与 T3b、T3c 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/run-store.ts`, `apps/api/src/approvals.ts`, `apps/api/src/db/pg-scheduler.ts`, `apps/api/src/db/pg-run-store.ts`, `apps/api/src/db/pg-approval-store.ts`, `apps/api/src/fair-scheduling.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/fair-scheduling.pg.test.ts apps/api/src/durable-execution.pg.test.ts apps/api/src/distributed-scheduling.pg.test.ts apps/api/src/db/pg-approval-store.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；`apps/api/src/db/pg-run-store.ts` 抽离调度/租约/收割后行数 `<= 750` 且 `pg-scheduler.ts <= 1000`、`run-store.ts <= 1000`；在内存与真实 PG 16 上验证 `RunRecord` 持久 `tenantId`/`priority`/`principal`、跨租户 `getRun`/`getApproval`/`listApprovalsByRun`/`decideApproval` 隔离返回未找到、单事务租户锁原子准入（`suspended` / 超 `maxPriority` / `maxQueuedRuns` / `maxRunsPerMinute` / `dailyTokenQuota` 并发 0 穿透）、PG 公平调度 4 不变量（同租户优先级、多 Worker 并发抢单 `activeInFlight <= maxConcurrentRuns` 0 超卖且租约过期不自锁、加权公平份额、等待老化防饿死），以及终态/挂起/回收/释放租约时同事务 `pg_notify('run_available')` 唤醒。
