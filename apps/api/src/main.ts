@@ -541,7 +541,7 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       const manager = new DistributedRunManager({
         store,
         defaultApprovalTimeoutMs,
-        tenantStore: enforceTenantQuota ? tenantStore : undefined,
+        tenantStore,
         enforceTenantQuota,
       });
       const server = createRunServer({
