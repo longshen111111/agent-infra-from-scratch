@@ -555,4 +555,37 @@ describe('T9: Multi-tenant AuthN/FGA/Fair-Scheduling Runtime Integration (AC-6)'
       { decision: 'deny', tenant_id: tenantId, resource: 'read_logs' },
     ]);
   });
+
+  it('MODE=api (AUTH_MODE=disabled) rejects POST /runs with 403 when default tenant is suspended and leaves zero queued runs', async () => {
+    const api = await startRuntime({
+      MODE: 'api',
+      AUTH_MODE: 'disabled',
+      PORT: '0',
+      HOST: '127.0.0.1',
+      DATABASE_URL,
+      SSE_FALLBACK_POLL_MS: '100',
+    });
+    activeRuntimes.push(api);
+
+    const suspendRes = await fetch(`${api.address}/tenants`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tenantId: 'default', status: 'suspended' }),
+    });
+    expect(suspendRes.status).toBe(201);
+
+    const blockedRes = await fetch(`${api.address}/runs`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ userPrompt: 'Should be rejected when default tenant is suspended' }),
+    });
+    expect(blockedRes.status).toBe(403);
+    const body = (await blockedRes.json()) as { error: string };
+    expect(body.error).toBe('Tenant "default" is suspended and cannot accept new runs');
+
+    const queuedRes = await pool.query<{ count: string }>(
+      `SELECT COUNT(*)::text AS count FROM runs WHERE status = 'queued'`,
+    );
+    expect(Number(queuedRes.rows[0]!.count)).toBe(0);
+  });
 });
