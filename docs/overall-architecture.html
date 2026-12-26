@@ -13,7 +13,7 @@
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
-      background: var(--bg); color: var(--text); padding: 10px 14px 12px;
+      background: var(--bg); color: var(--text); padding: 8px 12px 10px;
       height: 100vh; display: flex; flex-direction: column; gap: 8px; overflow: hidden;
     }
     .topbar {
@@ -21,7 +21,7 @@
       padding: 8px 14px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0;
     }
     .title-block h1 { font-size: 14.5px; font-weight: 700; }
-    .title-block p { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .title-block p { font-size: 11.2px; color: var(--muted); margin-top: 2px; }
     .tabs { display: flex; align-items: center; gap: 5px; flex-wrap: nowrap; flex-shrink: 0; }
     .tab {
       border: 1px solid #cbd5e1; background: #fff; color: #334155;
@@ -39,12 +39,13 @@
       border-radius: 14px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden;
     }
     svg#arch { width: 100%; height: 100%; display: block; }
-    .zone { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 6 5; rx: 14; }
-    .zone.sec { fill: #faf5ff; stroke: #d8b4fe; }
-    .zone.pg { fill: #f0fdfa; stroke: #99f6e4; }
-    .zone-title { font-size: 12.2px; font-weight: 700; fill: #1e293b; }
-    .zone-title.sec { fill: #6b21a8; }
-    .zone-title.pg { fill: #115e59; }
+    .plane-api { fill: #f8fbff; stroke: #93c5fd; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .plane-worker { fill: #f7fefa; stroke: #6ee7b7; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .plane-core { fill: #faf7ff; stroke: #c4b5fd; stroke-width: 1.5; stroke-dasharray: 6 5; }
+    .plane-pg { fill: #f0fdfa; stroke: #5eead4; stroke-width: 1.6; }
+    .plane-title-blue { font-size: 12.6px; font-weight: 700; fill: #1d4ed8; }
+    .plane-title-teal { font-size: 12.6px; font-weight: 700; fill: #0f766e; }
+    .plane-title-purple { font-size: 12.6px; font-weight: 700; fill: #6d28d9; }
     .card-group { cursor: pointer; transition: opacity 0.2s ease, filter 0.2s ease; }
     .card-group.dim { opacity: 0.22; }
     .card-group.active .card-bg { stroke: var(--blue); stroke-width: 2.6; filter: drop-shadow(0 6px 14px rgba(37,99,235,0.22)); }
@@ -52,45 +53,58 @@
     .card-group.active.purple .card-bg { stroke: var(--purple); filter: drop-shadow(0 6px 14px rgba(124,58,237,0.24)); }
     .card-group.active.red .card-bg { stroke: var(--red); filter: drop-shadow(0 6px 14px rgba(220,38,38,0.24)); }
     .card-group.active.amber .card-bg { stroke: var(--amber); filter: drop-shadow(0 6px 14px rgba(217,119,6,0.24)); }
-    .card-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.4; rx: 11; }
-    .card-title { font-size: 12.6px; font-weight: 700; fill: #0f172a; }
-    .card-sub { font-size: 10.2px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .card-desc { font-size: 10.8px; fill: #475569; }
-    .chip { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1; rx: 8; }
+    .card-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.4; rx: 10; }
+    .card-bg.bus { fill: #fffbeb; stroke: #fcd34d; }
+    .card-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .card-sub { font-size: 10px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .body { font-size: 10.8px; fill: #334155; }
+    .pg-tbl { font-size: 9.8px; font-weight: 600; fill: #334155; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .pg-note { font-size: 9.8px; font-weight: 500; fill: #0f766e; }
+    .gate-box { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.1; rx: 7; }
+    .gate-box.purple { fill: #f5f3ff; stroke: #c4b5fd; }
+    .gate-box.amber { fill: #fffbeb; stroke: #fcd34d; }
+    .gate-box.red { fill: #fef2f2; stroke: #fca5a5; }
+    .gate-title { font-size: 10.4px; font-weight: 700; fill: #0f172a; }
+    .gate-sub { font-size: 9.5px; fill: #475569; }
+    .chip { fill: #eff6ff; stroke: #bfdbfe; stroke-width: 1; rx: 9; }
     .chip.teal { fill: #f0fdfa; stroke: #99f6e4; }
     .chip.purple { fill: #f5f3ff; stroke: #ddd6fe; }
     .chip.red { fill: #fef2f2; stroke: #fecaca; }
     .chip.amber { fill: #fffbeb; stroke: #fde68a; }
-    .chip-txt { font-size: 9.8px; font-weight: 700; fill: #1d4ed8; }
+    .chip-txt { font-size: 9.6px; font-weight: 700; fill: #1d4ed8; }
     .chip-txt.teal { fill: #0f766e; }
     .chip-txt.purple { fill: #6d28d9; }
     .chip-txt.red { fill: #b91c1c; }
     .chip-txt.amber { fill: #b45309; }
-    .tbl-box { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; rx: 7; }
-    .tbl-head { font-size: 10.5px; font-weight: 700; fill: #0f172a; }
-    .tbl-list { font-size: 9.8px; font-weight: 600; fill: #475569; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .edge { fill: none; stroke: #94a3b8; stroke-width: 1.8; transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
-    .edge.dashed { stroke-dasharray: 5 4; }
-    .edge.dim { opacity: 0.14; }
-    .edge.active { stroke: var(--blue); stroke-width: 2.7; opacity: 1; }
+    .wire { fill: none; stroke: #94a3b8; stroke-width: 1.9; stroke-linejoin: round; stroke-linecap: round; transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+    .wire.dashed { stroke-dasharray: 5 4; }
+    .wire.dim { opacity: 0.14; }
+    .wire.active { stroke: var(--blue); stroke-width: 2.7; opacity: 1; }
+    .wire.active.amber { stroke: var(--amber); }
+    .wire.active.teal { stroke: var(--teal); }
+    .wire.active.purple { stroke: var(--purple); }
+    .lbl-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 6; }
+    .lbl-bg.amber { fill: #fffbeb; stroke: #fcd34d; }
+    .lbl-txt { font-size: 9.6px; font-weight: 600; fill: #334155; }
+    .lbl-txt.amber { font-size: 8.8px; font-weight: 700; fill: #b45309; }
     .inspector {
       background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
-      padding: 10px 14px; display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px;
-      flex-shrink: 0; min-height: 104px; max-height: 124px; overflow: hidden;
+      padding: 9px 14px; display: grid; grid-template-columns: 1.3fr 1fr; gap: 12px;
+      flex-shrink: 0; min-height: 100px; max-height: 118px; overflow: hidden;
     }
     .ins-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
     .ins-badge { font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #eff6ff; color: var(--blue); border: 1px solid #bfdbfe; }
     .ins-title { font-size: 13px; font-weight: 700; color: var(--text); }
-    .ins-file { font-size: 10.5px; color: var(--purple); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
-    .ins-desc { font-size: 11.4px; color: var(--muted); line-height: 1.46; }
-    .ins-code { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.3px; line-height: 1.44; white-space: pre; overflow: auto; }
+    .ins-file { font-size: 10.3px; color: var(--purple); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ins-desc { font-size: 11.2px; color: var(--muted); line-height: 1.45; }
+    .ins-code { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.2px; line-height: 1.42; white-space: pre; overflow: auto; }
   </style>
 </head>
 <body>
   <div class="topbar">
     <div class="title-block">
       <h1>agent-infra-from-scratch — 整体架构全景（模块 1–8）</h1>
-      <p>点击任意模块卡片或按顶部视图标签 / 键盘 ← → 键切换高亮焦点（Esc 恢复全景）</p>
+      <p>正交零交叉总线拓扑 · 点击任意卡片查看源码与约束，或按顶部视角 / 键盘 ← → 键切换高亮（Esc 全景）</p>
     </div>
     <div class="tabs">
       <button class="tab active" data-view="all">全景 (M1–M8)</button>
@@ -103,199 +117,278 @@
   </div>
 
   <div class="canvas-card">
-    <svg id="arch" viewBox="0 0 1440 600" xmlns="http://www.w3.org/2000/svg">
+    <svg id="arch" viewBox="0 0 1440 760" xmlns="http://www.w3.org/2000/svg">
       <defs>
         <marker id="arr" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
         </marker>
-        <marker id="arrOn" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+        <marker id="arrBlue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
           <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+        </marker>
+        <marker id="arrTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488" />
+        </marker>
+        <marker id="arrPurple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
+        </marker>
+        <marker id="arrAmber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.8" markerHeight="6.8" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#d97706" />
         </marker>
       </defs>
 
-      <!-- Zones -->
-      <rect class="zone" x="16" y="14" width="272" height="572" />
-      <text class="zone-title" x="30" y="38">1. 接入与鉴权治理层 (API / Single)</text>
+      <!-- 3 Upper Planes + 1 Bottom PG Plane -->
+      <rect class="plane-api" x="20" y="12" width="352" height="534" rx="14" />
+      <text class="plane-title-blue" x="36" y="37">1. 接入与治理平面（MODE=api / single）</text>
 
-      <rect class="zone" x="312" y="14" width="336" height="572" />
-      <text class="zone-title" x="326" y="38">2. 准入配额、公平调度与 Worker 池</text>
+      <rect class="plane-worker" x="436" y="12" width="352" height="534" rx="14" />
+      <text class="plane-title-teal" x="452" y="37">2. 公平调度与 Worker 池（MODE=worker / single）</text>
 
-      <rect class="zone sec" x="672" y="14" width="400" height="572" />
-      <text class="zone-title sec" x="686" y="38">3. 核心执行引擎与安全隔离 (@agent-infra/core)</text>
+      <rect class="plane-core" x="852" y="12" width="568" height="534" rx="14" />
+      <text class="plane-title-purple" x="868" y="37">3. 核心执行引擎与安全隔离边界（@agent-infra/core）</text>
 
-      <rect class="zone pg" x="1096" y="14" width="328" height="572" />
-      <text class="zone-title pg" x="1110" y="38">4. PostgreSQL 16 权威账本 &amp; 门铃总线</text>
+      <rect class="plane-pg" x="20" y="596" width="1400" height="150" rx="14" />
+      <text class="plane-title-teal" x="36" y="620">4. PostgreSQL 16 权威持久化中枢（16 表 O(N) 增量账本 · 单时钟源 clock_timestamp() · runs FOR SHARE 围栏）</text>
 
-      <!-- Edges -->
-      <path id="e1" class="edge" d="M 152 174 L 152 198" marker-end="url(#arr)" />
-      <path id="e2" class="edge" d="M 152 360 L 152 384" marker-end="url(#arr)" />
-      <path id="e3" class="edge" d="M 274 470 C 296 470, 296 126, 326 126" marker-end="url(#arr)" />
-      <path id="e4" class="edge" d="M 480 200 L 480 222" marker-end="url(#arr)" />
-      <path id="e5" class="edge" d="M 480 386 L 480 408" marker-end="url(#arr)" />
-      <path id="e6" class="edge" d="M 634 486 C 658 486, 658 304, 688 304" marker-end="url(#arr)" />
-      <path id="e7" class="edge" d="M 872 200 L 872 220" marker-end="url(#arr)" />
-      <path id="e8" class="edge" d="M 872 390 L 872 410" marker-end="url(#arr)" />
-      <path id="e9" class="edge dashed" d="M 1056 304 L 1110 304" marker-end="url(#arr)" />
-      <path id="e10" class="edge dashed" d="M 1110 102 C 920 12, 520 12, 480 54" marker-end="url(#arr)" />
-
-      <!-- Col 1 -->
+      <!-- ==================== PLANE 1 CARDS ==================== -->
       <g class="card-group" data-id="edge" data-views="all auth">
-        <rect class="card-bg" x="30" y="54" width="244" height="120" />
-        <rect class="chip" x="210" y="64" width="52" height="18" />
-        <text class="chip-txt" x="236" y="77" text-anchor="middle">M2 / M4</text>
-        <text class="card-title" x="42" y="78">客户端 / L7 负载均衡</text>
-        <text class="card-sub" x="42" y="96">HTTP JSON + SSE (无 Sticky)</text>
-        <text class="card-desc" x="42" y="118">• Header 携带 API Key / JWT</text>
-        <text class="card-desc" x="42" y="137">• SSE 带 Last-Event-ID 任意切机</text>
-        <text class="card-desc" x="42" y="156">• 审批 / 配额 / 策略跨节点热更新</text>
+        <rect class="card-bg" x="36" y="54" width="320" height="82" />
+        <rect class="chip" x="292" y="63" width="54" height="18" />
+        <text class="chip-txt" x="319" y="76" text-anchor="middle">M2 / M4</text>
+        <text class="card-title" x="48" y="76">Client / L7 负载均衡（无 Sticky）</text>
+        <text class="body" x="48" y="97">• Header 携带 X-API-Key / Bearer JWT</text>
+        <text class="body" x="48" y="116">• SSE 断线带 Last-Event-ID 任意切机续传</text>
       </g>
 
       <g class="card-group purple" data-id="authn" data-views="all auth">
-        <rect class="card-bg" x="30" y="198" width="244" height="162" />
-        <rect class="chip purple" x="226" y="208" width="36" height="18" />
-        <text class="chip-txt purple" x="244" y="221" text-anchor="middle">M8</text>
-        <text class="card-title" x="42" y="222">离线 AuthN &amp; 5 角色 RBAC</text>
-        <text class="card-sub" x="42" y="240">apps/api/src/auth.ts</text>
-        <text class="card-desc" x="42" y="262">• SHA-256 API Key + HS256 JWT</text>
-        <text class="card-desc" x="42" y="281">• timingSafeEqual，禁 URL 传凭证</text>
-        <text class="card-desc" x="42" y="300">• 5 角色 13 权限矩阵（缺权 403）</text>
-        <text class="card-desc" x="42" y="319">• 12 类跨租户访问统一 404 零泄露</text>
-        <text class="card-desc" x="42" y="338">• AUTH_MODE=disabled 兼容基线</text>
+        <rect class="card-bg" x="36" y="166" width="320" height="104" />
+        <rect class="chip purple" x="308" y="175" width="38" height="18" />
+        <text class="chip-txt purple" x="327" y="188" text-anchor="middle">M8</text>
+        <text class="card-title" x="48" y="188">离线 AuthN + 5 角色 RBAC 守卫</text>
+        <text class="card-sub" x="48" y="205">apps/api/src/auth.ts + tenant-auth-routes.ts</text>
+        <text class="body" x="48" y="225">• 原生 SHA-256 API Key + HS256 JWT</text>
+        <text class="body" x="48" y="244">• 5 角色 13 权限（缺权 403）· 跨租户统一 404</text>
+        <text class="body" x="48" y="262">• AUTH_MODE=disabled 向下兼容单租户基线</text>
       </g>
 
       <g class="card-group" data-id="routes" data-views="all auth mem">
-        <rect class="card-bg" x="30" y="384" width="244" height="186" />
-        <rect class="chip" x="200" y="394" width="62" height="18" />
-        <text class="chip-txt" x="231" y="407" text-anchor="middle">27 Routes</text>
-        <text class="card-title" x="42" y="408">HTTP 路由 &amp; SSE 排空泵</text>
-        <text class="card-sub" x="42" y="426">server / thread / tenant routes</text>
-        <text class="card-desc" x="42" y="448">• Run / SSE / 审批 / 审计 (9 条)</text>
-        <text class="card-desc" x="42" y="467">• Thread 互斥与长期记忆 (9 条)</text>
-        <text class="card-desc" x="42" y="486">• 租户 / 配额 / 密钥 / FGA (9 条)</text>
-        <text class="card-desc" x="42" y="505">• 单机 liveBuffer / 分布式游标泵</text>
-        <text class="card-desc" x="42" y="524">• 0 丢失、0 乱序、脱敏事件流</text>
-        <text class="card-sub" x="42" y="550">GET /runs/:id/events (SSE)</text>
+        <rect class="card-bg" x="36" y="300" width="320" height="108" />
+        <rect class="chip" x="282" y="309" width="64" height="18" />
+        <text class="chip-txt" x="314" y="322" text-anchor="middle">27 Routes</text>
+        <text class="card-title" x="48" y="322">HTTP 路由 &amp; SSE 游标排空泵</text>
+        <text class="card-sub" x="48" y="339">server.ts / thread-memory-routes.ts / sse.ts</text>
+        <text class="body" x="48" y="359">• Run/审批/审计(9) · Thread/Memory(9) · 治理(9)</text>
+        <text class="body" x="48" y="378">• liveBuffer / 分布式 Cursor Drain Pump</text>
+        <text class="body" x="48" y="396">• 配额、吊销 API Key 与 FGA 跨节点热更新</text>
       </g>
 
-      <!-- Col 2 -->
       <g class="card-group amber" data-id="quota" data-views="all auth sched mem">
-        <rect class="card-bg" x="326" y="54" width="308" height="146" />
-        <rect class="chip amber" x="568" y="64" width="54" height="18" />
-        <text class="chip-txt amber" x="595" y="77" text-anchor="middle">M7 / M8</text>
-        <text class="card-title" x="340" y="78">原子准入配额 &amp; Thread 互斥</text>
-        <text class="card-sub" x="340" y="96">enforcePgTenantQuota + PgThreadStore</text>
-        <text class="card-desc" x="340" y="118">• 租户锁 ('tenant_quota', tenantId) 零穿透</text>
-        <text class="card-desc" x="340" y="137">• 停用/超优(403) · 排队/限流/日Token(429)</text>
-        <text class="card-desc" x="340" y="156">• per-thread 锁串行绑定 + deferStart 0 孤儿</text>
-        <text class="card-desc" x="340" y="175">• 交叉检查 runs 终态，崩溃自动释放锁死</text>
+        <rect class="card-bg" x="36" y="438" width="320" height="92" />
+        <rect class="chip amber" x="292" y="447" width="54" height="18" />
+        <text class="chip-txt amber" x="319" y="460" text-anchor="middle">M7 / M8</text>
+        <text class="card-title" x="48" y="460">单事务准入配额 &amp; Thread 互斥</text>
+        <text class="body" x="48" y="480">• tenant_quota 锁并发洪峰 0 穿透（403/429）</text>
+        <text class="body" x="48" y="499">• per-thread 锁串行绑定 + deferStart 0 孤儿</text>
+        <text class="body" x="48" y="518">• 交叉检查 runs 终态，SIGKILL 自动自愈</text>
       </g>
 
+      <!-- ==================== PLANE 2 CARDS ==================== -->
       <g class="card-group teal" data-id="scheduler" data-views="all sched">
-        <rect class="card-bg" x="326" y="222" width="308" height="164" />
-        <rect class="chip teal" x="568" y="232" width="54" height="18" />
-        <text class="chip-txt teal" x="595" y="245" text-anchor="middle">M4 / M8</text>
-        <text class="card-title" x="340" y="246">PgScheduler 防饿死公平调度</text>
-        <text class="card-sub" x="340" y="264">apps/api/src/db/pg-scheduler.ts</text>
-        <text class="card-desc" x="340" y="286">• 统一评分：priority + aging - fairPenalty</text>
-        <text class="card-desc" x="340" y="305">• 单租户并发硬上限 0 超卖，噪声邻居隔离</text>
-        <text class="card-desc" x="340" y="324">• 首轮 try_lock + 退事务阻塞重试防 40P01</text>
-        <text class="card-desc" x="340" y="343">• 仅计未过期租约，SIGKILL 不自锁配额</text>
-        <text class="card-desc" x="340" y="362">• 槽位释放同事务 pg_notify('run_available')</text>
+        <rect class="card-bg" x="452" y="54" width="320" height="126" />
+        <rect class="chip teal" x="708" y="63" width="54" height="18" />
+        <text class="chip-txt teal" x="735" y="76" text-anchor="middle">M4 / M8</text>
+        <text class="card-title" x="464" y="76">PgScheduler 防饿死公平调度器</text>
+        <text class="card-sub" x="464" y="93">db/pg-scheduler.ts + fair-scheduling.ts</text>
+        <text class="body" x="464" y="113">• score = priority + aging - penalty*(active/w)</text>
+        <text class="body" x="464" y="132">• 单租户并发硬上限 0 超卖，噪声邻居隔离</text>
+        <text class="body" x="464" y="151">• 两阶段锁：首轮 try_lock，退事务重试防 40P01</text>
+        <text class="body" x="464" y="170">• 仅计未过期租约 + 释槽同事务 pg_notify</text>
       </g>
 
       <g class="card-group" data-id="worker" data-views="all sched exec">
-        <rect class="card-bg" x="326" y="408" width="308" height="162" />
-        <rect class="chip" x="568" y="418" width="54" height="18" />
-        <text class="chip-txt" x="595" y="431" text-anchor="middle">M4 / M5</text>
-        <text class="card-title" x="340" y="432">WorkerRuntime &amp; 7 态生命周期</text>
-        <text class="card-sub" x="340" y="450">worker-runtime.ts / run-manager.ts</text>
-        <text class="card-desc" x="340" y="472">• 7 态：queued/running/waiting_approval/...</text>
-        <text class="card-desc" x="340" y="491">• unnest 批量心跳 + 本地 TTL 死线防脑裂</text>
-        <text class="card-desc" x="340" y="510">• fencing_token 围栏：失租静默 abort 退场</text>
-        <text class="card-desc" x="340" y="529">• Reaper 回收毒丸/孤儿/超时审批 + SIGTERM</text>
-        <text class="card-desc" x="340" y="548">• HITL 挂起立即释槽，批准后任意节点续跑</text>
+        <rect class="card-bg" x="452" y="214" width="320" height="136" />
+        <rect class="chip" x="708" y="223" width="54" height="18" />
+        <text class="chip-txt" x="735" y="236" text-anchor="middle">M4 / M5</text>
+        <text class="card-title" x="464" y="236">WorkerRuntime 7 态生命周期管理</text>
+        <text class="card-sub" x="464" y="253">worker-runtime.ts / run-manager.ts</text>
+        <text class="body" x="464" y="273">• 7 态：queued/running/waiting_approval/...</text>
+        <text class="body" x="464" y="292">• unnest 批量心跳 + 本地 TTL 死线防脑裂</text>
+        <text class="body" x="464" y="311">• LeaseLostError 静默退场，绝不改 failed</text>
+        <text class="body" x="464" y="330">• Reaper 毒丸/孤儿/超时审批 + SIGTERM 停机</text>
       </g>
 
-      <!-- Col 3 -->
+      <g class="card-group teal" data-id="executor" data-views="all exec mem">
+        <rect class="card-bg" x="452" y="384" width="320" height="146" />
+        <rect class="chip teal" x="698" y="393" width="64" height="18" />
+        <text class="chip-txt teal" x="730" y="406" text-anchor="middle">M5 / M7 / M8</text>
+        <text class="card-title" x="464" y="406">WorkerExecutor 围栏执行 &amp; 终态沉淀</text>
+        <text class="card-sub" x="464" y="423">worker-executor.ts + pg-approval-store.ts</text>
+        <text class="body" x="464" y="443">• 装载 Checkpoint / compactions / Approval</text>
+        <text class="body" x="464" y="462">• HITL 挂起立即释槽 + 回拨 attempt_count</text>
+        <text class="body" x="464" y="481">• 固定锁序 runs -&gt; run_approvals 防死锁</text>
+        <text class="body" x="464" y="500">• 严格终态序：memory -&gt; turn -&gt; completed</text>
+        <text class="body" x="464" y="519">• 异步单调 CAS 推进 Thread 滚动摘要</text>
+      </g>
+
+      <!-- ==================== PLANE 3 CARDS ==================== -->
       <g class="card-group purple" data-id="compaction" data-views="all mem">
-        <rect class="card-bg" x="688" y="54" width="368" height="146" />
-        <rect class="chip purple" x="1008" y="64" width="36" height="18" />
-        <text class="chip-txt purple" x="1026" y="77" text-anchor="middle">M7</text>
-        <text class="card-title" x="702" y="78">上下文拼装 &amp; 双轨 LLM 水位压缩</text>
-        <text class="card-sub" x="702" y="96">context-manager.ts + context-assembly.ts</text>
-        <text class="card-desc" x="702" y="118">• 注入 [THREAD_SUMMARY] 与混合检索记忆（防注入标签）</text>
-        <text class="card-desc" x="702" y="137">• 原子分组不拆 toolCalls，仅对历史 tool 做头尾裁剪</text>
-        <text class="card-desc" x="702" y="156">• 软阈值 0.75 后台预压缩，硬上限 Single-Flight 合流</text>
-        <text class="card-desc" x="702" y="175">• 锚点落盘 run_compactions，崩溃/审批恢复零漂移</text>
+        <rect class="card-bg" x="868" y="54" width="536" height="122" />
+        <rect class="chip purple" x="1356" y="63" width="38" height="18" />
+        <text class="chip-txt purple" x="1375" y="76" text-anchor="middle">M7</text>
+        <text class="card-title" x="882" y="76">上下文拼装 &amp; 同步/异步双轨 LLM 水位压缩</text>
+        <text class="card-sub" x="882" y="93">context-manager.ts + memory.ts + context-assembly.ts</text>
+        <text class="body" x="882" y="113">• 注入 [THREAD_SUMMARY] + 混合记忆召回（0.65·vec + 0.25·lex + 0.10·imp）</text>
+        <text class="body" x="882" y="132">• 原子分组不拆 toolCalls；仅对超长历史 tool 返回做头尾裁剪</text>
+        <text class="body" x="882" y="151">• 软阈值 0.75 后台预压缩，硬上限 Single-Flight 合流，锚点落盘防漂移</text>
+        <text class="body" x="882" y="169">• 历史/记忆零污染 observedLogLines；退出前 dispose() 0 悬挂 Promise</text>
       </g>
 
       <g class="card-group red" data-id="loop" data-views="all auth exec">
-        <rect class="card-bg" x="688" y="220" width="368" height="170" />
-        <rect class="chip" x="974" y="230" width="70" height="18" />
-        <text class="chip-txt" x="1009" y="243" text-anchor="middle">M1 / M5 / M8</text>
-        <text class="card-title" x="702" y="244">受控执行循环 &amp; 4 道工具执行闸门</text>
-        <text class="card-sub" x="702" y="262">packages/core/src/loop.ts + authorization.ts</text>
-        <text class="card-desc" x="702" y="284">• 数据面/控制面隔离：步数、Token、指纹与日志行号门禁</text>
-        <text class="card-desc" x="702" y="303">• 闸门 1：Zod 参数防火墙（非法直接回喂模型自修）</text>
-        <text class="card-desc" x="702" y="322">• 闸门 2：FGA/ABAC 策略（Deny &gt; Approval &gt; Allow）</text>
-        <text class="card-desc" x="702" y="341">• 闸门 3：HITL 挂起（批准恢复后二次重检 FGA 防绕过）</text>
-        <text class="card-desc" x="702" y="360">• 闸门 4：沙箱隔离执行或受保护进程内幂等工具调用</text>
-        <text class="card-sub" x="702" y="379">deny -> stopReason='authorization_denied'（硬停不回喂）</text>
+        <rect class="card-bg" x="868" y="210" width="536" height="154" />
+        <rect class="chip" x="1322" y="219" width="72" height="18" />
+        <text class="chip-txt" x="1358" y="232" text-anchor="middle">M1 / M5 / M8</text>
+        <text class="card-title" x="882" y="232">受控推理循环 &amp; 4 道串行工具执行闸门</text>
+        <text class="card-sub" x="882" y="249">packages/core/src/loop.ts + tool.ts + authorization.ts</text>
+        <text class="body" x="882" y="269">• 数据面/控制面隔离：步数上限 · Token 硬停 · 重复指纹熔断 · 行号证据门禁</text>
+
+        <rect class="gate-box" x="882" y="284" width="114" height="66" />
+        <text class="gate-title" x="939" y="304" text-anchor="middle">1. Zod 校验</text>
+        <text class="gate-sub" x="939" y="321" text-anchor="middle">Nullish 归一化</text>
+        <text class="gate-sub" x="939" y="337" text-anchor="middle">非法回喂自修</text>
+
+        <rect class="gate-box purple" x="1014" y="284" width="118" height="66" />
+        <text class="gate-title" x="1073" y="304" text-anchor="middle">2. FGA / ABAC</text>
+        <text class="gate-sub" x="1073" y="321" text-anchor="middle">Deny &gt; Approval</text>
+        <text class="gate-sub" x="1073" y="337" text-anchor="middle">默认拒 · 硬中断</text>
+
+        <rect class="gate-box amber" x="1150" y="284" width="118" height="66" />
+        <text class="gate-title" x="1209" y="304" text-anchor="middle">3. HITL 审批</text>
+        <text class="gate-sub" x="1209" y="321" text-anchor="middle">挂起释放槽位</text>
+        <text class="gate-sub" x="1209" y="337" text-anchor="middle">恢复重检 FGA</text>
+
+        <rect class="gate-box red" x="1286" y="284" width="104" height="66" />
+        <text class="gate-title" x="1338" y="304" text-anchor="middle">4. 工具执行</text>
+        <text class="gate-sub" x="1338" y="321" text-anchor="middle">沙箱 / 幂等写</text>
+        <text class="gate-sub" x="1338" y="337" text-anchor="middle">严格在事务外</text>
+
+        <path class="wire" d="M 996 317 L 1012 317" marker-end="url(#arr)" />
+        <path class="wire" d="M 1132 317 L 1148 317" marker-end="url(#arr)" />
+        <path class="wire" d="M 1268 317 L 1284 317" marker-end="url(#arr)" />
       </g>
 
       <g class="card-group red" data-id="sandbox" data-views="all exec">
-        <rect class="card-bg" x="688" y="410" width="368" height="160" />
-        <rect class="chip red" x="988" y="420" width="56" height="18" />
-        <text class="chip-txt red" x="1016" y="433" text-anchor="middle">M3 / M6</text>
-        <text class="card-title" x="702" y="434">OS 进程树沙箱 &amp; 外部写幂等边界</text>
-        <text class="card-sub" x="702" y="452">process-sandbox.ts + retry.ts + idempotency.ts</text>
-        <text class="card-desc" x="702" y="474">• Node 22 --permission + V8 堆限 + 宿主敏感 Env 剥离</text>
-        <text class="card-desc" x="702" y="493">• 防路径穿越/symlink 逃逸 + Sticky 违规 + 输出防爆</text>
-        <text class="card-desc" x="702" y="512">• 跨平台整树强杀：POSIX kill(-pid) / Win taskkill</text>
-        <text class="card-desc" x="702" y="531">• 三分类可中断重试 + Idempotency-Key / GET 对账</text>
-        <text class="card-desc" x="702" y="550">• 严格位于 PG 事务之外，绝不持连接等外部 I/O</text>
+        <rect class="card-bg" x="868" y="398" width="260" height="132" />
+        <rect class="chip red" x="1080" y="407" width="38" height="18" />
+        <text class="chip-txt red" x="1099" y="420" text-anchor="middle">M6</text>
+        <text class="card-title" x="880" y="420">OS 进程树沙箱</text>
+        <text class="card-sub" x="880" y="437">process-sandbox.ts</text>
+        <text class="body" x="880" y="457">• Node 22 --permission + V8 堆限</text>
+        <text class="body" x="880" y="475">• 剥离敏感 Env + Sticky 违规防绕过</text>
+        <text class="body" x="880" y="493">• 输出防爆 + 跨平台整树非阻塞强杀</text>
+        <text class="body" x="880" y="511">• 工作区 100% 清理 + 脱敏审计回传</text>
       </g>
 
-      <!-- Col 4 -->
-      <g class="card-group teal" data-id="bus" data-views="all sched pg">
-        <rect class="card-bg" x="1110" y="54" width="300" height="106" />
-        <rect class="chip teal" x="1362" y="64" width="36" height="18" />
-        <text class="chip-txt teal" x="1380" y="77" text-anchor="middle">M4</text>
-        <text class="card-title" x="1124" y="78">LISTEN / NOTIFY 门铃总线</text>
-        <text class="card-sub" x="1124" y="96">独占 pg.Client + 自动重连 + 2s 兜底</text>
-        <text class="card-desc" x="1124" y="118">• 频道：run_available / run_events / cancel</text>
-        <text class="card-desc" x="1124" y="137">• 仅 COMMIT 后广播，杜绝回滚幻影事件</text>
+      <g class="card-group amber" data-id="idemp" data-views="all exec">
+        <rect class="card-bg" x="1144" y="398" width="260" height="132" />
+        <rect class="chip amber" x="1356" y="407" width="38" height="18" />
+        <text class="chip-txt amber" x="1375" y="420" text-anchor="middle">M3</text>
+        <text class="card-title" x="1156" y="420">外部调用 &amp; 幂等边界</text>
+        <text class="card-sub" x="1156" y="437">retry.ts + idempotency.ts</text>
+        <text class="body" x="1156" y="457">• LLM 推理与外部写严禁放 DB 事务</text>
+        <text class="body" x="1156" y="475">• 错误三分类 + 可中断退避重试</text>
+        <text class="body" x="1156" y="493">• 事务去重 + Idempotency-Key 透传</text>
+        <text class="body" x="1156" y="511">• Crash-Before-Ack 只读 GET 对账</text>
       </g>
 
-      <g class="card-group teal" data-id="pg16" data-views="all auth sched exec mem pg">
-        <rect class="card-bg" x="1110" y="178" width="300" height="392" />
-        <rect class="chip teal" x="1332" y="188" width="66" height="18" />
-        <text class="chip-txt teal" x="1365" y="201" text-anchor="middle">16 Tables</text>
-        <text class="card-title" x="1124" y="202">PostgreSQL 16 O(N) 账本</text>
-        <text class="card-sub" x="1124" y="220">clock_timestamp() 单一权威时钟</text>
-
-        <rect class="tbl-box" x="1122" y="232" width="276" height="72" />
-        <text class="tbl-head" x="1132" y="250">核心执行与幂等（6 表 · M3）</text>
-        <text class="tbl-list" x="1132" y="269">runs · run_events · run_messages</text>
-        <text class="tbl-list" x="1132" y="288">checkpoints · action_drafts · side_effects</text>
-
-        <rect class="tbl-box" x="1122" y="312" width="276" height="56" />
-        <text class="tbl-head" x="1132" y="330">审批与沙箱审计（2 表 · M5/M6）</text>
-        <text class="tbl-list" x="1132" y="349">run_approvals · sandbox_executions</text>
-
-        <rect class="tbl-box" x="1122" y="376" width="276" height="72" />
-        <text class="tbl-head" x="1132" y="394">会话与混合记忆（4 表 · M7）</text>
-        <text class="tbl-list" x="1132" y="413">threads · thread_turns · run_compactions</text>
-        <text class="tbl-list" x="1132" y="432">memory_items (tsvector GIN + embedding)</text>
-
-        <rect class="tbl-box" x="1122" y="456" width="276" height="72" />
-        <text class="tbl-head" x="1132" y="474">多租户与权限治理（4 表 · M8）</text>
-        <text class="tbl-list" x="1132" y="493">tenants · tenant_api_keys</text>
-        <text class="tbl-list" x="1132" y="512">tool_policies · authz_audit_logs</text>
-
-        <rect class="chip amber" x="1122" y="536" width="276" height="24" />
-        <text class="chip-txt amber" x="1260" y="552" text-anchor="middle">子表写复用 runs FOR SHARE 围栏防僵尸</text>
+      <!-- ==================== BOTTOM PG 16 CARDS ==================== -->
+      <g class="card-group purple" data-id="pg_tenant" data-views="all auth pg">
+        <rect class="card-bg" x="36" y="632" width="234" height="100" />
+        <text class="card-title" x="48" y="652">多租户与治理（4 表 · M8）</text>
+        <text class="pg-tbl" x="48" y="673">tenants · tenant_api_keys</text>
+        <text class="pg-tbl" x="48" y="691">tool_policies · authz_audit_logs</text>
+        <text class="pg-note" x="48" y="714">SHA-256 哈希 · 围栏鉴权审计</text>
       </g>
+
+      <g class="card-group amber" data-id="pg_bus" data-views="all sched pg">
+        <rect class="card-bg bus" x="284" y="632" width="224" height="100" />
+        <text class="card-title" x="296" y="652">LISTEN / NOTIFY 门铃（M4）</text>
+        <text class="pg-tbl" x="296" y="673">run_available · run_events</text>
+        <text class="pg-tbl" x="296" y="691">run_cancel (独占 pg.Client)</text>
+        <text class="pg-note" x="296" y="714">仅 COMMIT 后广播 + 2s 兜底</text>
+      </g>
+
+      <g class="card-group teal" data-id="pg_core" data-views="all sched exec pg">
+        <rect class="card-bg" x="522" y="632" width="296" height="100" />
+        <text class="card-title" x="534" y="652">核心执行与幂等（6 表 · M3）</text>
+        <text class="pg-tbl" x="534" y="673">runs · run_events · run_messages</text>
+        <text class="pg-tbl" x="534" y="691">checkpoints · action_drafts · side_effects</text>
+        <text class="pg-note" x="534" y="714">短事务 FOR UPDATE 发号 + Post-Commit</text>
+      </g>
+
+      <g class="card-group red" data-id="pg_audit" data-views="all exec pg">
+        <rect class="card-bg" x="832" y="632" width="268" height="100" />
+        <text class="card-title" x="844" y="652">审批与沙箱审计（2 表 · M5/M6）</text>
+        <text class="pg-tbl" x="844" y="673">run_approvals (超时部分索引)</text>
+        <text class="pg-tbl" x="844" y="691">sandbox_executions (脱敏有序)</text>
+        <text class="pg-note" x="844" y="714">固定锁序防死锁 + 围栏零脏写</text>
+      </g>
+
+      <g class="card-group purple" data-id="pg_mem" data-views="all mem pg">
+        <rect class="card-bg" x="1114" y="632" width="290" height="100" />
+        <text class="card-title" x="1126" y="652">会话与长期记忆（4 表 · M7）</text>
+        <text class="pg-tbl" x="1126" y="673">threads · thread_turns · run_compactions</text>
+        <text class="pg-tbl" x="1126" y="691">memory_items (tsvector GIN + embedding)</text>
+        <text class="pg-note" x="1126" y="714">租户级幂等部分唯一索引 + CAS 摘要</text>
+      </g>
+
+      <!-- ==================== ZERO-CROSSING ORTHOGONAL WIRES ==================== -->
+      <path id="w1" class="wire" d="M 196 136 L 196 164" marker-end="url(#arr)" />
+      <path id="w2" class="wire" d="M 196 270 L 196 298" marker-end="url(#arr)" />
+      <path id="w3" class="wire" d="M 196 408 L 196 436" marker-end="url(#arr)" />
+
+      <path id="w4" class="wire" d="M 612 180 L 612 212" marker-end="url(#arr)" />
+      <path id="w5" class="wire" d="M 612 350 L 612 382" marker-end="url(#arr)" />
+
+      <path id="w6" class="wire" d="M 1136 176 L 1136 208" marker-end="url(#arr)" />
+      <path id="w7" class="wire" d="M 998 364 L 998 396" marker-end="url(#arr)" />
+      <path id="w8" class="wire" d="M 1274 364 L 1274 396" marker-end="url(#arr)" />
+
+      <!-- Cross-Plane 2 <-> 3 (x=808 up, x=832 down, zero crossings) -->
+      <path id="w9" class="wire" d="M 772 432 L 808 432 L 808 115 L 866 115" marker-end="url(#arr)" />
+      <path id="w10" class="wire" d="M 868 287 L 832 287 L 832 482 L 774 482" marker-end="url(#arr)" />
+
+      <!-- Plane 1 <-> PG 16 -->
+      <path id="w11" class="wire" d="M 152 530 L 152 594" marker-end="url(#arr)" />
+      <rect class="lbl-bg" x="72" y="558" width="160" height="20" />
+      <text class="lbl-txt" x="152" y="572" text-anchor="middle">TX 写入 + pg_notify 广播</text>
+
+      <!-- PG Bus -> Plane 1 SSE (x=384) & Plane 2 PgScheduler (x=422) -->
+      <path id="w12" class="wire dashed" d="M 352 596 L 352 572 L 384 572 L 384 354 L 358 354" marker-end="url(#arr)" />
+      <rect class="lbl-bg amber" x="358" y="412" width="54" height="28" />
+      <text class="lbl-txt amber" x="385" y="424" text-anchor="middle">NOTIFY</text>
+      <text class="lbl-txt amber" x="385" y="436" text-anchor="middle">run_events</text>
+
+      <path id="w13" class="wire dashed" d="M 422 596 L 422 117 L 450 117" marker-end="url(#arr)" />
+      <rect class="lbl-bg amber" x="392" y="148" width="58" height="28" />
+      <text class="lbl-txt amber" x="421" y="160" text-anchor="middle">NOTIFY</text>
+      <text class="lbl-txt amber" x="421" y="172" text-anchor="middle">avail/cancel</text>
+
+      <!-- Plane 2 <-> PG 16 -->
+      <path id="w14" class="wire" d="M 566 530 L 566 594" marker-end="url(#arr)" />
+      <rect class="lbl-bg" x="486" y="558" width="160" height="20" />
+      <text class="lbl-txt" x="566" y="572" text-anchor="middle">心跳 / Checkpoint / 围栏写</text>
+
+      <path id="w15" class="wire" d="M 722 596 L 722 532" marker-end="url(#arr)" />
+      <rect class="lbl-bg" x="656" y="558" width="132" height="20" />
+      <text class="lbl-txt" x="722" y="572" text-anchor="middle">公平抢单 / 恢复快照</text>
+
+      <!-- Plane 3 -> PG 16 -->
+      <path id="w16" class="wire" d="M 998 530 L 998 594" marker-end="url(#arr)" />
+      <rect class="lbl-bg" x="920" y="558" width="156" height="20" />
+      <text class="lbl-txt" x="998" y="572" text-anchor="middle">sandbox_executions (围栏)</text>
+
+      <path id="w17" class="wire" d="M 1274 530 L 1274 594" marker-end="url(#arr)" />
+      <rect class="lbl-bg" x="1174" y="558" width="200" height="20" />
+      <text class="lbl-txt" x="1274" y="572" text-anchor="middle">side_effects / authz_audits / memory</text>
     </svg>
   </div>
 
@@ -316,129 +409,165 @@
       edge: {
         badge: '接入层 · M2 / M4', title: '无 Sticky Session 客户端与 L7 负载均衡',
         file: 'apps/api/src/server.ts + sse.ts',
-        desc: '客户端可向任意无状态 API 节点提交任务、订阅 SSE、审批决策或取消运行；网络闪断后凭借 Last-Event-ID 或 ?afterSeq=N 切机无缝续传，0 丢失 0 乱序。',
+        desc: '客户端可向任意无状态 API 节点提交任务、订阅 SSE、审批决策或取消运行；网络闪断后凭借 Last-Event-ID 或 ?afterSeq=N 切机无缝续传。',
         code: `POST /runs -> 202 { runId }\nGET  /runs/:id/events (Last-Event-ID: N) -> text/event-stream`,
-        edges: ['e1']
+        wires: ['w1'], tone: 'blue'
       },
       authn: {
         badge: '多租户安全 · M8', title: '离线双凭证 AuthN 与 5 角色 13 权限 RBAC',
         file: 'apps/api/src/auth.ts + tenant-auth-routes.ts',
-        desc: '原生 crypto 实现 SHA-256 API Key 与 HS256 JWT（timingSafeEqual，禁 URL query 凭证）；5 角色矩阵拦截越权返回 403，12 类跨租户资源访问统一返回 404 零存在性泄露。',
+        desc: '原生 crypto 实现 SHA-256 API Key 与 HS256 JWT（timingSafeEqual，严禁 URL query 凭证）；5 角色矩阵拦截越权返回 403，12 类跨租户访问统一 404。',
         code: `viewer < approver / operator < tenant_admin < platform_admin\nAUTH_MODE=required 强制 >=16 字符 AUTH_JWT_SECRET`,
-        edges: ['e1', 'e2']
+        wires: ['w1', 'w2'], tone: 'purple'
       },
       routes: {
         badge: 'HTTP / SSE 网关 · 27 路由', title: '统一路由表与分布式 Cursor Drain Pump',
         file: 'apps/api/src/{server,thread-memory-routes,tenant-auth-routes,sse}.ts',
-        desc: '9 条 Run/SSE/审批/审计路由 + 9 条 Thread/Memory 路由 + 9 条多租户/密钥/FGA 路由；分布式 SSE 基于独占连接 LISTEN run_events 触发单游标排空泵，兼顾实时性与顺序一致。',
-        code: `// 三模式入口：MODE=single | api | worker\n// 全部 27 条路由在启动日志打印，受 AuthN/RBAC/租户隔离保护`,
-        edges: ['e2', 'e3']
+        desc: '9 条 Run/SSE/审批/审计路由 + 9 条 Thread/Memory 路由 + 9 条多租户治理路由；分布式 SSE 基于独占连接 LISTEN run_events 驱动游标排空泵。',
+        code: `NOTIFY run_events -> Cursor Drain Pump -> SELECT * FROM run_events WHERE seq > lastSentSeq`,
+        wires: ['w2', 'w3', 'w12'], tone: 'blue'
       },
       quota: {
         badge: '准入与互斥 · M7 / M8', title: '单事务租户锁原子准入配额 + Thread 串行自愈',
         file: 'apps/api/src/db/{pg-scheduler,pg-thread-store}.ts',
-        desc: 'createRunWithEvent 同事务内锁 tenant_quota 串行核验停用/优先级/排队/限流/日 Token，跨双无状态 API 零穿透；Thread 绑定共享 per-thread advisory lock 并对崩溃终态自动自愈。',
-        code: `SELECT pg_advisory_xact_lock(hashtext('tenant_quota'), hashtext($1));\n// 任一配额失败整事务回滚 -> 0 孤儿 Run、0 污染 Thread`,
-        edges: ['e3', 'e4']
+        desc: 'createRunWithEvent 同事务内锁 tenant_quota 串行核验停用/优先级/排队/限流/日 Token，跨双无状态 API 零穿透；Thread 绑定共享 per-thread 锁并支持终态自愈。',
+        code: `SELECT pg_advisory_xact_lock(hashtext('tenant_quota'), hashtext($1));`,
+        wires: ['w3', 'w11'], tone: 'amber'
       },
       scheduler: {
         badge: '公平调度 · M4 / M8', title: 'PgScheduler 老化防饿死、加权公平份额与两阶段锁',
         file: 'apps/api/src/fair-scheduling.ts + db/pg-scheduler.ts',
-        desc: '独立 PgScheduler（让 pg-run-store.ts 瘦身至 745 行）：噪声租户满载不阻塞他租户，低优任务随等待老化超越高优；首轮 try_lock 跳过忙租户，退事务后再独立短事务阻塞重试消除 40P01 死锁。',
+        desc: '噪声租户满载不阻塞他租户，低优任务随等待老化超越高优；首轮 try_lock 跳过忙租户，退事务后再独立短事务阻塞重试消除 40P01 AB-BA 死锁。',
         code: `score = priority + min(maxAging, floor(waitMs / agingInterval))\n      - fairSharePenalty * (activeInFlight / schedulingWeight);`,
-        edges: ['e4', 'e5', 'e10']
+        wires: ['w4', 'w13'], tone: 'teal'
       },
       worker: {
-        badge: '集群执行 · M4 / M5', title: 'WorkerRuntime 批量心跳、围栏退场、HITL 释槽与 Reaper',
-        file: 'apps/api/src/distributed/{worker-runtime,worker-executor,fencing}.ts',
-        desc: '7 态生命周期管理；unnest 批量心跳 + 本地 TTL 死线防脑裂；失租遇 LeaseLostError 静默自我 abort；HITL 挂起立即释槽；Reaper 兜底毒丸/孤儿/超时审批，SIGTERM 优雅排空。',
-        code: `// 7 态：queued | running | waiting_approval | cancelling | completed | failed | cancelled`,
-        edges: ['e5', 'e6']
+        badge: '集群执行 · M4 / M5', title: 'WorkerRuntime 7 态生命周期、批量心跳与 Reaper',
+        file: 'apps/api/src/distributed/{worker-runtime,fencing}.ts',
+        desc: 'unnest 批量心跳 + 本地 TTL 死线防脑裂；失租遇 LeaseLostError 静默自我 abort；Reaper 回收毒丸/孤儿/超时审批，SIGTERM 优雅排空在途任务。',
+        code: `7 态：queued | running | waiting_approval | cancelling | completed | failed | cancelled`,
+        wires: ['w4', 'w5'], tone: 'blue'
+      },
+      executor: {
+        badge: '围栏执行 · M5 / M7 / M8', title: 'WorkerExecutor 恢复、HITL 释槽与终态沉淀顺序',
+        file: 'apps/api/src/distributed/worker-executor.ts + db/pg-approval-store.ts',
+        desc: '加载 Checkpoint / ApprovalResolution / compactions 启动 Core 循环；HITL 挂起立即释槽并回拨 attempt_count；终态按 memory -> turn -> completed 顺序落库。',
+        code: `固定锁序：runs FOR UPDATE -> run_approvals FOR UPDATE\n终态序：upsertMemory(fence) -> completeTurn(fence) -> completed`,
+        wires: ['w5', 'w9', 'w10', 'w14', 'w15'], tone: 'teal'
       },
       compaction: {
         badge: '上下文与记忆 · M7', title: '原子分组 + 同步/异步双水位压缩与混合长期记忆',
-        file: 'packages/core/src/{context-manager,memory}.ts + apps/api/src/context-assembly.ts',
-        desc: '首次运行注入滚动摘要与 0.65*vec + 0.25*lex + 0.10*imp 混合召回记忆；软阈值后台异步预压缩零阻塞，硬上限 Single-Flight 合流，水位锚点落盘 run_compactions，恢复复用快照零漂移。',
-        code: `// 防提示词注入系统块：[THREAD_SUMMARY] / [RECALLED_LONG_TERM_MEMORIES] / [CONTEXT_SUMMARY]\n// 历史记忆严禁污染 observedLogLines 证据门禁`,
-        edges: ['e7']
+        file: 'packages/core/src/{context-manager,memory}.ts + context-assembly.ts',
+        desc: '首次运行注入滚动摘要与 0.65*vec + 0.25*lex + 0.10*imp 混合记忆；软阈值后台预压缩零阻塞，硬上限 Single-Flight 合流，水位锚点落盘防漂移。',
+        code: `// 防提示词注入块：[THREAD_SUMMARY] / [RECALLED_LONG_TERM_MEMORIES] / [CONTEXT_SUMMARY]`,
+        wires: ['w6', 'w9'], tone: 'purple'
       },
       loop: {
-        badge: '核心循环 · M1 / M5 / M8', title: '数据/控制面隔离与 4 道工具执行闸门',
-        file: 'packages/core/src/{loop,authorization,tool}.ts',
-        desc: '每次工具调用严格依次通过：1. Zod 契约防火墙 -> 2. FGA/ABAC 策略（Explicit-Deny > Approval > Allow > Default-Deny，deny 硬停不回喂）-> 3. HITL 挂起/恢复二次重检 -> 4. 沙箱/工具执行。',
-        code: `// 5 道基础护栏：maxSteps / maxTotalTokens / stableStringify 重复熔断 /\n//              Zod 防火墙 / 日志行号证据门禁`,
-        edges: ['e6', 'e7', 'e8', 'e9']
+        badge: '核心循环 · M1 / M5 / M8', title: '数据/控制面隔离与 4 道串行工具执行闸门',
+        file: 'packages/core/src/{loop,tool,authorization}.ts',
+        desc: '每次工具调用严格依次通过：1. Zod 校验 -> 2. FGA/ABAC（Deny > Approval > Allow > Default-Deny）-> 3. HITL 挂起/恢复重检 -> 4. 沙箱或幂等执行。',
+        code: `deny -> stopReason='authorization_denied'（0 审批 / 0 沙箱 / 0 工具 / 不回喂模型）`,
+        wires: ['w6', 'w7', 'w8', 'w10'], tone: 'purple'
       },
       sandbox: {
-        badge: '隔离与幂等 · M3 / M6', title: 'OS 子进程树沙箱（--permission）与外部写双模式幂等',
-        file: 'packages/core/src/{process-sandbox,retry,idempotency}.ts',
-        desc: '隔离事件循环、Node 22 --permission、宿主敏感 Env 剥离、sticky 违规标记防 try/catch 吞错与跨平台整树强杀；外部写严格位于 DB 事务外，靠 Idempotency-Key 与 Crash-Before-Ack 对账保证 Effectively-Once。',
-        code: `POSIX: process.kill(-pid, 'SIGKILL')  |  Win: execFile('taskkill /T /F')\nEffectively-Once = At-Least-Once + Deterministic Idempotency`,
-        edges: ['e8']
+        badge: '隔离执行 · M6', title: 'OS 子进程树沙箱（Node 22 --permission）',
+        file: 'packages/core/src/{sandbox,process-sandbox}.ts + sandbox-child-runner.mjs',
+        desc: '独立事件循环隔离死循环、剥离宿主敏感 Env、Sticky 违规标记防 try/catch 吞错、输出防爆与跨平台整树非阻塞强杀，100% 清理工作区。',
+        code: `POSIX: process.kill(-pid, 'SIGKILL')  |  Win: execFile('taskkill /T /F')`,
+        wires: ['w7', 'w16'], tone: 'purple'
       },
-      bus: {
-        badge: '门铃总线 · M4', title: '独占 pg.Client LISTEN/NOTIFY（Post-Commit Broadcast）',
+      idemp: {
+        badge: '外部调用边界 · M3', title: '三分类可中断重试与外部写双模式幂等',
+        file: 'packages/core/src/{retry,idempotency}.ts',
+        desc: 'LLM 与外部工单严禁放在 DB 事务内；支持 retryable / non_retryable / unknown_outcome 三分类、Idempotency-Key 透传及 Crash-Before-Ack 只读 GET 对账。',
+        code: `Effectively-Once = At-Least-Once + Deterministic Idempotency`,
+        wires: ['w8', 'w17'], tone: 'purple'
+      },
+      pg_tenant: {
+        badge: 'PG 16 · 多租户治理 (4 表)', title: 'tenants / tenant_api_keys / tool_policies / authz_audit_logs',
+        file: 'apps/api/src/db/{schema,pg-tenant-store,pg-authz-audit-store}.ts',
+        desc: 'API Key 仅存 SHA-256 哈希支持跨节点实时吊销；FGA 策略按 priority DESC 有序存储；鉴权审计走 withFencedChildTransaction 防止僵尸脏写。',
+        code: `12 表存量数据经 ensureSchema 幂等升级至 16 表（默认 tenant_id='default'）`,
+        wires: ['w11', 'w17'], tone: 'purple'
+      },
+      pg_bus: {
+        badge: 'PG 16 · 门铃总线 (M4)', title: '独占 pg.Client LISTEN / NOTIFY 三频道总线',
         file: 'apps/api/src/distributed/event-bus.ts',
-        desc: '独立连接订阅 run_available / run_events / run_cancel 三频道，仅在事务 COMMIT 成功瞬间广播 runId/tenantId，杜绝回滚幻影事件；断线自动重连 + 2 秒兜底轮询。',
+        desc: 'run_events 唤醒无状态 API 的 SSE 排空泵，run_available / run_cancel 唤醒 Worker 池；仅事务 COMMIT 后广播，断线自动重连 + 2 秒兜底轮询。',
         code: `SELECT pg_notify('run_available', $1), pg_notify('run_events', $1);`,
-        edges: ['e9', 'e10']
+        wires: ['w11', 'w12', 'w13'], tone: 'amber'
       },
-      pg16: {
-        badge: '持久账本 · 16 表 Schema', title: 'PostgreSQL 16 真正 O(N) 增量账本与全路径围栏',
-        file: 'apps/api/src/db/schema.ts + pg-side-effects.ts',
-        desc: '单一权威时钟 clock_timestamp()；核心执行(6) + 审批沙箱(2) + 会话记忆(4) + 多租户治理(4) 共 16 表，全表支持 tenant_id 隔离，子表写事务复用 withFencedChildTransaction (runs FOR SHARE) 拦截僵尸脏写。',
-        code: `node scripts/verify.mjs\n// 100 源码文件 <= 1000 行 | tsc 0 错 | 45 文件 322/322 测试 | 3 平台 CI 全绿`,
-        edges: ['e9']
+      pg_core: {
+        badge: 'PG 16 · 核心执行账本 (6 表)', title: 'runs / run_events / run_messages / checkpoints / action_drafts / side_effects',
+        file: 'apps/api/src/db/{pg-run-store,pg-side-effects}.ts',
+        desc: '真正 O(N) 增量存储，消除 O(N^2) 写放大；父表 runs 行锁发号 + Post-Commit Broadcast；单一时钟源 clock_timestamp() 消除时钟漂移。',
+        code: `withFencedChildTransaction: SELECT ... FROM runs WHERE run_id=$1 FOR SHARE`,
+        wires: ['w14', 'w15'], tone: 'teal'
+      },
+      pg_audit: {
+        badge: 'PG 16 · 审批与沙箱 (2 表)', title: 'run_approvals & sandbox_executions',
+        file: 'apps/api/src/db/{pg-approval-store,pg-sandbox-audit-store}.ts',
+        desc: 'run_approvals 带部分索引供 Reaper 扫描超时审批；sandbox_executions 按 (started_at ASC, seq_id ASC) 有序存储脱敏审计记录。',
+        code: `UNIQUE (run_id, step, tool_call_id)  |  ORDER BY started_at ASC, seq_id ASC`,
+        wires: ['w16'], tone: 'purple'
+      },
+      pg_mem: {
+        badge: 'PG 16 · 会话与记忆 (4 表)', title: 'threads / thread_turns / memory_items / run_compactions',
+        file: 'apps/api/src/db/{pg-thread-store,pg-memory-store}.ts',
+        desc: 'memory_items 内置 content_tsv GIN 全文索引与 embedding_json 向量，租户级部分唯一索引 uq_memory_items_tenant_resource_idempotency 防重复沉淀。',
+        code: `ON CONFLICT (tenant_id, resource_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING`,
+        wires: ['w17'], tone: 'purple'
       }
     };
 
     const viewSummaries = {
       all: {
-        badge: '全景视图 (M1–M8)', title: 'agent-infra-from-scratch 完整生产级多租户 Agent Infrastructure',
-        file: 'packages/core + apps/api (100 源码文件 · 16 表 · 27 路由 · 45 测试文件 / 322 测试)',
-        desc: '完整覆盖模块 1–8：从无状态接入/离线 AuthN/5 角色 RBAC、原子准入与 PgScheduler 防饿死公平调度、7 态 Worker 集群，到上下文压缩/FGA/HITL/OS 进程树沙箱与 PostgreSQL 16 权威账本。',
-        code: `MODE=single  -> 单进程（内存 / PG 16 持久恢复）\nMODE=api     -> 无状态 HTTP/SSE 网关（强制 DATABASE_URL）\nMODE=worker  -> 无状态公平抢单执行池（水平扩展）`,
-        edges: ['e1','e2','e3','e4','e5','e6','e7','e8','e9','e10']
+        badge: '全景视图 (M1–M8)', title: 'agent-infra-from-scratch 生产级多租户 Agent Infrastructure',
+        file: 'packages/core + apps/api (100 源码文件 · 16 表 · 27 路由 · 45 文件 / 322 测试)',
+        desc: '三大垂直平面（接入治理 / 公平调度与 Worker 池 / Core 执行与沙箱隔离）正交接入底部 PostgreSQL 16 权威中枢与 LISTEN/NOTIFY 门铃总线，零交叉总线清晰表达读写与唤醒流向。',
+        code: `MODE=single | api | worker\nnode scripts/verify.mjs -> 100 文件 <=1000 行 | 45/45 测试文件 (322/322) | 3 平台 CI`,
+        wires: [], tone: 'blue'
       },
       auth: {
         badge: '视角：鉴权与隔离 (M8)', title: '离线双凭证 AuthN + 5 角色 RBAC + FGA/ABAC + 16 表租户隔离',
         file: 'auth.ts + authorization.ts + tenant-auth-routes.ts + pg-authz-audit-store.ts',
-        desc: '零外部 IdP 依赖：API Key SHA-256 与 HS256 JWT 在入口校验，12 类跨租户访问返回 404，执行期 FGA 策略按 Explicit-Deny > Approval > Allow > Default-Deny 裁决并写入围栏审计表。',
-        code: `// 跨节点热更新零延迟：\n// PUT /tenants/:id/quota | POST .../api-keys/:keyId/revoke | POST .../policies`,
-        edges: ['e1','e2','e3','e9']
+        desc: '零外部 IdP 依赖：API Key SHA-256 与 HS256 JWT 在入口校验，12 类跨租户访问统一 404，执行期 FGA 策略按 Explicit-Deny > Approval > Allow > Default-Deny 裁决并写入围栏审计表。',
+        code: `X-API-Key / Bearer JWT -> RBAC(13 权限) -> tenant_quota -> FGA Gate -> authz_audit_logs`,
+        wires: ['w1','w2','w3','w11','w17'], tone: 'purple'
       },
       sched: {
-        badge: '视角：准入与公平调度 (M4/M8)', title: '原子准入配额 + PgScheduler 防饿死防死锁公平调度 + 门铃唤醒',
+        badge: '视角：准入与公平调度 (M4/M8)', title: '单事务原子配额 + PgScheduler 防饿死防死锁 + 门铃唤醒',
         file: 'fair-scheduling.ts + pg-scheduler.ts + worker-runtime.ts + event-bus.ts',
-        desc: '入口单事务租户锁 0 穿透；执行层按有效调度分抢单，噪声租户满载不阻塞他租户，低优老化不饿死；两阶段锁根除 40P01 死锁；槽位释放同事务 pg_notify 秒级唤醒。',
-        code: `// SIGKILL 故障转移：租约过期后 activeInFlight 自动剔除，不自锁租户并发配额`,
-        edges: ['e3','e4','e5','e10']
+        desc: '入口 tenant_quota 锁 0 穿透写入 PG 16 并触发 NOTIFY run_available；PgScheduler 两阶段锁抢单消除 40P01 死锁，噪声租户不阻塞他租户，低优老化不饿死。',
+        code: `TX 写入 -> pg_notify('run_available') -> PgScheduler 两阶段锁抢单 -> WorkerRuntime 心跳`,
+        wires: ['w4','w5','w11','w12','w13','w14','w15'], tone: 'amber'
       },
       exec: {
-        badge: '视角：执行循环 / HITL / 沙箱 (M1/M5/M6)', title: '4 道工具闸门 + HITL 挂起释槽 + Node --permission 进程树沙箱',
+        badge: '视角：循环 / HITL / 沙箱 (M1/M5/M6)', title: '4 道工具闸门 + HITL 挂起释槽 + Node --permission 沙箱',
         file: 'loop.ts + process-sandbox.ts + pg-approval-store.ts + pg-sandbox-audit-store.ts',
-        desc: '工具先过 Zod 与 FGA，再经 HITL 挂起（释放 Worker 槽位、固定锁序防死锁），最终在 Node --permission 独立 OS 子进程树中隔离运行并受围栏审计保护。',
-        code: `Zod 校验 -> FGA 策略 -> HITL 审批(恢复重检 FGA) -> OS 沙箱执行`,
-        edges: ['e6','e8','e9']
+        desc: 'WorkerExecutor 装载恢复状态进入 Core 循环，依次经 Zod / FGA / HITL / OS 进程树沙箱或外部幂等边界，全部审计经围栏落库。',
+        code: `Zod 校验 -> FGA 策略 -> HITL 挂起(恢复重检 FGA) -> OS 进程树沙箱 / 外部写幂等`,
+        wires: ['w5','w7','w8','w9','w10','w14','w15','w16','w17'], tone: 'purple'
       },
       mem: {
         badge: '视角：会话与长期记忆 (M7)', title: 'Thread 串行自愈 + 双水位 Single-Flight 压缩 + 离线混合记忆',
         file: 'context-manager.ts + memory.ts + pg-thread-store.ts + pg-memory-store.ts',
-        desc: 'Thread per-thread 锁串行互斥且崩溃自愈；原子分组不拆工具调用，软阈值后台预压缩、硬上限合流；64 维哈希向量 + tsvector GIN 混合检索，终态按严格围栏顺序沉淀。',
-        code: `终态顺序：upsertMemory(fence) -> completeTurn(fence) -> transition('completed')`,
-        edges: ['e3','e7','e9']
+        desc: 'Thread per-thread 锁串行绑定且崩溃自愈；原子分组不拆工具调用，软阈值后台预压缩、硬上限合流；混合向量+全文检索，终态严格按围栏顺序沉淀。',
+        code: `upsertMemory(fence) -> completeTurn(fence) -> transition('completed') -> CAS 滚动摘要`,
+        wires: ['w3','w6','w9','w11','w17'], tone: 'purple'
       },
       pg: {
-        badge: '视角：PostgreSQL 16 权威中枢 (M3–M8)', title: '16 表 O(N) 增量账本 + clock_timestamp() + LISTEN/NOTIFY 门铃',
+        badge: '视角：PG 16 权威中枢 (M3–M8)', title: '16 表 O(N) 增量账本 + clock_timestamp() + LISTEN/NOTIFY',
         file: 'apps/api/src/db/{schema,pg-run-store,pg-scheduler,pg-side-effects}.ts',
-        desc: '单一权威时钟消除节点时钟漂移；所有子表写路径复用 withFencedChildTransaction 对 runs 加 FOR SHARE 校验活跃租约与 fencing_token，杜绝僵尸 Worker 脏写。',
-        code: `6 执行表 + 2 审批/沙箱表 + 4 会话/记忆表 + 4 租户/治理表 = 16 表`,
-        edges: ['e9','e10']
+        desc: '全库 16 表围绕 runs 父表构建，子表写路径复用 withFencedChildTransaction (runs FOR SHARE) 阻止失租僵尸脏写；门铃总线实现跨节点实时唤醒。',
+        code: `4 租户治理表 + 门铃总线 + 6 核心执行表 + 2 审批/沙箱表 + 4 会话/记忆表 = 16 表`,
+        wires: ['w11','w12','w13','w14','w15','w16','w17'], tone: 'teal'
       }
     };
 
+    const markerByTone = { blue: 'url(#arrBlue)', teal: 'url(#arrTeal)', purple: 'url(#arrPurple)', amber: 'url(#arrAmber)' };
     const cards = [...document.querySelectorAll('.card-group')];
-    const edges = [...document.querySelectorAll('.edge')];
+    const wires = [...document.querySelectorAll('.wire[id]')];
     const tabs = [...document.querySelectorAll('.tab')];
     const viewOrder = tabs.map(t => t.dataset.view);
     const insBadge = document.getElementById('insBadge');
@@ -456,6 +585,22 @@
       insCode.textContent = info.code;
     }
 
+    function applyWires(activeIds, dimRest, tone) {
+      const m = markerByTone[tone] || 'url(#arrBlue)';
+      wires.forEach(w => {
+        const on = activeIds.includes(w.id);
+        w.classList.remove('active', 'dim', 'amber', 'teal', 'purple');
+        if (on) {
+          w.classList.add('active');
+          if (tone && tone !== 'blue') w.classList.add(tone);
+          w.setAttribute('marker-end', m);
+        } else {
+          if (dimRest) w.classList.add('dim');
+          w.setAttribute('marker-end', 'url(#arr)');
+        }
+      });
+    }
+
     function applyView(view) {
       currentView = view;
       tabs.forEach(t => t.classList.toggle('active', t.dataset.view === view));
@@ -465,12 +610,7 @@
         c.classList.toggle('active', view !== 'all' && match);
         c.classList.toggle('dim', !match);
       });
-      edges.forEach(e => {
-        const on = view !== 'all' && summary.edges.includes(e.id);
-        e.classList.toggle('active', on);
-        e.classList.toggle('dim', view !== 'all' && !on);
-        e.setAttribute('marker-end', on ? 'url(#arrOn)' : 'url(#arr)');
-      });
+      applyWires(summary.wires, view !== 'all', summary.tone);
       setInspector(summary);
     }
 
@@ -481,12 +621,7 @@
         c.classList.toggle('active', c.dataset.id === id);
         c.classList.toggle('dim', c.dataset.id !== id);
       });
-      edges.forEach(e => {
-        const on = info.edges.includes(e.id);
-        e.classList.toggle('active', on);
-        e.classList.toggle('dim', !on);
-        e.setAttribute('marker-end', on ? 'url(#arrOn)' : 'url(#arr)');
-      });
+      applyWires(info.wires, true, info.tone);
       setInspector(info);
     }
 
