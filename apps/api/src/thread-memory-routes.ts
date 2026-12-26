@@ -1,9 +1,11 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
+import type { AuthPrincipal } from '@agent-infra/core';
 import type { RunController } from './distributed/distributed-run-manager.js';
 import { MAX_LIST_LIMIT, type MemoryStore } from './memory-store.js';
 import type { CreateRunInput } from './run-manager.js';
 import type { RunRecord } from './run-store.js';
+import { requirePermission } from './tenant-auth-routes.js';
 import type { ThreadStore } from './thread-store.js';
 
 const CreateThreadBodySchema = z.object({
@@ -41,6 +43,7 @@ export interface ThreadAndMemoryRouteContext {
   method: string;
   url: URL;
   pathname: string;
+  principal: AuthPrincipal;
   manager: RunController;
   threadStore?: ThreadStore;
   memoryStore?: MemoryStore;
@@ -84,6 +87,7 @@ export async function handleThreadAndMemoryRoutes(
     method,
     url,
     pathname,
+    principal,
     manager,
     threadStore,
     memoryStore,
@@ -94,35 +98,38 @@ export async function handleThreadAndMemoryRoutes(
 
   // Thread routes
   if (method === 'POST' && pathname === '/threads') {
+    if (!requirePermission(principal, 'threads:create', res, sendJson)) return true;
     if (!threadStore) {
       sendJson(res, 501, { error: 'Thread store is not configured on this server' });
       return true;
     }
     const body = await parseValidatedBody(req, res, CreateThreadBodySchema, sendJson, readJsonBody);
     if (!body) return true;
-    const thread = await threadStore.createThread(body);
+    const thread = await threadStore.createThread({ ...body, tenantId: principal.tenantId });
     sendJson(res, 201, { thread });
     return true;
   }
 
   const threadRunsMatch = /^\/threads\/([^/]+)\/runs$/.exec(pathname);
   if (method === 'GET' && threadRunsMatch) {
+    if (!requirePermission(principal, 'threads:read', res, sendJson)) return true;
     if (!threadStore) {
       sendJson(res, 501, { error: 'Thread store is not configured on this server' });
       return true;
     }
     const threadId = decodeURIComponent(threadRunsMatch[1]!);
-    const thread = await threadStore.getThread(threadId);
+    const thread = await threadStore.getThread(threadId, principal.tenantId);
     if (!thread) {
       sendJson(res, 404, { error: `Thread "${threadId}" not found` });
       return true;
     }
-    const turns = await threadStore.listTurns(threadId);
+    const turns = await threadStore.listTurns(threadId, principal.tenantId);
     sendJson(res, 200, { threadId, turns });
     return true;
   }
 
   if (method === 'POST' && threadRunsMatch) {
+    if (!requirePermission(principal, 'runs:create', res, sendJson)) return true;
     if (!threadStore) {
       sendJson(res, 501, { error: 'Thread store is not configured on this server' });
       return true;
@@ -136,9 +143,13 @@ export async function handleThreadAndMemoryRoutes(
     try {
       result = await threadStore.reserveAndCreateRun({
         threadId,
+        tenantId: principal.tenantId,
         userPrompt: body.userPrompt,
         createRun: async () => {
-          const run = await manager.createRun(body, { deferStart: true });
+          const run = await manager.createRun(
+            { ...body, tenantId: principal.tenantId, principal },
+            { deferStart: true },
+          );
           createdRun = run;
           return run;
         },
@@ -146,7 +157,7 @@ export async function handleThreadAndMemoryRoutes(
     } catch (err) {
       if (createdRun) {
         try {
-          await manager.cancelRun(createdRun.runId);
+          await manager.cancelRun(createdRun.runId, principal.tenantId);
         } catch (cleanupErr) {
           console.error(
             `[thread-memory-routes] failed to cancel orphan run "${createdRun.runId}":`,
@@ -189,12 +200,13 @@ export async function handleThreadAndMemoryRoutes(
 
   const archiveThreadMatch = /^\/threads\/([^/]+)\/archive$/.exec(pathname);
   if (method === 'POST' && archiveThreadMatch) {
+    if (!requirePermission(principal, 'threads:archive', res, sendJson)) return true;
     if (!threadStore) {
       sendJson(res, 501, { error: 'Thread store is not configured on this server' });
       return true;
     }
     const threadId = decodeURIComponent(archiveThreadMatch[1]!);
-    const result = await threadStore.archiveThread(threadId);
+    const result = await threadStore.archiveThread(threadId, principal.tenantId);
     if (result.kind === 'not_found') {
       sendJson(res, 404, { error: `Thread "${threadId}" not found` });
       return true;
@@ -212,12 +224,13 @@ export async function handleThreadAndMemoryRoutes(
 
   const getThreadMatch = /^\/threads\/([^/]+)$/.exec(pathname);
   if (method === 'GET' && getThreadMatch) {
+    if (!requirePermission(principal, 'threads:read', res, sendJson)) return true;
     if (!threadStore) {
       sendJson(res, 501, { error: 'Thread store is not configured on this server' });
       return true;
     }
     const threadId = decodeURIComponent(getThreadMatch[1]!);
-    const thread = await threadStore.getThread(threadId);
+    const thread = await threadStore.getThread(threadId, principal.tenantId);
     if (!thread) {
       sendJson(res, 404, { error: `Thread "${threadId}" not found` });
       return true;
@@ -228,18 +241,20 @@ export async function handleThreadAndMemoryRoutes(
 
   // Memory routes
   if (method === 'POST' && pathname === '/memories') {
+    if (!requirePermission(principal, 'memories:write', res, sendJson)) return true;
     if (!memoryStore) {
       sendJson(res, 501, { error: 'Memory store is not configured on this server' });
       return true;
     }
     const body = await parseValidatedBody(req, res, UpsertMemoryBodySchema, sendJson, readJsonBody);
     if (!body) return true;
-    const result = await memoryStore.upsertMemory(body);
+    const result = await memoryStore.upsertMemory({ ...body, tenantId: principal.tenantId });
     sendJson(res, 201, { memory: result.record, deduplicated: result.deduplicated });
     return true;
   }
 
   if (method === 'POST' && pathname === '/memories/search') {
+    if (!requirePermission(principal, 'memories:read', res, sendJson)) return true;
     if (!memoryStore) {
       sendJson(res, 501, { error: 'Memory store is not configured on this server' });
       return true;
@@ -252,12 +267,13 @@ export async function handleThreadAndMemoryRoutes(
       readJsonBody,
     );
     if (!body) return true;
-    const hits = await memoryStore.searchMemories(body);
+    const hits = await memoryStore.searchMemories({ ...body, tenantId: principal.tenantId });
     sendJson(res, 200, { resourceId: body.resourceId, hits });
     return true;
   }
 
   if (method === 'GET' && pathname === '/memories') {
+    if (!requirePermission(principal, 'memories:read', res, sendJson)) return true;
     if (!memoryStore) {
       sendJson(res, 501, { error: 'Memory store is not configured on this server' });
       return true;
@@ -285,6 +301,7 @@ export async function handleThreadAndMemoryRoutes(
     }
 
     const memories = await memoryStore.listMemories({
+      tenantId: principal.tenantId,
       resourceId,
       ...(threadId !== undefined ? { threadId } : {}),
       includeExpired,
@@ -296,12 +313,13 @@ export async function handleThreadAndMemoryRoutes(
 
   const deleteMemoryMatch = /^\/memories\/([^/]+)$/.exec(pathname);
   if (method === 'DELETE' && deleteMemoryMatch) {
+    if (!requirePermission(principal, 'memories:delete', res, sendJson)) return true;
     if (!memoryStore) {
       sendJson(res, 501, { error: 'Memory store is not configured on this server' });
       return true;
     }
     const memoryId = decodeURIComponent(deleteMemoryMatch[1]!);
-    const deleted = await memoryStore.deleteMemory(memoryId);
+    const deleted = await memoryStore.deleteMemory(memoryId, principal.tenantId);
     if (!deleted) {
       sendJson(res, 404, { error: `Memory "${memoryId}" not found` });
       return true;
