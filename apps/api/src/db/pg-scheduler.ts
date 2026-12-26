@@ -205,7 +205,10 @@ export class PgScheduler {
       throw new Error(`leaseMs must be > 0, got ${leaseMs}`);
     }
 
-    const committed = await this.ctx.withTransaction('claimNextRun', workerId, async client => {
+    const firstPass = await this.ctx.withTransaction<{
+      claimed: ClaimedRun | null;
+      firstSkippedTenantId?: string;
+    }>('claimNextRun', workerId, async client => {
       const candidatesRes = await client.query<{ tenant_id: string }>(
         `
         WITH active_counts AS (
@@ -275,7 +278,7 @@ export class PgScheduler {
       );
 
       if (candidatesRes.rows.length === 0) {
-        return null;
+        return { claimed: null };
       }
 
       let firstSkippedTenantId: string | undefined;
@@ -293,19 +296,24 @@ export class PgScheduler {
         }
         const claimed = await this.claimRunForTenant(client, tenantId, workerId, leaseMs);
         if (claimed) {
-          return claimed;
+          return { claimed };
         }
       }
 
-      if (firstSkippedTenantId !== undefined) {
-        await client.query(`SELECT pg_advisory_xact_lock(hashtext('tenant_claim'), hashtext($1))`, [
-          firstSkippedTenantId,
-        ]);
-        return this.claimRunForTenant(client, firstSkippedTenantId, workerId, leaseMs);
-      }
-
-      return null;
+      return { claimed: null, firstSkippedTenantId };
     });
+
+    // 退出首轮事务释放所有非阻塞锁后，再开独立短事务对首个被跳过的租户阻塞重试，消除 AB-BA 死锁。
+    let committed = firstPass.claimed;
+    if (!committed && firstPass.firstSkippedTenantId !== undefined) {
+      const retryTenantId = firstPass.firstSkippedTenantId;
+      committed = await this.ctx.withTransaction('claimNextRunRetry', workerId, async client => {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtext('tenant_claim'), hashtext($1))`, [
+          retryTenantId,
+        ]);
+        return this.claimRunForTenant(client, retryTenantId, workerId, leaseMs);
+      });
+    }
 
     if (committed) {
       this.ctx.emitEvent(committed.run.runId, committed.event);

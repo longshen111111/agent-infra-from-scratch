@@ -528,4 +528,112 @@ describe('PgRunStore + PgScheduler fair scheduling & admission quota (real PG 16
       await listener.end();
     }
   });
+
+  it('avoids AB-BA deadlock (40P01) when two workers hold different tenant_claim locks for saturated tenants and enter blocking retry', async () => {
+    await tenantStore.createTenant({ tenantId: 't_ab_1', maxConcurrentRuns: 1 });
+    await tenantStore.createTenant({ tenantId: 't_ab_2', maxConcurrentRuns: 1 });
+
+    await runStore.createRunWithEvent({
+      record: makeRunRecord('run_ab_1_q', {
+        tenantId: 't_ab_1',
+        priority: 10,
+        createdAt: '2026-07-01T10:00:00.000Z',
+        updatedAt: '2026-07-01T10:00:00.000Z',
+      }),
+    });
+    await runStore.createRunWithEvent({
+      record: makeRunRecord('run_ab_2_q', {
+        tenantId: 't_ab_2',
+        priority: 10,
+        createdAt: '2026-07-01T10:00:01.000Z',
+        updatedAt: '2026-07-01T10:00:01.000Z',
+      }),
+    });
+
+    const w1Scanned = createDeferred();
+    const w2Scanned = createDeferred();
+    const saturated = createDeferred();
+    const w1LockedA = createDeferred();
+    const w2LockedB = createDeferred();
+
+    const wrapPoolForWorker = (worker: 'w1' | 'w2'): Pool =>
+      new Proxy(pool, {
+        get(target, prop, receiver) {
+          if (prop !== 'connect') {
+            return Reflect.get(target, prop, receiver);
+          }
+          return async () => {
+            const client = await target.connect();
+            return new Proxy(client, {
+              get(cTarget, cProp, cReceiver) {
+                if (cProp !== 'query') {
+                  return Reflect.get(cTarget, cProp, cReceiver);
+                }
+                return async (...args: unknown[]) => {
+                  const sql = typeof args[0] === 'string' ? args[0] : '';
+                  const params = Array.isArray(args[1]) ? args[1] : [];
+
+                  if (sql.includes('FROM claimable')) {
+                    const res = await (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                    if (worker === 'w1') {
+                      w1Scanned.resolve();
+                    } else {
+                      w2Scanned.resolve();
+                    }
+                    await saturated.promise;
+                    return res;
+                  }
+
+                  if (sql.includes('pg_try_advisory_xact_lock')) {
+                    const tenantId = String(params[0]);
+                    if (worker === 'w1' && tenantId === 't_ab_1') {
+                      const res = await (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                      w1LockedA.resolve();
+                      return res;
+                    }
+                    if (worker === 'w2' && tenantId === 't_ab_1') {
+                      await w1LockedA.promise;
+                      return (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                    }
+                    if (worker === 'w2' && tenantId === 't_ab_2') {
+                      const res = await (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                      w2LockedB.resolve();
+                      return res;
+                    }
+                    if (worker === 'w1' && tenantId === 't_ab_2') {
+                      await w2LockedB.promise;
+                      return (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                    }
+                  }
+
+                  return (cTarget.query as (...a: unknown[]) => Promise<unknown>)(...args);
+                };
+              },
+            });
+          };
+        },
+      });
+
+    const w1Store = new PgRunStore({ pool: wrapPoolForWorker('w1') });
+    const w2Store = new PgRunStore({ pool: wrapPoolForWorker('w2') });
+
+    const p1 = w1Store.claimNextRun({ workerId: 'worker-ab-1', leaseMs: 30_000 });
+    const p2 = w2Store.claimNextRun({ workerId: 'worker-ab-2', leaseMs: 30_000 });
+
+    await Promise.all([w1Scanned.promise, w2Scanned.promise]);
+    // Saturate both tenants after both workers scanned them as claimable
+    await pool.query(
+      `INSERT INTO runs (
+         run_id, tenant_id, priority, status, user_prompt, last_seq, step_count,
+         created_at, updated_at, lease_owner, lease_expires_at, fencing_token, attempt_count, max_attempts
+       ) VALUES
+         ('run_ab_1_active', 't_ab_1', 0, 'running', 'busy', 1, 0, clock_timestamp(), clock_timestamp(), 'other-1', clock_timestamp() + interval '60 seconds', 1, 1, 3),
+         ('run_ab_2_active', 't_ab_2', 0, 'running', 'busy', 1, 0, clock_timestamp(), clock_timestamp(), 'other-2', clock_timestamp() + interval '60 seconds', 1, 1, 3)`,
+    );
+    saturated.resolve();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1).toBeNull();
+    expect(r2).toBeNull();
+  });
 });
