@@ -401,6 +401,7 @@ describe('PgRunStore + pg-approval-store (real PostgreSQL)', () => {
       const aprId = `apr_race_${i}`;
       await createQueuedRun(id);
       const c = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+      expect(c?.run.runId).toBe(id);
       await store.suspendRunForApproval({
         runId: id,
         approvalId: aprId,
@@ -425,7 +426,65 @@ describe('PgRunStore + pg-approval-store (real PostgreSQL)', () => {
       expect(cancelWon !== decideWon).toBe(true);
       expect((await store.getRun(id))?.status).toBe(cancelWon ? 'cancelled' : 'queued');
       expect((await store.getApproval(aprId))?.status).toBe(cancelWon ? 'cancelled' : 'approved');
+      if (decideWon) {
+        const cleanup = await store.transitionRunWithEvent({
+          runId: id,
+          expectedStatuses: ['queued'],
+          to: 'cancelled',
+          eventType: 'run.cancelled',
+          eventPayload: { status: 'cancelled', reason: 'race_cleanup' },
+        });
+        expect(cleanup?.applied).toBe(true);
+        expect(cleanup?.run.status).toBe('cancelled');
+      }
     }
+  });
+
+  it('claims the newly created run after cleaning up a run requeued by decideApproval', async () => {
+    await createQueuedRun('run_t5_requeue_prev');
+    const c1 = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+    expect(c1?.run.runId).toBe('run_t5_requeue_prev');
+    await store.suspendRunForApproval({
+      runId: 'run_t5_requeue_prev',
+      approvalId: 'apr_requeue_prev',
+      step: 1,
+      toolCallId: 'tc_requeue_prev',
+      toolName: 'create_ticket',
+      arguments: {},
+      fence: c1!.fence,
+    });
+
+    const decided = await store.decideApproval({
+      approvalId: 'apr_requeue_prev',
+      decision: 'approved',
+      decidedBy: 'ops',
+    });
+    expect(decided.kind).toBe('applied');
+    expect((await store.getRun('run_t5_requeue_prev'))?.status).toBe('queued');
+
+    const cleanup = await store.transitionRunWithEvent({
+      runId: 'run_t5_requeue_prev',
+      expectedStatuses: ['queued'],
+      to: 'cancelled',
+      eventType: 'run.cancelled',
+      eventPayload: { status: 'cancelled', reason: 'race_cleanup' },
+    });
+    expect(cleanup?.applied).toBe(true);
+    expect(cleanup?.run.status).toBe('cancelled');
+
+    await createQueuedRun('run_t5_requeue_next');
+    const c2 = await store.claimNextRun({ workerId: 'w1', leaseMs: 10_000 });
+    expect(c2?.run.runId).toBe('run_t5_requeue_next');
+    const suspendedNext = await store.suspendRunForApproval({
+      runId: 'run_t5_requeue_next',
+      approvalId: 'apr_requeue_next',
+      step: 1,
+      toolCallId: 'tc_requeue_next',
+      toolName: 'create_ticket',
+      arguments: {},
+      fence: c2!.fence,
+    });
+    expect(suspendedNext.run.status).toBe('waiting_approval');
   });
 
   it('reapExpiredApprovals expires overdue approvals, fails waiting_approval runs, and rejects late decisions', async () => {
