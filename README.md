@@ -187,31 +187,6 @@ DATABASE_URL=postgresql://agent_infra:agent_infra_dev@127.0.0.1:5432/agent_infra
 npm run dev
 ```
 
-**环境变量说明**
-
-| 变量名 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `MODE` | `single` | 运行模式：`single`（单进程）、`api`（无状态 HTTP/SSE 网关）、`worker`（独立调度执行器）；`api`/`worker` 强制要求 `DATABASE_URL` |
-| `HOST` / `PORT` | `127.0.0.1` / `3000` | HTTP 服务监听地址与端口（`single` / `api` 模式生效） |
-| `DATABASE_URL` | 未设置（`single` 走内存模式） | PostgreSQL 16 连接串；`single` 下启用 16 表持久模式，`api` / `worker` 下必填 |
-| `TEST_DATABASE_URL` | `postgresql://agent_infra:agent_infra_dev@127.0.0.1:5432/agent_infra` | 覆盖 `verify` 与 PG 集成测试使用的数据库连接串（优先 `TEST_DATABASE_URL` → `DATABASE_URL`） |
-| `AUTH_MODE` | `disabled` | `disabled`（默认单租户 `default` + `platform_admin` 兼容基线）或 `required`（强制 API Key / HS256 JWT、RBAC、FGA 与准入配额） |
-| `AUTH_JWT_SECRET` | 未设置 | HS256 JWT 验签密钥；`single`/`api` 在 `AUTH_MODE=required` 下必填且长度 `>= 16` |
-| `DEMO_STEP_DELAY_MS` | `1200` | 演示模型与工具每步模拟耗时（毫秒） |
-| `DEMO_SANDBOX` | 未启用（`1` 启用） | 设为 `1` 时演示工具 `read_logs` 运行在 `ProcessSandboxBackend` 隔离进程中 |
-| `APPROVAL_TIMEOUT_MS` | 未设置 | 默认 HITL 人工审批超时时间（毫秒） |
-| `SINGLE_MAX_CONCURRENCY` | 未限制 | `MODE=single` 下的全局并发槽位上限（启用单机公平调度队列） |
-| `FAIR_SCHEDULING_AGING_INTERVAL_MS` | `5000` | 公平调度等待老化每 +1 分的间隔毫秒数 |
-| `FAIR_SCHEDULING_MAX_AGING_BOOST` | `20` | 等待老化最大加分上限（正整数） |
-| `FAIR_SCHEDULING_PENALTY` | `2` | 租户每单位 `activeInFlight / schedulingWeight` 的公平份额扣分权重（非负整数） |
-| `WORKER_ID` | 自动生成 | `MODE=worker` 进程唯一标识 |
-| `WORKER_MAX_CONCURRENCY` | `4` | 单个 Worker 进程最大并发执行槽位数 |
-| `WORKER_LEASE_MS` | `15000` | Worker 任务租约时长（毫秒） |
-| `WORKER_REAPER_INTERVAL_MS` | `5000` | Reaper 扫描过期租约与超时审批单的周期（毫秒） |
-| `WORKER_GRACEFUL_SHUTDOWN_MS` | `10000` | `SIGTERM`/`SIGINT` 优雅停机等待在途任务收尾的最大时长（毫秒） |
-| `SSE_FALLBACK_POLL_MS` | `2000` | `MODE=api` 分布式 SSE 游标排空泵兜底轮询周期（毫秒） |
-| `EXTERNAL_TICKET_BASE_URL` | 未设置 | 可选：配置后为 Worker 挂载非事务外部工单幂等演示工具 |
-
 ### 3. HTTP / SSE 路由一览（共 27 条）与 `curl` 联调示例
 
 #### Run、SSE、审批与审计路由（9 条）
