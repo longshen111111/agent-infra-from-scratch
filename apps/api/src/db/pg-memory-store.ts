@@ -133,7 +133,7 @@ export class PgMemoryStore implements MemoryStore {
             created_at, updated_at, expires_at
           )
           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
-          ON CONFLICT (resource_id, idempotency_key) WHERE idempotency_key IS NOT NULL
+          ON CONFLICT (tenant_id, resource_id, idempotency_key) WHERE idempotency_key IS NOT NULL
           DO NOTHING
           RETURNING ${MEMORY_COLUMNS}
           `,
@@ -161,7 +161,7 @@ export class PgMemoryStore implements MemoryStore {
           `
           SELECT ${MEMORY_COLUMNS}
           FROM memory_items
-          WHERE resource_id = $1 AND idempotency_key = $2
+          WHERE tenant_id = 'default' AND resource_id = $1 AND idempotency_key = $2
           `,
           [valid.resourceId, valid.idempotencyKey],
         );

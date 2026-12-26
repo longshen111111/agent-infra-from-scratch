@@ -223,6 +223,7 @@ describe('PgSandboxAuditStore + schema + HTTP /runs/:id/sandbox-executions (real
       'started_at',
       'finished_at',
       'created_at',
+      'tenant_id',
     ]);
     // Audit table must never persist raw args, stdout, stderr, or env values
     expect(colNames).not.toContain('args');
