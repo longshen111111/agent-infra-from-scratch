@@ -87,18 +87,18 @@
   - 预计改动文件：`apps/api/src/fair-scheduling-single.test.ts`
   - 完成标准：`for i in 1 2 3 4 5; do npx vitest run apps/api/src/fair-scheduling-single.test.ts || exit 1; done` 与 `node scripts/verify.mjs` 退出码均为 0；在不删断言、不加 sleep 的前提下消除 `A1`/`A2` 同毫秒同优先级随机 `runId` 竞态（明确区分两者优先级或断言允许 `A1`/`A2` 任一先占单槽位，同时严格断言 Tenant A 活跃并发永不超过 1 且 Tenant B 立即占第 2 槽位零阻塞），确保确定性 100% 通过。
 
-- [>] **T7** 实现统一 AuthN/RBAC 守卫、跨租户 HTTP/SSE 隔离与 10 条租户/密钥/策略/审计路由（AC-4）（`dev-1`）
+- [x] **T7** 实现统一 AuthN/RBAC 守卫、跨租户 HTTP/SSE 隔离与 10 条租户/密钥/策略/审计路由（AC-4）（`dev-1`，`25e2118`）
   - 登记：`apps/api/src/fair-scheduling-single.test.ts:114-120` 既有同毫秒同优随机 `runId` 抖动（已单独拆出 `T5-fix` 处理）。
   - 依赖：T3c, T5（可与 T6 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/tenant-auth-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/multi-tenant-http-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/multi-tenant-http-single.test.ts apps/api/src/run-api.test.ts apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；完整实现 `PRD.md` §3.4 10 条新路由与全部既有路由的 AuthN/RBAC/跨租户隔离（含 `CreateRunBodySchema.priority`、严禁 URL query 传凭证、`decidedBy` 防伪造、禁止非 `platform_admin` 签发 `platform_admin` 密钥、全部 401/403/404/409/429/501 错误严格匹配 §3.5 原文，以及 Thread 提交遇准入拒单零污染 Thread）；通过 AC-4 全量单机 HTTP/SSE 端到端测试（覆盖全部 12 类跨租户 404 路由、同 `resourceId` 记忆隔离与动态 FGA 策略 + SSE `tool.authorization` + `/authz-audits` 查询）。
 
-- [ ] **T8** 真实 PostgreSQL 16 双无状态 API + 多 Worker 分布式多租户与公平调度验收（AC-5）
+- [>] **T8** 真实 PostgreSQL 16 双无状态 API + 多 Worker 分布式多租户与公平调度验收（AC-5）（`dev-2`）
   - 依赖：T6, T7
   - 预计改动文件：`apps/api/src/multi-tenant-distributed.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 + 双无状态 API（`API-1`/`API-2`）+ 多独立 Worker 集群上完整验证 AC-5 全部 4 项场景：跨节点租户注册/密钥吊销/配额与 FGA 策略热更新零延迟一致、跨双 API 并发洪峰命中 `maxQueuedRuns`/`maxRunsPerMinute` 零穿透与跨节点 SSE 404 隔离、噪声租户满载下他租户零阻塞 + 槽位释放 `pg_notify('run_available')` 秒级唤醒 + 老化防饿死，以及真实子进程 `SIGKILL` 故障转移（`maxConcurrentRuns=1` 不自锁、Worker-2 沿用 `runs.principal_json` 执行 FGA 完成、失租僵尸 Worker-1 向 `authz_audit_logs` 写入零脏行）。
 
-- [ ] **T9** `main.ts` 三模式贯通多租户 AuthN/FGA/公平调度装配、导出汇总与全量门禁验收（AC-6）
+- [>] **T9** `main.ts` 三模式贯通多租户 AuthN/FGA/公平调度装配、导出汇总与全量门禁验收（AC-6）（`dev-3`）
   - 依赖：T6, T7（与 T8 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/main.ts`, `apps/api/src/index.ts`, `apps/api/src/multi-tenant-main.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-main.test.ts apps/api/src/thread-memory-main.test.ts apps/api/src/sandbox-main.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证 `validateRuntimeModeConfig` 对非法 `AUTH_MODE` 与 `AUTH_MODE=required` 缺/短 `AUTH_JWT_SECRET` 按 §3.5 原文 Fail-Fast 抛错并支持可选公平调度与单机并发环境变量；验证 `startRuntime` 在 `single`（内存 & PG 16、`disabled` & `required`）、`api`、`worker` 三模式完整装配 `TenantStore`/`AuthzAuditStore`/`CompositeAuthenticator`/动态 `DefaultToolPolicyEngine`/公平调度并干净停机，启动日志输出 §3.5 新增 10 行路由及 `16-table durable mode`；`apps/api/src/index.ts` 导出全部新增模块；全量测试与 smoke run 通过，全部手写源码文件 `<= 1000` 行。
