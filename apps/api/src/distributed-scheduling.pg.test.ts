@@ -322,22 +322,26 @@ describe('Module 4 Acceptance: Real PG 16 Distributed Scheduling, Multi-Process 
     expect(validateRuntimeModeConfig({})).toEqual({
       mode: 'single',
       databaseUrl: undefined,
+      authMode: 'disabled',
     });
     expect(validateRuntimeModeConfig({ MODE: 'single' })).toEqual({
       mode: 'single',
       databaseUrl: undefined,
+      authMode: 'disabled',
     });
     expect(
       validateRuntimeModeConfig({ MODE: 'api', DATABASE_URL: 'postgres://127.0.0.1:5432/db' }),
     ).toEqual({
       mode: 'api',
       databaseUrl: 'postgres://127.0.0.1:5432/db',
+      authMode: 'disabled',
     });
     expect(
       validateRuntimeModeConfig({ MODE: 'worker', DATABASE_URL: 'postgres://127.0.0.1:5432/db' }),
     ).toEqual({
       mode: 'worker',
       databaseUrl: 'postgres://127.0.0.1:5432/db',
+      authMode: 'disabled',
     });
 
     expect(() => validateRuntimeModeConfig({ MODE: 'api' })).toThrow(/DATABASE_URL/);
