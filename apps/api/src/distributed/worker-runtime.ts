@@ -6,8 +6,10 @@ import type {
   LanguageModel,
   RetryPolicy,
   ToolDefinition,
+  ToolPolicyEngine,
   ToolSandboxBackend,
 } from '@agent-infra/core';
+import type { AuthzAuditStore } from '../authz-audit.js';
 import { AsyncThreadCompactionRunner, type ThreadSummaryMode } from '../context-assembly.js';
 import type { PgRunStore } from '../db/pg-run-store.js';
 import type { MemoryStore } from '../memory-store.js';
@@ -36,6 +38,8 @@ export interface WorkerRuntimeOptions {
   toolsFactory?: (ctx: WorkerRunContext) => ToolDefinition[];
   sandboxBackend?: ToolSandboxBackend;
   sandboxAuditStore?: SandboxAuditStore;
+  toolPolicyEngine?: ToolPolicyEngine;
+  authzAuditStore?: AuthzAuditStore;
   threadStore?: ThreadStore;
   memoryStore?: MemoryStore;
   contextPolicy?: ContextPolicy;
@@ -166,6 +170,8 @@ export class WorkerRuntime {
       toolsFactory: options.toolsFactory,
       sandboxBackend: options.sandboxBackend,
       sandboxAuditStore: options.sandboxAuditStore,
+      toolPolicyEngine: options.toolPolicyEngine,
+      authzAuditStore: options.authzAuditStore,
       threadStore: options.threadStore,
       memoryStore: options.memoryStore,
       contextPolicy: options.contextPolicy,
