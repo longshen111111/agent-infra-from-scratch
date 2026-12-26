@@ -30,6 +30,22 @@ export function mapLoopEvent(event: LoopProgressEvent): {
           reason: event.reason,
         },
       };
+    case 'tool_authorization':
+      return {
+        type: 'tool.authorization',
+        payload: {
+          step: event.step,
+          toolCallId: event.toolCallId,
+          toolName: event.toolName,
+          tenantId: event.tenantId,
+          subjectId: event.subjectId,
+          decision: event.decision,
+          ...(event.matchedPolicyId !== undefined
+            ? { matchedPolicyId: event.matchedPolicyId }
+            : {}),
+          reason: event.reason,
+        },
+      };
     case 'tool_started':
       return {
         type: 'tool.started',

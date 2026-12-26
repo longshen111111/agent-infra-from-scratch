@@ -1,4 +1,5 @@
 export * from './types.js';
+export * from './authorization.js';
 export * from './sandbox.js';
 export * from './process-sandbox.js';
 export * from './stable-json.js';

@@ -31,6 +31,7 @@ export type RunEventType =
   | 'step.started'
   | 'llm.finished'
   | 'retry.scheduled'
+  | 'tool.authorization'
   | 'tool.started'
   | 'tool.sandbox_started'
   | 'tool.sandbox_killed'
