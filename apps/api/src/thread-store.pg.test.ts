@@ -18,8 +18,9 @@ const SAMPLE_REPORT: DiagnosticReport = {
   evidence: [{ lineNumber: 42, excerpt: 'ERROR timeout waiting for connection' }],
 };
 
-const EXPECTED_12_TABLES = [
+const EXPECTED_16_TABLES = [
   'action_drafts',
+  'authz_audit_logs',
   'checkpoints',
   'memory_items',
   'run_approvals',
@@ -29,8 +30,11 @@ const EXPECTED_12_TABLES = [
   'runs',
   'sandbox_executions',
   'side_effects',
+  'tenant_api_keys',
+  'tenants',
   'thread_turns',
   'threads',
+  'tool_policies',
 ];
 
 function makeRunRecord(runId: string, prompt = 'Diagnose issue'): RunRecord {
@@ -361,7 +365,7 @@ describe('PgThreadStore (real PostgreSQL)', () => {
     return (await runStore.createRunWithEvent({ record: makeRunRecord(runId, prompt) })).run;
   }
 
-  it('ensureSchema idempotently creates all 12 tables and truncateAllTables clears thread tables', async () => {
+  it('ensureSchema idempotently creates all 16 tables and truncateAllTables clears thread tables', async () => {
     await ensureSchema(pool);
     await ensureSchema(pool);
 
@@ -374,7 +378,7 @@ describe('PgThreadStore (real PostgreSQL)', () => {
       ORDER BY table_name
       `,
     );
-    expect(tablesRes.rows.map(r => r.table_name)).toEqual(EXPECTED_12_TABLES);
+    expect(tablesRes.rows.map(r => r.table_name)).toEqual(EXPECTED_16_TABLES);
 
     const thread = await threadStore.createThread({
       resourceId: 'res_schema',
