@@ -93,7 +93,7 @@
   - 预计改动文件：`apps/api/src/tenant-auth-routes.ts`, `apps/api/src/server.ts`, `apps/api/src/thread-memory-routes.ts`, `apps/api/src/multi-tenant-http-single.test.ts`
   - 完成标准：`npx vitest run apps/api/src/multi-tenant-http-single.test.ts apps/api/src/run-api.test.ts apps/api/src/thread-memory-routes.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；完整实现 `PRD.md` §3.4 10 条新路由与全部既有路由的 AuthN/RBAC/跨租户隔离（含 `CreateRunBodySchema.priority`、严禁 URL query 传凭证、`decidedBy` 防伪造、禁止非 `platform_admin` 签发 `platform_admin` 密钥、全部 401/403/404/409/429/501 错误严格匹配 §3.5 原文，以及 Thread 提交遇准入拒单零污染 Thread）；通过 AC-4 全量单机 HTTP/SSE 端到端测试（覆盖全部 12 类跨租户 404 路由、同 `resourceId` 记忆隔离与动态 FGA 策略 + SSE `tool.authorization` + `/authz-audits` 查询）。
 
-- [>] **T8** 真实 PostgreSQL 16 双无状态 API + 多 Worker 分布式多租户与公平调度验收（AC-5）（`dev-2`）
+- [x] **T8** 真实 PostgreSQL 16 双无状态 API + 多 Worker 分布式多租户与公平调度验收（AC-5）（`dev-2`，`252b59c`）
   - 依赖：T6, T7
   - 预计改动文件：`apps/api/src/multi-tenant-distributed.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/multi-tenant-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在真实 PG 16 + 双无状态 API（`API-1`/`API-2`）+ 多独立 Worker 集群上完整验证 AC-5 全部 4 项场景：跨节点租户注册/密钥吊销/配额与 FGA 策略热更新零延迟一致、跨双 API 并发洪峰命中 `maxQueuedRuns`/`maxRunsPerMinute` 零穿透与跨节点 SSE 404 隔离、噪声租户满载下他租户零阻塞 + 槽位释放 `pg_notify('run_available')` 秒级唤醒 + 老化防饿死，以及真实子进程 `SIGKILL` 故障转移（`maxConcurrentRuns=1` 不自锁、Worker-2 沿用 `runs.principal_json` 执行 FGA 完成、失租僵尸 Worker-1 向 `authz_audit_logs` 写入零脏行）。
