@@ -55,7 +55,7 @@
   - 预计改动文件：`apps/api/src/thread-store.ts`, `apps/api/src/db/pg-thread-store.ts`, `apps/api/src/memory-store.ts`, `apps/api/src/db/pg-memory-store.ts`, `apps/api/src/sandbox-audit.ts`, `apps/api/src/db/pg-sandbox-audit-store.ts`, `apps/api/src/context-assembly.ts`, `apps/api/src/tenant-isolation-stores.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/tenant-isolation-stores.pg.test.ts apps/api/src/thread-store.pg.test.ts apps/api/src/memory-store.pg.test.ts apps/api/src/sandbox-audit.pg.test.ts apps/api/src/context-assembly.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；在内存与真实 PG 16 双实现上验证 `ThreadStore`、`MemoryStore`、`SandboxAuditStore` 与 `context-assembly` 默认 `'default'` 租户向后兼容，传入不同 `tenantId` 时跨租户按 ID 读写/归档/删除返回 `undefined`/`not_found`/`false`，同 `resourceId` 跨租户的记忆检索、`listMemories` 与 `(tenant_id, resource_id, idempotency_key)` 幂等去重 100% 物理逻辑隔离。
 
-- [>] **T3c** 实现离线双凭证 AuthN（API Key + HS256 JWT）与 5 角色 RBAC 权限矩阵（AC-1 AuthN/RBAC 部分）（`dev-1`）
+- [x] **T3c** 实现离线双凭证 AuthN（API Key + HS256 JWT）与 5 角色 RBAC 权限矩阵（AC-1 AuthN/RBAC 部分）（`dev-1`，`431a69f`）
   - 依赖：T1, T3a（与 T3b、T4 并行，零文件重叠）
   - 预计改动文件：`apps/api/src/auth.ts`, `apps/api/src/auth.test.ts`
   - 完成标准：`npx vitest run apps/api/src/auth.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；严格按 `PRD.md` §3.4 实现 `AuthMode`、`Permission`（13 项）、`ROLE_PERMISSIONS`（5 角色矩阵）、`hasPermission`、`extractAuthCredential`（支持 `X-API-Key` / `Authorization: ApiKey` / `Authorization: Bearer`，严禁读取 URL query 凭证，并区分缺失凭证与无效凭证）、`signHs256Token` / `verifyHs256Token`（原生 HMAC-SHA256 + `timingSafeEqual`，拒绝错签名、`alg: none`、过期、`nbf` 未生效、缺失 `tenantId`/`sub`/`roles`、非法角色）、复用并再导出 `hashApiKey`、`CompositeAuthenticator` 及默认单租户 `platform_admin` 回退主体构造。
