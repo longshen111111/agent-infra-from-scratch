@@ -82,7 +82,7 @@
   - 预计改动文件：`apps/api/src/distributed/worker-executor.ts`, `apps/api/src/distributed/worker-runtime.ts`, `apps/api/src/worker-authz-fencing.pg.test.ts`
   - 完成标准：`npx vitest run --no-file-parallelism apps/api/src/worker-authz-fencing.pg.test.ts apps/api/src/thread-memory-distributed.pg.test.ts apps/api/src/sandbox-distributed.pg.test.ts` 与 `node scripts/verify.mjs` 退出码均为 0；验证分布式 Worker 将 `run.principal`、`toolPolicyEngine`、受 `fence` 保护的 `onAuthzAudit`（遇 `LeaseLostError` 立即触发 `triggerLeaseLost` 且零脏写 `authz_audit_logs`）以及 `run.tenantId`（透传至 `sandboxAuditStore` 与 `contextAssembly`）接入 `runAgentLoop`；真实 PG 16 验证 FGA 拦截硬中断 `authorization_denied`、HITL 批准恢复重检 FGA，以及单槽位 Worker 遭崩溃/租约过期后不自锁租户并发配额、新 Worker 沿用 `runs.principal_json` 接管完成。
 
-- [>] **T5-fix** 修复 `apps/api/src/fair-scheduling-single.test.ts` 中 `A1`/`A2` 同毫秒同优先级按随机 `runId` 打破平局导致的偶发抖动（`dev-2`）
+- [x] **T5-fix** 修复 `apps/api/src/fair-scheduling-single.test.ts` 中 `A1`/`A2` 同毫秒同优先级按随机 `runId` 打破平局导致的偶发抖动（`dev-2`，`879ffe2`）
   - 依赖：T5
   - 预计改动文件：`apps/api/src/fair-scheduling-single.test.ts`
   - 完成标准：`for i in 1 2 3 4 5; do npx vitest run apps/api/src/fair-scheduling-single.test.ts || exit 1; done` 与 `node scripts/verify.mjs` 退出码均为 0；在不删断言、不加 sleep 的前提下消除 `A1`/`A2` 同毫秒同优先级随机 `runId` 竞态（明确区分两者优先级或断言允许 `A1`/`A2` 任一先占单槽位，同时严格断言 Tenant A 活跃并发永不超过 1 且 Tenant B 立即占第 2 槽位零阻塞），确保确定性 100% 通过。
