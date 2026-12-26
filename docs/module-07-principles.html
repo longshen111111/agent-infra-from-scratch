@@ -1,0 +1,377 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 7：Thread、双轨上下文压缩与长期记忆 — 交互式架构图</title>
+  <style>
+    :root {
+      --bg: #f1f5f9; --surface: #ffffff; --border: #e2e8f0;
+      --text: #0f172a; --muted: #475569;
+      --blue: #2563eb; --teal: #0d9488; --purple: #7c3aed; --amber: #d97706; --red: #dc2626;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); padding: 10px 14px 12px;
+      height: 100vh; display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+    }
+    .topbar {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    }
+    .title-block h1 { font-size: 14.5px; font-weight: 700; }
+    .title-block p { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .status-pill { font-size: 11.5px; font-weight: 700; color: var(--blue); background: #eff6ff; border: 1px solid #bfdbfe; padding: 4px 10px; border-radius: 999px; margin-right: 4px; }
+    .btn { border: 1px solid #cbd5e1; background: #fff; color: var(--text); padding: 5px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
+    .btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .btn.primary:hover { background: #1d4ed8; }
+    .canvas-card { flex: 1; min-height: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    svg#flow { width: 100%; height: 100%; display: block; }
+    .zone-rect { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 6 5; rx: 14; }
+    .zone-title { font-size: 12px; font-weight: 700; fill: #334155; }
+    .node-group { cursor: pointer; transition: opacity 0.2s ease, filter 0.2s ease; }
+    .node-group.dim { opacity: 0.25; }
+    .node-group.active .card-bg { stroke: var(--blue); stroke-width: 2.6; filter: drop-shadow(0 6px 14px rgba(37,99,235,0.22)); }
+    .node-group.active.purple .card-bg { stroke: var(--purple); filter: drop-shadow(0 6px 14px rgba(124,58,237,0.24)); }
+    .node-group.active.teal .card-bg { stroke: var(--teal); filter: drop-shadow(0 6px 14px rgba(13,148,136,0.24)); }
+    .node-group.active.amber .card-bg { stroke: var(--amber); filter: drop-shadow(0 6px 14px rgba(217,119,6,0.24)); }
+    .card-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.4; rx: 11; }
+    .step-chip { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1; rx: 7; }
+    .step-chip.purple { fill: #f5f3ff; stroke: #c4b5fd; }
+    .step-chip.teal { fill: #f0fdfa; stroke: #5eead4; }
+    .step-chip.amber { fill: #fffbeb; stroke: #fcd34d; }
+    .step-chip-txt { font-size: 10px; font-weight: 700; fill: #1d4ed8; }
+    .step-chip-txt.purple { fill: #6d28d9; }
+    .step-chip-txt.teal { fill: #0f766e; }
+    .step-chip-txt.amber { fill: #b45309; }
+    .card-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .card-sub { font-size: 10px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .card-desc { font-size: 10.8px; fill: #475569; }
+    .note-box { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; rx: 7; }
+    .note-box.purple { fill: #f5f3ff; stroke: #ddd6fe; }
+    .note-box.teal { fill: #f0fdfa; stroke: #99f6e4; }
+    .note-box.amber { fill: #fffbeb; stroke: #fde68a; }
+    .note-txt { font-size: 10px; fill: #334155; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .note-txt.purple { fill: #5b21b6; }
+    .note-txt.teal { fill: #115e59; }
+    .note-txt.amber { fill: #92400e; }
+    .edge { fill: none; stroke: #94a3b8; stroke-width: 1.9; transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+    .edge.dashed { stroke-dasharray: 5 4; }
+    .edge.dim { opacity: 0.16; }
+    .edge.active { stroke: var(--blue); stroke-width: 2.8; opacity: 1; }
+    .edge.active.purple { stroke: var(--purple); }
+    .edge-label-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 6; }
+    .edge-label { font-size: 9.8px; font-weight: 600; fill: #334155; }
+    .inspector {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 10px 14px; display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px;
+      flex-shrink: 0; min-height: 112px; max-height: 132px; overflow: hidden;
+    }
+    .ins-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
+    .ins-badge { font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #eff6ff; color: var(--blue); border: 1px solid #bfdbfe; }
+    .ins-badge.purple { background: #f5f3ff; color: var(--purple); border-color: #ddd6fe; }
+    .ins-title { font-size: 13px; font-weight: 700; color: var(--text); }
+    .ins-file { font-size: 10.5px; color: var(--purple); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ins-desc { font-size: 11.5px; color: var(--muted); line-height: 1.48; }
+    .ins-code { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.45; white-space: pre; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-block">
+      <h1>模块 7：多轮会话（Thread）、双轨上下文压缩与长期记忆</h1>
+      <p>零竞态串行互斥与崩溃自愈 · 原子分组 + 同步/异步双水位压缩（Single-Flight）· 混合检索幂等去重 · 围栏沉淀与 CAS 摘要</p>
+    </div>
+    <div class="controls">
+      <span id="stepCounter" class="status-pill">全景模式 (0 / 8)</span>
+      <button id="btnPrev" class="btn">← 上一步</button>
+      <button id="btnNext" class="btn primary">下一步 →</button>
+      <button id="btnAll" class="btn">全景总览 (Esc)</button>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="flow" viewBox="0 0 1320 620" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+        </marker>
+        <marker id="arrowActive" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+        </marker>
+        <marker id="arrowPurple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#7c3aed" />
+        </marker>
+      </defs>
+
+      <!-- Zones -->
+      <rect class="zone-rect" x="16" y="16" width="304" height="588" />
+      <text class="zone-title" x="32" y="42">1. Thread 串行互斥与上下文拼装</text>
+
+      <rect class="zone-rect" x="344" y="16" width="304" height="588" />
+      <text class="zone-title" x="360" y="42">2. 双水位上下文压缩引擎</text>
+
+      <rect class="zone-rect" x="672" y="16" width="304" height="588" />
+      <text class="zone-title" x="688" y="42">3. 离线混合记忆检索与去重</text>
+
+      <rect class="zone-rect" x="1000" y="16" width="304" height="588" />
+      <text class="zone-title" x="1016" y="42">4. 围栏沉淀顺序与滚动摘要 CAS</text>
+
+      <!-- Edges -->
+      <path id="e1" class="edge" d="M 168 284 L 168 346" marker-end="url(#arrow)" />
+      <path id="e2" class="edge" d="M 304 455 L 360 175" marker-end="url(#arrow)" />
+      <path id="e3" class="edge" d="M 496 284 L 496 346" marker-end="url(#arrow)" />
+      <path id="e4" class="edge dashed" d="M 688 175 C 520 50, 360 50, 220 346" marker-end="url(#arrow)" />
+      <path id="e5" class="edge" d="M 824 284 L 824 346" marker-end="url(#arrow)" />
+      <path id="e6" class="edge" d="M 632 455 C 760 595, 920 595, 1016 175" marker-end="url(#arrow)" />
+      <path id="e7" class="edge" d="M 1152 284 L 1152 346" marker-end="url(#arrow)" />
+      <path id="e8" class="edge dashed" d="M 1016 175 L 960 455" marker-end="url(#arrow)" />
+
+      <rect class="edge-label-bg" x="372" y="54" width="160" height="20" />
+      <text class="edge-label" x="452" y="68" text-anchor="middle">召回注入系统块 (首次)</text>
+
+      <!-- Step 1 -->
+      <g class="node-group" data-step="1">
+        <rect class="card-bg" x="32" y="66" width="272" height="218" />
+        <rect class="step-chip" x="46" y="80" width="66" height="20" />
+        <text class="step-chip-txt" x="79" y="94" text-anchor="middle">STEP 1</text>
+        <text class="card-title" x="46" y="122">零竞态 Thread 绑定与自愈</text>
+        <text class="card-sub" x="46" y="140">pg-thread-store.ts / routes</text>
+        <text class="card-desc" x="46" y="164">• per-thread advisory lock 串行互斥</text>
+        <text class="card-desc" x="46" y="182">• deferStart 防未绑定前被抢跑，失败</text>
+        <text class="card-desc" x="46" y="200">  自动 cancelRun 保证 0 孤儿 Run</text>
+        <rect class="note-box" x="46" y="218" width="244" height="50" />
+        <text class="note-txt" x="56" y="236">交叉检查 runs 终态 -> 自动释放</text>
+        <text class="note-txt" x="56" y="252">僵尸 active_run_id（SIGKILL 自愈）</text>
+      </g>
+
+      <!-- Step 2 -->
+      <g class="node-group" data-step="2">
+        <rect class="card-bg" x="32" y="346" width="272" height="218" />
+        <rect class="step-chip" x="46" y="360" width="66" height="20" />
+        <text class="step-chip-txt" x="79" y="374" text-anchor="middle">STEP 2</text>
+        <text class="card-title" x="46" y="402">多轮历史与记忆上下文拼装</text>
+        <text class="card-sub" x="46" y="420">context-assembly.ts</text>
+        <text class="card-desc" x="46" y="444">• 拼装 [THREAD_SUMMARY] + 近期轮次</text>
+        <text class="card-desc" x="46" y="462">• 注入 [RECALLED_LONG_TERM_MEMORIES]</text>
+        <text class="card-desc" x="46" y="480">• 崩溃/HITL 恢复直接复用快照防漂移</text>
+        <rect class="note-box amber" x="46" y="498" width="244" height="50" />
+        <text class="note-txt amber" x="56" y="516">历史/记忆绝不污染 observedLogLines</text>
+        <text class="note-txt amber" x="56" y="532">仅首次发射 context.assembled</text>
+      </g>
+
+      <!-- Step 3 -->
+      <g class="node-group purple" data-step="3">
+        <rect class="card-bg" x="360" y="66" width="272" height="218" />
+        <rect class="step-chip purple" x="374" y="80" width="66" height="20" />
+        <text class="step-chip-txt purple" x="407" y="94" text-anchor="middle">STEP 3</text>
+        <text class="card-title" x="374" y="122">原子分组与历史 Tool 头尾裁剪</text>
+        <text class="card-sub" x="374" y="140">packages/core/src/context-manager.ts</text>
+        <text class="card-desc" x="374" y="164">• assistant(toolCalls)+tool 打包保真</text>
+        <text class="card-desc" x="374" y="182">• 始终保留最近 preserveRecentGroups</text>
+        <text class="card-desc" x="374" y="200">• 仅裁剪超长历史 tool，不裁 user</text>
+        <rect class="note-box purple" x="374" y="218" width="244" height="50" />
+        <text class="note-txt purple" x="384" y="236">0 孤立 role:'tool' / 0 未配对调用</text>
+        <text class="note-txt purple" x="384" y="252">maxToolMessageChars 默认 4000</text>
+      </g>
+
+      <!-- Step 4 -->
+      <g class="node-group purple" data-step="4">
+        <rect class="card-bg" x="360" y="346" width="272" height="218" />
+        <rect class="step-chip purple" x="374" y="360" width="66" height="20" />
+        <text class="step-chip-txt purple" x="407" y="374" text-anchor="middle">STEP 4</text>
+        <text class="card-title" x="374" y="402">软硬双水位 + Single-Flight 合流</text>
+        <text class="card-sub" x="374" y="420">AsyncCompactionCoordinator</text>
+        <text class="card-desc" x="374" y="444">• 软阈值 >= 0.75*max：后台异步预压缩</text>
+        <text class="card-desc" x="374" y="462">• 超硬上限遇在途：Single-Flight 合流</text>
+        <text class="card-desc" x="374" y="480">• 落盘 run_compactions 水位锚点</text>
+        <rect class="note-box purple" x="374" y="498" width="244" height="50" />
+        <text class="note-txt purple" x="384" y="516">失败 Fail-Closed 抛错 + usage 真实计费</text>
+        <text class="note-txt purple" x="384" y="532">退出前 dispose() 0 悬挂 Promise</text>
+      </g>
+
+      <!-- Step 5 -->
+      <g class="node-group teal" data-step="5">
+        <rect class="card-bg" x="688" y="66" width="272" height="218" />
+        <rect class="step-chip teal" x="702" y="80" width="66" height="20" />
+        <text class="step-chip-txt teal" x="735" y="94" text-anchor="middle">STEP 5</text>
+        <text class="card-title" x="702" y="122">离线向量 + PG 全文混合召回</text>
+        <text class="card-sub" x="702" y="140">memory.ts + pg-memory-store.ts</text>
+        <text class="card-desc" x="702" y="164">• 64 维 SHA-256 哈希向量（ASCII+CJK）</text>
+        <text class="card-desc" x="702" y="182">• PG content_tsv GIN 全文索引配合</text>
+        <text class="card-desc" x="702" y="200">• 默认过滤 expires_at 过期记忆</text>
+        <rect class="note-box teal" x="702" y="218" width="244" height="50" />
+        <text class="note-txt teal" x="712" y="236">score = 0.65*vec + 0.25*lex</text>
+        <text class="note-txt teal" x="712" y="252">      + 0.10*importance</text>
+      </g>
+
+      <!-- Step 6 -->
+      <g class="node-group teal" data-step="6">
+        <rect class="card-bg" x="688" y="346" width="272" height="218" />
+        <rect class="step-chip teal" x="702" y="360" width="66" height="20" />
+        <text class="step-chip-txt teal" x="735" y="374" text-anchor="middle">STEP 6</text>
+        <text class="card-title" x="702" y="402">租户级幂等去重与围栏写</text>
+        <text class="card-sub" x="702" y="420">memory_items (ON CONFLICT)</text>
+        <text class="card-desc" x="702" y="444">• 部分唯一索引防故障转移重复写库</text>
+        <text class="card-desc" x="702" y="462">• 跨租户同 resourceId 物理逻辑隔离</text>
+        <text class="card-desc" x="702" y="480">• 写事务走 withFencedChildTransaction</text>
+        <rect class="note-box teal" x="702" y="498" width="244" height="50" />
+        <text class="note-txt teal" x="712" y="516">UNIQUE (tenant_id, resource_id,</text>
+        <text class="note-txt teal" x="712" y="532">        idempotency_key) DO NOTHING</text>
+      </g>
+
+      <!-- Step 7 -->
+      <g class="node-group amber" data-step="7">
+        <rect class="card-bg" x="1016" y="66" width="272" height="218" />
+        <rect class="step-chip amber" x="1030" y="80" width="66" height="20" />
+        <text class="step-chip-txt amber" x="1063" y="94" text-anchor="middle">STEP 7</text>
+        <text class="card-title" x="1030" y="122">分布式终态沉淀严格顺序</text>
+        <text class="card-sub" x="1030" y="140">worker-executor.ts (带 fence)</text>
+        <text class="card-desc" x="1030" y="164">• 1. 先核对非 cancelling -> upsertMemory</text>
+        <text class="card-desc" x="1030" y="182">• 2. completeTurn (条件清 active_run)</text>
+        <text class="card-desc" x="1030" y="200">• 3. 最后 transition('completed')</text>
+        <rect class="note-box amber" x="1030" y="218" width="244" height="50" />
+        <text class="note-txt amber" x="1040" y="236">遇并发 cancel：先在 fence 下回补</text>
+        <text class="note-txt amber" x="1040" y="252">turn='cancelled' 再迁入 cancelled</text>
+      </g>
+
+      <!-- Step 8 -->
+      <g class="node-group" data-step="8">
+        <rect class="card-bg" x="1016" y="346" width="272" height="218" />
+        <rect class="step-chip" x="1030" y="360" width="66" height="20" />
+        <text class="step-chip-txt" x="1063" y="374" text-anchor="middle">STEP 8</text>
+        <text class="card-title" x="1030" y="402">异步滚动摘要单调 CAS 推进</text>
+        <text class="card-sub" x="1030" y="420">updateRollingSummaryCas</text>
+        <text class="card-desc" x="1030" y="444">• completed 后异步生成不阻塞主流程</text>
+        <text class="card-desc" x="1030" y="462">• CAS 校验 summary_through_turn_seq</text>
+        <text class="card-desc" x="1030" y="480">  单调递增，失败记 summary_status</text>
+        <rect class="note-box" x="1030" y="498" width="244" height="50" />
+        <text class="note-txt" x="1040" y="516">6 类脱敏 SSE：context.* / memory.*</text>
+        <text class="note-txt" x="1040" y="532">绝不泄露原始记忆正文与对话内容</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="inspector">
+    <div>
+      <div class="ins-head">
+        <span id="insBadge" class="ins-badge">全景视图</span>
+        <span id="insTitle" class="ins-title"></span>
+        <span id="insFile" class="ins-file"></span>
+      </div>
+      <div id="insDesc" class="ins-desc"></div>
+    </div>
+    <pre id="insCode" class="ins-code"></pre>
+  </div>
+
+  <script>
+    const steps = [
+      {
+        id: '1', badge: 'Step 1 / 8 · Thread 串行互斥与自愈', title: '零竞态 Thread-Run 绑定与 SIGKILL 终态自愈',
+        file: 'apps/api/src/db/pg-thread-store.ts + thread-memory-routes.ts',
+        desc: 'reserveAndCreateRun 与 archiveThread 共享同一 per-thread advisory lock。先 deferStart 创建 Run，绑定成功同事务激活并 pg_notify；若原 active_run_id 对应 Run 已终态，则自动同步轮次并释放锁，杜绝死锁 Thread。',
+        code: `// 绑定失败立即清理，0 孤儿 Run：\ntry { result = await threadStore.reserveAndCreateRun({ ... }); }\ncatch (err) { if (createdRun) await manager.cancelRun(createdRun.runId); throw err; }`, edges: ['e1']
+      },
+      {
+        id: '2', badge: 'Step 2 / 8 · 上下文拼装与恢复一致性', title: '注入滚动摘要、近期轮次与长期记忆，恢复复用快照',
+        file: 'apps/api/src/context-assembly.ts',
+        desc: '首次运行拼装 [THREAD_SUMMARY]、未摘要近期轮次与召回记忆；Checkpoint/HITL 恢复直接复用原 run_messages 与 run_compactions，绝不二次召回导致前缀漂移，且严禁将历史记忆写入 observedLogLines。',
+        code: `buildSystemPromptWithContext({\n  baseSystemPrompt, threadSummary, recalledMemories\n}); // 显式附带防注入边界声明头`, edges: ['e1', 'e2', 'e4']
+      },
+      {
+        id: '3', badge: 'Step 3 / 8 · 原子分组保真', title: 'groupMessagesAtomically 与历史 tool 头尾裁剪',
+        file: 'packages/core/src/context-manager.ts', purple: true,
+        desc: '将 assistant(toolCalls) 与匹配 role:tool 打包为不可拆分原子组，避免破坏 LLM 工具调用配对协议；仅对超出 maxToolMessageChars 的历史 tool 返回做头尾裁剪，绝不静默截断 user/assistant 消息。',
+        code: `// 仅裁历史 tool：\nconst marker = \`\\n...[TRUNCATED: original=\${content.length} chars]...\\n\`;\n// 保留最近 preserveRecentGroups (默认 2) 个完整原子组`, edges: ['e2', 'e3']
+      },
+      {
+        id: '4', badge: 'Step 4 / 8 · 双水位 + Single-Flight', title: '软阈值后台预压缩，硬上限合流与 Fail-Closed 暴露',
+        file: 'packages/core/src/context-manager.ts', purple: true,
+        desc: '达 asyncTriggerRatio (0.75) 后台预压缩不阻塞主推理；超 maxContextTokens 遇在途任务走 Single-Flight 合流（压缩 LLM 只调 1 次），并将水位锚点持久化至 run_compactions。失败不吞错，退出前 dispose() 收敛。',
+        code: `// 压缩 LLM usage 真实计入 LoopState.usage\n// 锚点 compacted_through_msg_index 确保未再超限时 0 次重复调压缩 LLM`, edges: ['e3', 'e6']
+      },
+      {
+        id: '5', badge: 'Step 5 / 8 · 离线混合记忆检索', title: 'SHA-256 哈希向量 + PG tsvector GIN 混合打分',
+        file: 'packages/core/src/memory.ts + apps/api/src/memory-store.ts',
+        desc: 'DeterministicHashEmbeddingProvider 支持 ASCII 与中文 1/2-gram 离线向量化，与 PostgreSQL content_tsv GIN 词法覆盖率及 importance 按 0.65 / 0.25 / 0.10 融合排序，默认跳过 expires_at 过期条目。',
+        code: `export function computeHybridScore(vec, lex, imp) {\n  return Number((0.65 * vec + 0.25 * lex + 0.10 * imp).toFixed(6));\n}`, edges: ['e4', 'e5']
+      },
+      {
+        id: '6', badge: 'Step 6 / 8 · 幂等去重与围栏写', title: '租户级部分唯一索引防重 + withFencedChildTransaction',
+        file: 'apps/api/src/db/pg-memory-store.ts',
+        desc: '使用 ON CONFLICT (tenant_id, resource_id, idempotency_key) WHERE idempotency_key IS NOT NULL DO NOTHING 消除故障转移重试重复写入，并在分布式围栏事务内校验活跃租约防止僵尸脏写。',
+        code: `INSERT INTO memory_items (...) VALUES (...)\nON CONFLICT (tenant_id, resource_id, idempotency_key)\nWHERE idempotency_key IS NOT NULL DO NOTHING;`, edges: ['e5', 'e8']
+      },
+      {
+        id: '7', badge: 'Step 7 / 8 · 终态沉淀严格顺序', title: '先写记忆 -> 再关 Turn -> 最后迁入 completed',
+        file: 'apps/api/src/distributed/worker-executor.ts',
+        desc: '所有带 fence 的写入必须在 runs 迁入 completed（清空 lease_expires_at）之前完成！先核对非 cancelling -> upsertMemory -> completeTurn（条件清 active_run_id）-> transition(completed)；若遇并发 cancel 则先回补 Turn 为 cancelled。',
+        code: `// 锁序：runs FOR SHARE -> threads FOR UPDATE -> thread_turns UPDATE\n// 仅当 active_run_id = $runId 时清空 active_run_id`, edges: ['e6', 'e7', 'e8']
+      },
+      {
+        id: '8', badge: 'Step 8 / 8 · 单调 CAS 滚动摘要', title: '异步推进 Thread 摘要不阻塞终态，全链路 SSE 脱敏',
+        file: 'apps/api/src/db/pg-thread-store.ts + loop-events.ts',
+        desc: 'Run 完成后异步更新 Thread 滚动摘要，通过 updateRollingSummaryCas 校验 summary_through_turn_seq 单调推进防并发覆盖；失败显式记录 summary_status="failed"。全部 6 类上下文/记忆 SSE 事件严格脱敏。',
+        code: `UPDATE threads SET summary_text = $2, summary_through_turn_seq = $3, summary_status = 'idle'\nWHERE thread_id = $1 AND summary_through_turn_seq < $3;`, edges: ['e7']
+      }
+    ];
+
+    const defaultInfo = {
+      badge: '全景视图',
+      title: '模块 7：Thread、双轨上下文压缩与长期记忆全链路',
+      file: 'packages/core/src/{context-manager,memory}.ts + apps/api/src/{thread,memory}-store',
+      desc: '点击任意节点或按 ← / → 键逐步浏览：从 Thread 零竞态绑定与崩溃自愈、上下文拼装、原子分组 + 双水位 Single-Flight 压缩，到离线混合记忆检索、围栏化终态沉淀顺序与单调 CAS 滚动摘要。',
+      code: `// 四张新增表（9-12）：threads | thread_turns | memory_items | run_compactions\n// 核心不变量：0 孤儿 Run、0 拆散工具组、0 历史污染证据门禁、0 僵尸脏写`
+    };
+
+    const stepOrder = steps.map(s => s.id);
+    let currentIndex = -1;
+    const nodes = [...document.querySelectorAll('.node-group')];
+    const edges = [...document.querySelectorAll('.edge')];
+    const counterEl = document.getElementById('stepCounter');
+    const insBadge = document.getElementById('insBadge');
+    const insTitle = document.getElementById('insTitle');
+    const insFile = document.getElementById('insFile');
+    const insDesc = document.getElementById('insDesc');
+    const insCode = document.getElementById('insCode');
+
+    function applyState() {
+      if (currentIndex < 0) {
+        counterEl.textContent = `全景模式 (0 / ${stepOrder.length})`;
+        nodes.forEach(n => n.classList.remove('active', 'dim'));
+        edges.forEach(e => { e.classList.remove('active', 'dim', 'purple'); e.setAttribute('marker-end', 'url(#arrow)'); });
+        insBadge.textContent = defaultInfo.badge; insBadge.className = 'ins-badge';
+        insTitle.textContent = defaultInfo.title; insFile.textContent = defaultInfo.file;
+        insDesc.textContent = defaultInfo.desc; insCode.textContent = defaultInfo.code;
+        return;
+      }
+      const stepId = stepOrder[currentIndex];
+      const info = steps[currentIndex];
+      counterEl.textContent = `步骤 ${currentIndex + 1} / ${stepOrder.length}`;
+      nodes.forEach(n => { n.classList.toggle('active', n.dataset.step === stepId); n.classList.toggle('dim', n.dataset.step !== stepId); });
+      edges.forEach(e => {
+        const hit = info.edges.includes(e.id);
+        e.classList.toggle('active', hit); e.classList.toggle('dim', !hit); e.classList.toggle('purple', hit && Boolean(info.purple));
+        e.setAttribute('marker-end', hit ? (info.purple ? 'url(#arrowPurple)' : 'url(#arrowActive)') : 'url(#arrow)');
+      });
+      insBadge.textContent = info.badge; insBadge.className = info.purple ? 'ins-badge purple' : 'ins-badge';
+      insTitle.textContent = info.title; insFile.textContent = info.file;
+      insDesc.textContent = info.desc; insCode.textContent = info.code;
+    }
+
+    nodes.forEach(n => n.addEventListener('click', () => { currentIndex = stepOrder.indexOf(n.dataset.step); applyState(); }));
+    document.getElementById('btnPrev').addEventListener('click', () => { currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1; applyState(); });
+    document.getElementById('btnNext').addEventListener('click', () => { currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1; applyState(); });
+    document.getElementById('btnAll').addEventListener('click', () => { currentIndex = -1; applyState(); });
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight') { currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1; applyState(); }
+      else if (e.key === 'ArrowLeft') { currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1; applyState(); }
+      else if (e.key === 'Escape') { currentIndex = -1; applyState(); }
+    });
+    applyState();
+  </script>
+</body>
+</html>

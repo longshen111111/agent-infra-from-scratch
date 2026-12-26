@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>模块 8：多租户隔离、离线 AuthN/RBAC（FGA）与公平调度 — 交互式架构图</title>
+  <style>
+    :root {
+      --bg: #f1f5f9; --surface: #ffffff; --border: #e2e8f0;
+      --text: #0f172a; --muted: #475569;
+      --blue: #2563eb; --teal: #0d9488; --purple: #7c3aed; --amber: #d97706; --red: #dc2626;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg); color: var(--text); padding: 10px 14px 12px;
+      height: 100vh; display: flex; flex-direction: column; gap: 8px; overflow: hidden;
+    }
+    .topbar {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 9px 14px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+    }
+    .title-block h1 { font-size: 14.5px; font-weight: 700; }
+    .title-block p { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+    .controls { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+    .status-pill { font-size: 11.5px; font-weight: 700; color: var(--blue); background: #eff6ff; border: 1px solid #bfdbfe; padding: 4px 10px; border-radius: 999px; margin-right: 4px; }
+    .btn { border: 1px solid #cbd5e1; background: #fff; color: var(--text); padding: 5px 10px; border-radius: 7px; font-size: 11.5px; font-weight: 600; cursor: pointer; transition: all 0.15s; }
+    .btn:hover { background: #f8fafc; border-color: #94a3b8; }
+    .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+    .btn.primary:hover { background: #1d4ed8; }
+    .canvas-card { flex: 1; min-height: 0; background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 6px; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+    svg#flow { width: 100%; height: 100%; display: block; }
+    .zone-rect { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1.5; stroke-dasharray: 6 5; rx: 14; }
+    .zone-rect.sec { fill: #faf5ff; stroke: #d8b4fe; }
+    .zone-title { font-size: 12px; font-weight: 700; fill: #334155; }
+    .zone-title.sec { fill: #6b21a8; }
+    .node-group { cursor: pointer; transition: opacity 0.2s ease, filter 0.2s ease; }
+    .node-group.dim { opacity: 0.25; }
+    .node-group.active .card-bg { stroke: var(--blue); stroke-width: 2.6; filter: drop-shadow(0 6px 14px rgba(37,99,235,0.22)); }
+    .node-group.active.red .card-bg { stroke: var(--red); filter: drop-shadow(0 6px 14px rgba(220,38,38,0.24)); }
+    .node-group.active.purple .card-bg { stroke: var(--purple); filter: drop-shadow(0 6px 14px rgba(124,58,237,0.24)); }
+    .node-group.active.teal .card-bg { stroke: var(--teal); filter: drop-shadow(0 6px 14px rgba(13,148,136,0.24)); }
+    .node-group.active.amber .card-bg { stroke: var(--amber); filter: drop-shadow(0 6px 14px rgba(217,119,6,0.24)); }
+    .card-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.4; rx: 11; }
+    .step-chip { fill: #eff6ff; stroke: #93c5fd; stroke-width: 1; rx: 7; }
+    .step-chip.red { fill: #fef2f2; stroke: #fca5a5; }
+    .step-chip.purple { fill: #f5f3ff; stroke: #c4b5fd; }
+    .step-chip.teal { fill: #f0fdfa; stroke: #5eead4; }
+    .step-chip.amber { fill: #fffbeb; stroke: #fcd34d; }
+    .step-chip-txt { font-size: 10px; font-weight: 700; fill: #1d4ed8; }
+    .step-chip-txt.red { fill: #b91c1c; }
+    .step-chip-txt.purple { fill: #6d28d9; }
+    .step-chip-txt.teal { fill: #0f766e; }
+    .step-chip-txt.amber { fill: #b45309; }
+    .card-title { font-size: 12.5px; font-weight: 700; fill: #0f172a; }
+    .card-sub { font-size: 10px; font-weight: 600; fill: #2563eb; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .card-desc { font-size: 10.8px; fill: #475569; }
+    .note-box { fill: #f8fafc; stroke: #e2e8f0; stroke-width: 1; rx: 7; }
+    .note-box.red { fill: #fef2f2; stroke: #fecaca; }
+    .note-box.purple { fill: #f5f3ff; stroke: #ddd6fe; }
+    .note-box.teal { fill: #f0fdfa; stroke: #99f6e4; }
+    .note-box.amber { fill: #fffbeb; stroke: #fde68a; }
+    .note-txt { font-size: 10px; fill: #334155; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .note-txt.red { fill: #991b1b; }
+    .note-txt.purple { fill: #5b21b6; }
+    .note-txt.teal { fill: #115e59; }
+    .note-txt.amber { fill: #92400e; }
+    .edge { fill: none; stroke: #94a3b8; stroke-width: 1.9; transition: opacity 0.2s, stroke 0.2s, stroke-width 0.2s; }
+    .edge.dashed { stroke-dasharray: 5 4; }
+    .edge.dim { opacity: 0.16; }
+    .edge.active { stroke: var(--blue); stroke-width: 2.8; opacity: 1; }
+    .edge.active.teal { stroke: var(--teal); }
+    .edge-label-bg { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1; rx: 6; }
+    .edge-label { font-size: 9.8px; font-weight: 600; fill: #334155; }
+    .inspector {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+      padding: 10px 14px; display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px;
+      flex-shrink: 0; min-height: 112px; max-height: 132px; overflow: hidden;
+    }
+    .ins-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; flex-wrap: wrap; }
+    .ins-badge { font-size: 10.5px; font-weight: 700; padding: 2px 8px; border-radius: 999px; background: #eff6ff; color: var(--blue); border: 1px solid #bfdbfe; }
+    .ins-badge.teal { background: #f0fdfa; color: var(--teal); border-color: #99f6e4; }
+    .ins-title { font-size: 13px; font-weight: 700; color: var(--text); }
+    .ins-file { font-size: 10.5px; color: var(--purple); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .ins-desc { font-size: 11.5px; color: var(--muted); line-height: 1.48; }
+    .ins-code { background: #0f172a; color: #e2e8f0; border-radius: 8px; padding: 8px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; line-height: 1.45; white-space: pre; overflow: auto; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="title-block">
+      <h1>模块 8：多租户隔离、离线 AuthN/RBAC（FGA）与公平调度</h1>
+      <p>16 表 tenant_id 隔离 · 离线 API Key + HS256 JWT · 5 角色 RBAC + FGA/ABAC · 单事务准入零穿透 · PgScheduler 两阶段防死锁公平调度</p>
+    </div>
+    <div class="controls">
+      <span id="stepCounter" class="status-pill">全景模式 (0 / 8)</span>
+      <button id="btnPrev" class="btn">← 上一步</button>
+      <button id="btnNext" class="btn primary">下一步 →</button>
+      <button id="btnAll" class="btn">全景总览 (Esc)</button>
+    </div>
+  </div>
+
+  <div class="canvas-card">
+    <svg id="flow" viewBox="0 0 1320 620" xmlns="http://www.w3.org/2000/svg">
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+        </marker>
+        <marker id="arrowActive" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+        </marker>
+        <marker id="arrowTeal" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#0d9488" />
+        </marker>
+      </defs>
+
+      <!-- Zones -->
+      <rect class="zone-rect" x="16" y="16" width="304" height="588" />
+      <text class="zone-title" x="32" y="42">1. 离线 AuthN 与 5 角色 RBAC</text>
+
+      <rect class="zone-rect" x="344" y="16" width="304" height="588" />
+      <text class="zone-title" x="360" y="42">2. 原子准入配额与 16 表隔离</text>
+
+      <rect class="zone-rect sec" x="672" y="16" width="304" height="588" />
+      <text class="zone-title sec" x="688" y="42">3. 声明式 FGA/ABAC 与围栏审计</text>
+
+      <rect class="zone-rect" x="1000" y="16" width="304" height="588" />
+      <text class="zone-title" x="1016" y="42">4. PgScheduler 防饿死公平调度</text>
+
+      <!-- Edges -->
+      <path id="e1" class="edge" d="M 168 284 L 168 346" marker-end="url(#arrow)" />
+      <path id="e2" class="edge" d="M 304 455 L 360 175" marker-end="url(#arrow)" />
+      <path id="e3" class="edge" d="M 496 284 L 496 346" marker-end="url(#arrow)" />
+      <path id="e4" class="edge" d="M 632 175 C 780 50, 910 50, 1016 175" marker-end="url(#arrow)" />
+      <path id="e5" class="edge" d="M 1152 284 L 1152 346" marker-end="url(#arrow)" />
+      <path id="e6" class="edge" d="M 1016 455 L 960 175" marker-end="url(#arrow)" />
+      <path id="e7" class="edge" d="M 824 284 L 824 346" marker-end="url(#arrow)" />
+      <path id="e8" class="edge dashed" d="M 632 455 L 688 175" marker-end="url(#arrow)" />
+
+      <rect class="edge-label-bg" x="760" y="54" width="168" height="20" />
+      <text class="edge-label" x="844" y="68" text-anchor="middle">入队 queued + 广播门铃</text>
+
+      <!-- Step 1 -->
+      <g class="node-group" data-step="1">
+        <rect class="card-bg" x="32" y="66" width="272" height="218" />
+        <rect class="step-chip" x="46" y="80" width="66" height="20" />
+        <text class="step-chip-txt" x="79" y="94" text-anchor="middle">STEP 1</text>
+        <text class="card-title" x="46" y="122">离线双凭证 AuthN 验签</text>
+        <text class="card-sub" x="46" y="140">apps/api/src/auth.ts</text>
+        <text class="card-desc" x="46" y="164">• X-API-Key / ApiKey / Bearer JWT</text>
+        <text class="card-desc" x="46" y="182">• 严禁 URL query 传凭证，timingSafe</text>
+        <text class="card-desc" x="46" y="200">• 拒 alg:none / 过期 / 吊销 -> 401</text>
+        <rect class="note-box" x="46" y="218" width="244" height="50" />
+        <text class="note-txt" x="56" y="236">AUTH_MODE=disabled -> 默认单租户</text>
+        <text class="note-txt" x="56" y="252">AUTH_MODE=required -> 强制凭证</text>
+      </g>
+
+      <!-- Step 2 -->
+      <g class="node-group red" data-step="2">
+        <rect class="card-bg" x="32" y="346" width="272" height="218" />
+        <rect class="step-chip red" x="46" y="360" width="66" height="20" />
+        <text class="step-chip-txt red" x="79" y="374" text-anchor="middle">STEP 2</text>
+        <text class="card-title" x="46" y="402">5 角色 RBAC 与跨租户 404</text>
+        <text class="card-sub" x="46" y="420">server.ts / tenant-auth-routes.ts</text>
+        <text class="card-desc" x="46" y="444">• 5 角色 13 权限矩阵，缺权 -> 403</text>
+        <text class="card-desc" x="46" y="462">• 审批防冒名；禁非超管签超管密钥</text>
+        <text class="card-desc" x="46" y="480">• 12 类跨租户访问统一 404 零泄露</text>
+        <rect class="note-box red" x="46" y="498" width="244" height="50" />
+        <text class="note-txt red" x="56" y="516">viewer &lt; approver / operator</text>
+        <text class="note-txt red" x="56" y="532">&lt; tenant_admin &lt; platform_admin</text>
+      </g>
+
+      <!-- Step 3 -->
+      <g class="node-group amber" data-step="3">
+        <rect class="card-bg" x="360" y="66" width="272" height="218" />
+        <rect class="step-chip amber" x="374" y="80" width="66" height="20" />
+        <text class="step-chip-txt amber" x="407" y="94" text-anchor="middle">STEP 3</text>
+        <text class="card-title" x="374" y="122">单事务租户锁原子准入配额</text>
+        <text class="card-sub" x="374" y="140">enforcePgTenantQuota()</text>
+        <text class="card-desc" x="374" y="164">• 锁 ('tenant_quota', tenantId)</text>
+        <text class="card-desc" x="374" y="182">• 停用/超 maxPriority -> 403</text>
+        <text class="card-desc" x="374" y="200">• 排队/每分钟/日 Token 超限 -> 429</text>
+        <rect class="note-box amber" x="374" y="218" width="244" height="50" />
+        <text class="note-txt amber" x="384" y="236">跨双无状态 API 并发洪峰 0 穿透</text>
+        <text class="note-txt amber" x="384" y="252">拒单整事务回滚：0 孤儿 / 0 污染</text>
+      </g>
+
+      <!-- Step 4 -->
+      <g class="node-group" data-step="4">
+        <rect class="card-bg" x="360" y="346" width="272" height="218" />
+        <rect class="step-chip" x="374" y="360" width="66" height="20" />
+        <text class="step-chip-txt" x="407" y="374" text-anchor="middle">STEP 4</text>
+        <text class="card-title" x="374" y="402">16 表物理隔离与 10 治理路由</text>
+        <text class="card-sub" x="374" y="420">schema.ts + pg-tenant-store.ts</text>
+        <text class="card-desc" x="374" y="444">• 旧 12 表幂等升级至 16 表默认租户</text>
+        <text class="card-desc" x="374" y="462">• 配额/吊销/FGA 策略跨节点零延迟</text>
+        <text class="card-desc" x="374" y="480">• runs 持久 principal_json 供故障接管</text>
+        <rect class="note-box" x="374" y="498" width="244" height="50" />
+        <text class="note-txt" x="384" y="516">新增 4 表：tenants / api_keys /</text>
+        <text class="note-txt" x="384" y="532">tool_policies / authz_audit_logs</text>
+      </g>
+
+      <!-- Step 5 -->
+      <g class="node-group purple" data-step="5">
+        <rect class="card-bg" x="688" y="66" width="272" height="218" />
+        <rect class="step-chip purple" x="702" y="80" width="66" height="20" />
+        <text class="step-chip-txt purple" x="735" y="94" text-anchor="middle">STEP 5</text>
+        <text class="card-title" x="702" y="122">声明式 FGA/ABAC 策略引擎</text>
+        <text class="card-sub" x="702" y="140">packages/core/src/authorization.ts</text>
+        <text class="card-desc" x="702" y="164">• Explicit-Deny > require_approval</text>
+        <text class="card-desc" x="702" y="182">  > allow > Default-Deny (Fail-Closed)</text>
+        <text class="card-desc" x="702" y="200">• 9 种 ABAC 条件 + 防原型链污染</text>
+        <rect class="note-box purple" x="702" y="218" width="244" height="50" />
+        <text class="note-txt purple" x="712" y="236">eq_principal_tenant / subject</text>
+        <text class="note-txt purple" x="712" y="252">拦截参数伪造，deny 硬停不回喂</text>
+      </g>
+
+      <!-- Step 6 -->
+      <g class="node-group purple" data-step="6">
+        <rect class="card-bg" x="688" y="346" width="272" height="218" />
+        <rect class="step-chip purple" x="702" y="360" width="66" height="20" />
+        <text class="step-chip-txt purple" x="735" y="374" text-anchor="middle">STEP 6</text>
+        <text class="card-title" x="702" y="402">HITL 恢复重检与围栏审计</text>
+        <text class="card-sub" x="702" y="420">loop.ts + pg-authz-audit-store.ts</text>
+        <text class="card-desc" x="702" y="444">• 审批挂起期新增 deny -> 恢复必拦</text>
+        <text class="card-desc" x="702" y="462">• 发射脱敏 SSE tool.authorization</text>
+        <text class="card-desc" x="702" y="480">• 写 authz_audit_logs 走围栏事务</text>
+        <rect class="note-box purple" x="702" y="498" width="244" height="50" />
+        <text class="note-txt purple" x="712" y="516">僵尸 Worker 抛 LeaseLostError</text>
+        <text class="note-txt purple" x="712" y="532">GET /runs/:id/authz-audits 查询</text>
+      </g>
+
+      <!-- Step 7 -->
+      <g class="node-group teal" data-step="7">
+        <rect class="card-bg" x="1016" y="66" width="272" height="218" />
+        <rect class="step-chip teal" x="1030" y="80" width="66" height="20" />
+        <text class="step-chip-txt teal" x="1063" y="94" text-anchor="middle">STEP 7</text>
+        <text class="card-title" x="1030" y="122">老化防饿死 + 加权公平份额</text>
+        <text class="card-sub" x="1030" y="140">fair-scheduling.ts + pg-scheduler.ts</text>
+        <text class="card-desc" x="1030" y="164">• 单机与分布式共用同一有效分公式</text>
+        <text class="card-desc" x="1030" y="182">• 噪声租户满载不阻塞他租户拿槽</text>
+        <text class="card-desc" x="1030" y="200">• 仅计未过期租约，崩溃不自锁配额</text>
+        <rect class="note-box teal" x="1030" y="218" width="244" height="50" />
+        <text class="note-txt teal" x="1040" y="236">score = priority + agingBoost</text>
+        <text class="note-txt teal" x="1040" y="252">      - penalty*(active/weight)</text>
+      </g>
+
+      <!-- Step 8 -->
+      <g class="node-group teal" data-step="8">
+        <rect class="card-bg" x="1016" y="346" width="272" height="218" />
+        <rect class="step-chip teal" x="1030" y="360" width="66" height="20" />
+        <text class="step-chip-txt teal" x="1063" y="374" text-anchor="middle">STEP 8</text>
+        <text class="card-title" x="1030" y="402">两阶段锁防 40P01 死锁与唤醒</text>
+        <text class="card-sub" x="1030" y="420">PgScheduler.claimNextRun()</text>
+        <text class="card-desc" x="1030" y="444">• 首轮 try_advisory_xact_lock 跳过忙租户</text>
+        <text class="card-desc" x="1030" y="462">• 退事务放锁后，独立短事务阻塞重试</text>
+        <text class="card-desc" x="1030" y="480">• 消除多 Worker 饱和态 AB-BA 死锁</text>
+        <rect class="note-box teal" x="1030" y="498" width="244" height="50" />
+        <text class="note-txt teal" x="1040" y="516">槽位释放同事务 pg_notify('run_available')</text>
+        <text class="note-txt teal" x="1040" y="532">秒级补位，活跃并发严格 &lt;= max</text>
+      </g>
+    </svg>
+  </div>
+
+  <div class="inspector">
+    <div>
+      <div class="ins-head">
+        <span id="insBadge" class="ins-badge">全景视图</span>
+        <span id="insTitle" class="ins-title"></span>
+        <span id="insFile" class="ins-file"></span>
+      </div>
+      <div id="insDesc" class="ins-desc"></div>
+    </div>
+    <pre id="insCode" class="ins-code"></pre>
+  </div>
+
+  <script>
+    const steps = [
+      {
+        id: '1', badge: 'Step 1 / 8 · 离线双凭证 AuthN', title: '零外部 IdP：原生 SHA-256 API Key + HS256 JWT',
+        file: 'apps/api/src/auth.ts',
+        desc: '仅从 Authorization / X-API-Key Header 提取凭证，严禁读取 URL query。API Key 库内只存 SHA-256 哈希，HS256 验签与哈希比对均采用 timingSafeEqual，严格拒绝 alg:none、过期、未生效与吊销凭证。',
+        code: `// 支持格式：X-API-Key: <key> | Authorization: ApiKey <key> | Authorization: Bearer <jwt>\n// 缺失凭证 -> 401 AUTH_REQUIRED_MESSAGE；非法/过期/吊销 -> 401 INVALID_CREDENTIALS_MESSAGE`, edges: ['e1']
+      },
+      {
+        id: '2', badge: 'Step 2 / 8 · 5 角色 RBAC 与跨租户隔离', title: '13 项路由权限矩阵 + 12 类跨租户访问统一 404',
+        file: 'apps/api/src/server.ts + tenant-auth-routes.ts',
+        desc: '按 5 角色（viewer / approver / operator / tenant_admin / platform_admin）拦截越权请求返回 403；租户 B 持高权凭证访问租户 A 的 run/SSE/cancel/approval/sandbox/authz/thread/memory 统一返回 404，0 字节泄露。',
+        code: `// 防提权护栏：\n// 1. tenant_admin 禁止跨租户访问且禁止签发含 platform_admin 的 API Key\n// 2. approver 提交审批决策禁止冒名他人的 decidedBy`, edges: ['e1', 'e2']
+      },
+      {
+        id: '3', badge: 'Step 3 / 8 · 单事务租户锁原子准入', title: '跨多无状态 API 节点并发洪峰 0 穿透准入配额',
+        file: 'apps/api/src/db/pg-scheduler.ts',
+        desc: '在 createRunWithEvent 同事务内获取 pg_advisory_xact_lock("tenant_quota", tenantId)，串行校验 suspended(403)、maxPriority(403)、maxQueuedRuns(429)、maxRunsPerMinute(429) 与当日 UTC dailyTokenQuota(429)。',
+        code: `SELECT pg_advisory_xact_lock(hashtext('tenant_quota'), hashtext($1));\n// 任一配额超限整事务回滚 -> 0 穿透、0 孤儿 Run、0 污染 Thread`, edges: ['e2', 'e3', 'e4']
+      },
+      {
+        id: '4', badge: 'Step 4 / 8 · 16 表与热更新治理', title: '旧 12 表幂等升级 16 表 + 10 条治理路由跨节点实时生效',
+        file: 'apps/api/src/db/schema.ts + pg-tenant-store.ts',
+        desc: '5 张业务表幂等增加 tenant_id DEFAULT "default"，新增 tenants / tenant_api_keys / tool_policies / authz_audit_logs。任意 API 节点修改配额、吊销密钥或增删 FGA 策略，全集群其他节点零延迟立即生效。',
+        code: `// 10 条新治理路由：\n// /tenants, /tenants/:id, /tenants/:id/quota, /api-keys(+revoke), /policies(+delete), /runs/:id/authz-audits`, edges: ['e3', 'e8']
+      },
+      {
+        id: '5', badge: 'Step 5 / 8 · 声明式 FGA/ABAC 策略引擎', title: 'Default-Deny + Explicit-Deny-Overrides + 防原型污染',
+        file: 'packages/core/src/authorization.ts',
+        desc: '对每条工具调用按租户动态加载启用规则：命中任意 deny 立即硬中断 Run（authorization_denied，不回喂模型，0 审批/0 沙箱/0 执行）；9 种 ABAC 操作符通过 Object.hasOwnProperty 读取，彻底免疫 __proto__ 污染。',
+        code: `// 优先级：deny > require_approval > allow > Default-Deny\n// argConditions 支持 eq_principal_tenant / eq_principal_subject 防参数伪造`, edges: ['e6', 'e7', 'e8']
+      },
+      {
+        id: '6', badge: 'Step 6 / 8 · HITL 二次重检与围栏审计', title: '批准恢复重检 FGA + PgAuthzAuditStore 失租拦截',
+        file: 'packages/core/src/loop.ts + apps/api/src/db/pg-authz-audit-store.ts',
+        desc: 'HITL 挂起期间若管理员新增 deny 策略，批准恢复前二次 FGA 重检必拦（工具执行 0 次）。鉴权审计经 withFencedChildTransaction 落盘 authz_audit_logs，僵尸 Worker 抛 LeaseLostError 零脏写。',
+        code: `// 失租保护：\nreturn withFencedChildTransaction(this.pool, activeFence, runId, client =>\n  client.query('INSERT INTO authz_audit_logs (...) VALUES (...)', [...])\n);`, edges: ['e7']
+      },
+      {
+        id: '7', badge: 'Step 7 / 8 · 防饿死加权公平调度', title: '统一有效分公式 + 租约过期不自锁并发配额',
+        file: 'apps/api/src/fair-scheduling.ts + pg-scheduler.ts', teal: true,
+        desc: '低优任务等待老化加分最终超越高优洪流（0 饿死）；同优下 activeInFlight/schedulingWeight 更小租户优先；activeInFlight 仅统计租约未过期任务，Worker SIGKILL 租约过期后立刻释放租户并发配额。',
+        code: `effectiveScore = priority\n  + Math.min(maxAgingBoost, Math.floor(waitMs / agingIntervalMs))\n  - fairSharePenalty * (activeInFlight / schedulingWeight);`, edges: ['e4', 'e5']
+      },
+      {
+        id: '8', badge: 'Step 8 / 8 · 两阶段锁消除 40P01 死锁', title: '首轮非阻塞跳过 + 退出事务后独立阻塞重试 + 秒级唤醒',
+        file: 'apps/api/src/db/pg-scheduler.ts', teal: true,
+        desc: '首轮按 effectiveScore 依次 pg_try_advisory_xact_lock 抢单，跳过正忙租户避免噪声邻居阻塞；若全被暂锁，先退出首轮事务释放所有已持锁，再开独立短事务对首选被跳租户阻塞重试，根除多 Worker AB-BA 死锁（40P01）。',
+        code: `// 首轮事务结束后再阻塞重试，确保不会持锁等锁触发 40P01：\nif (!firstPass.claimed && firstPass.firstSkippedTenantId) {\n  committed = await withTransaction('claimNextRunRetry', ...);\n}`, edges: ['e5', 'e6']
+      }
+    ];
+
+    const defaultInfo = {
+      badge: '全景视图',
+      title: '模块 8：多租户隔离、离线 AuthN/RBAC（FGA）与公平调度全链路',
+      file: 'packages/core/src/authorization.ts + apps/api/src/{auth,fair-scheduling,db/pg-scheduler}.ts',
+      desc: '点击任意节点或按 ← / → 键逐步浏览：从离线双凭证 AuthN 与 5 角色 RBAC、单事务租户锁原子准入配额、16 表隔离与 10 条治理路由，到声明式 FGA/ABAC 策略引擎、围栏审计及 PgScheduler 防饿死防死锁公平调度。',
+      code: `// 核心交付里程碑：\n// 16 表 Schema | 27 条 HTTP/SSE 路由 | 45 测试文件 (322/322 通过)\n// pg-run-store.ts 抽离 pg-scheduler.ts 后瘦身至 745 行（全库 100 文件 <= 1000 行）`
+    };
+
+    const stepOrder = steps.map(s => s.id);
+    let currentIndex = -1;
+    const nodes = [...document.querySelectorAll('.node-group')];
+    const edges = [...document.querySelectorAll('.edge')];
+    const counterEl = document.getElementById('stepCounter');
+    const insBadge = document.getElementById('insBadge');
+    const insTitle = document.getElementById('insTitle');
+    const insFile = document.getElementById('insFile');
+    const insDesc = document.getElementById('insDesc');
+    const insCode = document.getElementById('insCode');
+
+    function applyState() {
+      if (currentIndex < 0) {
+        counterEl.textContent = `全景模式 (0 / ${stepOrder.length})`;
+        nodes.forEach(n => n.classList.remove('active', 'dim'));
+        edges.forEach(e => { e.classList.remove('active', 'dim', 'teal'); e.setAttribute('marker-end', 'url(#arrow)'); });
+        insBadge.textContent = defaultInfo.badge; insBadge.className = 'ins-badge';
+        insTitle.textContent = defaultInfo.title; insFile.textContent = defaultInfo.file;
+        insDesc.textContent = defaultInfo.desc; insCode.textContent = defaultInfo.code;
+        return;
+      }
+      const stepId = stepOrder[currentIndex];
+      const info = steps[currentIndex];
+      counterEl.textContent = `步骤 ${currentIndex + 1} / ${stepOrder.length}`;
+      nodes.forEach(n => { n.classList.toggle('active', n.dataset.step === stepId); n.classList.toggle('dim', n.dataset.step !== stepId); });
+      edges.forEach(e => {
+        const hit = info.edges.includes(e.id);
+        e.classList.toggle('active', hit); e.classList.toggle('dim', !hit); e.classList.toggle('teal', hit && Boolean(info.teal));
+        e.setAttribute('marker-end', hit ? (info.teal ? 'url(#arrowTeal)' : 'url(#arrowActive)') : 'url(#arrow)');
+      });
+      insBadge.textContent = info.badge; insBadge.className = info.teal ? 'ins-badge teal' : 'ins-badge';
+      insTitle.textContent = info.title; insFile.textContent = info.file;
+      insDesc.textContent = info.desc; insCode.textContent = info.code;
+    }
+
+    nodes.forEach(n => n.addEventListener('click', () => { currentIndex = stepOrder.indexOf(n.dataset.step); applyState(); }));
+    document.getElementById('btnPrev').addEventListener('click', () => { currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1; applyState(); });
+    document.getElementById('btnNext').addEventListener('click', () => { currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1; applyState(); });
+    document.getElementById('btnAll').addEventListener('click', () => { currentIndex = -1; applyState(); });
+    window.addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight') { currentIndex = currentIndex >= stepOrder.length - 1 ? 0 : currentIndex + 1; applyState(); }
+      else if (e.key === 'ArrowLeft') { currentIndex = currentIndex <= 0 ? stepOrder.length - 1 : currentIndex - 1; applyState(); }
+      else if (e.key === 'Escape') { currentIndex = -1; applyState(); }
+    });
+    applyState();
+  </script>
+</body>
+</html>
