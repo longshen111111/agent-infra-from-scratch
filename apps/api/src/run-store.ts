@@ -1,15 +1,25 @@
 import crypto from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import type {
-  BudgetConfig,
-  DiagnosticReport,
-  LoopCheckpoint,
-  LoopInitialState,
-  Message,
-  StepCommitData,
-  StopReason,
-  TokenUsage,
+import {
+  DEFAULT_TENANT_ID,
+  type AuthPrincipal,
+  type BudgetConfig,
+  type DiagnosticReport,
+  type LoopCheckpoint,
+  type LoopInitialState,
+  type Message,
+  type StepCommitData,
+  type StopReason,
+  type TokenUsage,
 } from '@agent-infra/core';
+import {
+  DEFAULT_TENANT_QUOTA,
+  PriorityLimitExceededError,
+  TenantNotFoundError,
+  TenantQuotaExceededError,
+  TenantSuspendedError,
+} from './fair-scheduling.js';
+import type { TenantStore } from './tenant-store.js';
 import type {
   ApprovalRecord,
   DecideApprovalParams,
@@ -74,6 +84,9 @@ export interface RunEvent {
 
 export interface RunRecord {
   runId: string;
+  tenantId?: string;
+  priority?: number;
+  principal?: AuthPrincipal;
   status: RunStatus;
   userPrompt: string;
   systemPrompt?: string;
@@ -106,6 +119,7 @@ export interface CreateRunWithEventParams {
   eventType?: RunEventType;
   eventPayload?: Record<string, unknown>;
   maxAttempts?: number;
+  enforceTenantQuota?: boolean;
 }
 
 export interface TransitionRunWithEventParams {
@@ -165,7 +179,7 @@ export interface RunStore {
     params: CreateRunWithEventParams,
   ): Promise<{ run: RunRecord; event: RunEvent }>;
 
-  getRun(runId: string): Promise<RunRecord | undefined>;
+  getRun(runId: string, tenantId?: string): Promise<RunRecord | undefined>;
 
   /** 扫描进程崩溃/重启后尚未进入终态的任务（queued / running / cancelling） */
   listIncompleteRuns(): Promise<RunRecord[]>;
@@ -195,8 +209,8 @@ export interface RunStore {
   /** 单事务提交审批决策（approved / rejected）并在首次生效时重新入队 */
   decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult>;
 
-  getApproval(approvalId: string): Promise<ApprovalRecord | undefined>;
-  listApprovalsByRun(runId: string): Promise<ApprovalRecord[]>;
+  getApproval(approvalId: string, tenantId?: string): Promise<ApprovalRecord | undefined>;
+  listApprovalsByRun(runId: string, tenantId?: string): Promise<ApprovalRecord[]>;
 
   /** 扫描并收敛已过期的 pending 审批单与对应 waiting_approval 任务 */
   reapExpiredApprovals(now?: Date): Promise<ReapExpiredApprovalsResult>;
@@ -216,16 +230,81 @@ export class InMemoryRunStore implements RunStore {
   private readonly messagesByRun = new Map<string, Map<number, Message>>();
   private readonly checkpointsByRun = new Map<string, LoopCheckpoint[]>();
   private readonly approvals = new Map<string, ApprovalRecord>();
+  private readonly tenantLocks = new Map<string, Promise<void>>();
   private readonly bus = new EventEmitter();
+  private readonly tenantStore?: TenantStore;
 
   /** 可选钩子：仅用于测试注入 listEventsAfter 异步延迟，验证补发期间新事件通过 liveBuffer 无缝衔接 */
   private readonly onBeforeListEvents?: (runId: string, afterSeq: number) => Promise<void> | void;
 
   constructor(options?: {
     onBeforeListEvents?: (runId: string, afterSeq: number) => Promise<void> | void;
+    tenantStore?: TenantStore;
   }) {
     this.bus.setMaxListeners(0);
     this.onBeforeListEvents = options?.onBeforeListEvents;
+    this.tenantStore = options?.tenantStore;
+  }
+
+  private async withTenantLock<T>(tenantId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.tenantLocks.get(tenantId) ?? Promise.resolve();
+    let release!: () => void;
+    const next = new Promise<void>(resolve => {
+      release = resolve;
+    });
+    const tail = prev.then(() => next);
+    this.tenantLocks.set(tenantId, tail);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.tenantLocks.get(tenantId) === tail) {
+        this.tenantLocks.delete(tenantId);
+      }
+    }
+  }
+
+  private async assertTenantQuota(tenantId: string, requestedPriority?: number): Promise<number> {
+    const tenant = this.tenantStore
+      ? await this.tenantStore.getEffectiveTenant(tenantId)
+      : tenantId === DEFAULT_TENANT_ID
+        ? { tenantId: DEFAULT_TENANT_ID, status: 'active' as const, ...DEFAULT_TENANT_QUOTA }
+        : undefined;
+    if (!tenant) throw new TenantNotFoundError(tenantId);
+    if (tenant.status === 'suspended') throw new TenantSuspendedError(tenantId);
+
+    const effectivePriority = requestedPriority ?? tenant.defaultPriority;
+    if (effectivePriority > tenant.maxPriority) {
+      throw new PriorityLimitExceededError(tenantId, effectivePriority, tenant.maxPriority);
+    }
+
+    const nowMs = Date.now();
+    const minuteAgoMs = nowMs - 60_000;
+    const nowDate = new Date(nowMs);
+    const utcDayStartMs = Date.UTC(nowDate.getUTCFullYear(), nowDate.getUTCMonth(), nowDate.getUTCDate());
+    let queuedCount = 0;
+    let recentCount = 0;
+    let usedTokens = 0;
+
+    for (const r of this.runs.values()) {
+      if ((r.tenantId ?? DEFAULT_TENANT_ID) !== tenantId) continue;
+      if (r.status === 'queued') queuedCount += 1;
+      const createdMs = Date.parse(r.createdAt);
+      if (createdMs >= minuteAgoMs) recentCount += 1;
+      if (createdMs >= utcDayStartMs) usedTokens += r.usage?.totalTokens ?? 0;
+    }
+
+    if (queuedCount >= tenant.maxQueuedRuns) {
+      throw new TenantQuotaExceededError('max_queued_runs', tenantId, tenant.maxQueuedRuns, queuedCount);
+    }
+    if (recentCount >= tenant.maxRunsPerMinute) {
+      throw new TenantQuotaExceededError('max_runs_per_minute', tenantId, tenant.maxRunsPerMinute, recentCount);
+    }
+    if (tenant.dailyTokenQuota !== undefined && usedTokens >= tenant.dailyTokenQuota) {
+      throw new TenantQuotaExceededError('daily_token_quota', tenantId, tenant.dailyTokenQuota, usedTokens);
+    }
+    return effectivePriority;
   }
 
   async createRunWithEvent(
@@ -252,24 +331,43 @@ export class InMemoryRunStore implements RunStore {
     const maxAttempts = isParamsObj
       ? (recordOrParams.maxAttempts ?? record.maxAttempts)
       : record.maxAttempts;
+    const enforceQuota =
+      (isParamsObj ? recordOrParams.enforceTenantQuota : undefined) ?? this.tenantStore !== undefined;
+    const tenantId = record.tenantId ?? DEFAULT_TENANT_ID;
 
-    const copy: RunRecord = {
-      ...record,
-      ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+    const persist = async (priority: number): Promise<{ run: RunRecord; event: RunEvent }> => {
+      const copy: RunRecord = {
+        ...record,
+        tenantId,
+        priority,
+        ...(record.principal ? { principal: structuredClone(record.principal) } : {}),
+        ...(maxAttempts !== undefined ? { maxAttempts } : {}),
+      };
+      this.runs.set(record.runId, copy);
+      this.eventLogs.set(record.runId, []);
+      this.seqCounters.set(record.runId, 0);
+      this.messagesByRun.set(record.runId, new Map());
+      this.checkpointsByRun.set(record.runId, []);
+
+      const event = await this.appendEvent(record.runId, eventType, eventPayload);
+      return { run: this.cloneRunSnapshot(copy), event };
     };
-    this.runs.set(record.runId, copy);
-    this.eventLogs.set(record.runId, []);
-    this.seqCounters.set(record.runId, 0);
-    this.messagesByRun.set(record.runId, new Map());
-    this.checkpointsByRun.set(record.runId, []);
 
-    const event = await this.appendEvent(record.runId, eventType, eventPayload);
-    return { run: this.cloneRunSnapshot(copy), event };
+    if (!enforceQuota) {
+      return persist(record.priority ?? 0);
+    }
+    return this.withTenantLock(tenantId, async () => {
+      const effectivePriority = await this.assertTenantQuota(tenantId, record.priority);
+      return persist(effectivePriority);
+    });
   }
 
-  async getRun(runId: string): Promise<RunRecord | undefined> {
+  async getRun(runId: string, tenantId?: string): Promise<RunRecord | undefined> {
     const record = this.runs.get(runId);
-    return record ? this.cloneRunSnapshot(record) : undefined;
+    if (!record || (tenantId !== undefined && (record.tenantId ?? DEFAULT_TENANT_ID) !== tenantId)) {
+      return undefined;
+    }
+    return this.cloneRunSnapshot(record);
   }
 
   async listIncompleteRuns(): Promise<RunRecord[]> {
@@ -507,6 +605,7 @@ export class InMemoryRunStore implements RunStore {
     const now = new Date().toISOString();
     const approval: ApprovalRecord = {
       approvalId,
+      tenantId: current.tenantId ?? DEFAULT_TENANT_ID,
       runId: params.runId,
       step: params.step,
       toolCallId: params.toolCallId,
@@ -554,11 +653,11 @@ export class InMemoryRunStore implements RunStore {
 
   async decideApproval(params: DecideApprovalParams): Promise<DecideApprovalResult> {
     const approval = this.approvals.get(params.approvalId);
-    if (!approval) {
+    if (!approval || (params.tenantId !== undefined && (approval.tenantId ?? DEFAULT_TENANT_ID) !== params.tenantId)) {
       return { kind: 'not_found' };
     }
     const run = this.runs.get(approval.runId);
-    if (!run) {
+    if (!run || (params.tenantId !== undefined && (run.tenantId ?? DEFAULT_TENANT_ID) !== params.tenantId)) {
       return { kind: 'not_found' };
     }
 
@@ -631,15 +730,18 @@ export class InMemoryRunStore implements RunStore {
     };
   }
 
-  async getApproval(approvalId: string): Promise<ApprovalRecord | undefined> {
+  async getApproval(approvalId: string, tenantId?: string): Promise<ApprovalRecord | undefined> {
     const approval = this.approvals.get(approvalId);
-    return approval ? this.cloneApproval(approval) : undefined;
+    if (!approval || (tenantId !== undefined && (approval.tenantId ?? DEFAULT_TENANT_ID) !== tenantId)) {
+      return undefined;
+    }
+    return this.cloneApproval(approval);
   }
 
-  async listApprovalsByRun(runId: string): Promise<ApprovalRecord[]> {
+  async listApprovalsByRun(runId: string, tenantId?: string): Promise<ApprovalRecord[]> {
     const list: ApprovalRecord[] = [];
     for (const approval of this.approvals.values()) {
-      if (approval.runId === runId) {
+      if (approval.runId === runId && (tenantId === undefined || (approval.tenantId ?? DEFAULT_TENANT_ID) === tenantId)) {
         list.push(this.cloneApproval(approval));
       }
     }
@@ -740,7 +842,12 @@ export class InMemoryRunStore implements RunStore {
   }
 
   private cloneRunSnapshot(run: RunRecord): RunRecord {
-    const snapshot: RunRecord = { ...run };
+    const snapshot: RunRecord = {
+      ...run,
+      tenantId: run.tenantId ?? DEFAULT_TENANT_ID,
+      priority: run.priority ?? 0,
+      ...(run.principal ? { principal: structuredClone(run.principal) } : {}),
+    };
     if (run.status === 'waiting_approval') {
       let pendingId: string | undefined;
       for (const approval of this.approvals.values()) {

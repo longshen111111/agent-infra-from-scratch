@@ -1,16 +1,19 @@
 import { EventEmitter } from 'node:events';
 import type { Pool, PoolClient } from 'pg';
-import type {
-  BudgetConfig,
-  DiagnosticReport,
-  LoopInitialState,
-  Message,
-  PendingToolApproval,
-  StepCommitData,
-  TokenUsage,
+import {
+  DEFAULT_TENANT_ID,
+  type AuthPrincipal,
+  type BudgetConfig,
+  type DiagnosticReport,
+  type LoopInitialState,
+  type Message,
+  type PendingToolApproval,
+  type StepCommitData,
+  type TokenUsage,
 } from '@agent-infra/core';
 import { assertValidTransition, isTerminalStatus, type RunStatus } from '../state-machine.js';
 import { LeaseLostError, type RunFence } from '../distributed/fencing.js';
+import type { FairSchedulingPolicy } from '../fair-scheduling.js';
 import type {
   ApprovalRecord,
   DecideApprovalParams,
@@ -29,6 +32,11 @@ import {
   suspendRunForApproval as suspendRunForApprovalTx,
   type PgApprovalStoreContext,
 } from './pg-approval-store.js';
+import {
+  PgScheduler,
+  enforcePgTenantQuota,
+  notifyTenantQueueIfAvailable,
+} from './pg-scheduler.js';
 import type {
   ClaimedRun,
   ClaimNextRunParams,
@@ -47,6 +55,9 @@ import type {
 
 export interface RunRow {
   run_id: string;
+  tenant_id: string;
+  priority: number;
+  principal_json: AuthPrincipal | null;
   status: RunStatus;
   user_prompt: string;
   system_prompt: string | null;
@@ -72,11 +83,6 @@ export interface RunRow {
   pending_approval_id?: string | null;
 }
 
-interface ClaimedRunRow extends RunRow {
-  previous_status: RunStatus;
-  previous_started_at: Date | string | null;
-}
-
 export interface RunEventRow {
   run_id: string;
   seq: number;
@@ -99,18 +105,6 @@ interface RunMessageRow {
   message_json: Message;
 }
 
-interface ReapedPoisonRow {
-  run_id: string;
-  last_seq: number;
-  attempt_count: number;
-  max_attempts: number;
-}
-
-interface ReapedCancellingRow {
-  run_id: string;
-  last_seq: number;
-}
-
 function toIso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
@@ -118,11 +112,14 @@ function toIso(value: Date | string): string {
 function rowToRunRecord(row: RunRow): RunRecord {
   const record: RunRecord = {
     runId: row.run_id,
+    tenantId: row.tenant_id,
+    priority: Number(row.priority),
     status: row.status,
     userPrompt: row.user_prompt,
     createdAt: toIso(row.created_at),
     updatedAt: toIso(row.updated_at),
   };
+  if (row.principal_json !== null && row.principal_json !== undefined) record.principal = row.principal_json;
   if (row.system_prompt !== null) record.systemPrompt = row.system_prompt;
   if (row.budget_json !== null) record.budget = row.budget_json;
   if (row.started_at !== null) record.startedAt = toIso(row.started_at);
@@ -178,6 +175,8 @@ function assertRunFence(
 
 export interface PgRunStoreOptions {
   pool: Pool;
+  fairSchedulingPolicy?: Partial<FairSchedulingPolicy>;
+  enforceTenantQuota?: boolean;
   /** 可选测试钩子：在 COMMIT 前注入故障，验证 Post-Commit Broadcast 绝不泄露未提交事件 */
   onBeforeCommit?: (operation: string, runId: string) => Promise<void> | void;
   /** 可选测试钩子：模拟历史事件查询延迟 */
@@ -199,13 +198,16 @@ export class PgRunStore implements RunStore {
   private readonly bus = new EventEmitter();
   private readonly onBeforeCommit?: (operation: string, runId: string) => Promise<void> | void;
   private readonly onBeforeListEvents?: (runId: string, afterSeq: number) => Promise<void> | void;
+  private readonly enforceTenantQuota: boolean;
   private readonly approvalCtx: PgApprovalStoreContext;
+  private readonly scheduler: PgScheduler;
 
   constructor(options: PgRunStoreOptions) {
     this.pool = options.pool;
     this.bus.setMaxListeners(0);
     this.onBeforeCommit = options.onBeforeCommit;
     this.onBeforeListEvents = options.onBeforeListEvents;
+    this.enforceTenantQuota = options.enforceTenantQuota ?? false;
     this.approvalCtx = {
       pool: this.pool,
       withTransaction: (op, runId, fn) => this.withTransaction(op, runId, fn),
@@ -214,6 +216,14 @@ export class PgRunStore implements RunStore {
       rowToRunEvent,
       assertRunFence,
     };
+    this.scheduler = new PgScheduler({
+      pool: this.pool,
+      fairSchedulingPolicy: options.fairSchedulingPolicy,
+      withTransaction: (op, runId, fn) => this.withTransaction(op, runId, fn),
+      emitEvent: (runId, event) => this.bus.emit(this.channel(runId), event),
+      rowToRunRecord,
+      rowToRunEvent,
+    });
   }
 
   private async withTransaction<T>(
@@ -266,20 +276,30 @@ export class PgRunStore implements RunStore {
     const maxAttempts = isParamsObj
       ? (recordOrParams.maxAttempts ?? record.maxAttempts ?? 3)
       : (record.maxAttempts ?? 3);
+    const enforceQuota =
+      (isParamsObj ? recordOrParams.enforceTenantQuota : undefined) ?? this.enforceTenantQuota;
+    const tenantId = record.tenantId ?? DEFAULT_TENANT_ID;
 
     const committed = await this.withTransaction('createRunWithEvent', record.runId, async client => {
+      const priority = enforceQuota
+        ? await enforcePgTenantQuota(client, tenantId, record.priority)
+        : (record.priority ?? 0);
+
       const insertRun = await client.query<RunRow>(
         `
         INSERT INTO runs (
-          run_id, status, user_prompt, system_prompt, budget_json,
+          run_id, tenant_id, priority, principal_json, status, user_prompt, system_prompt, budget_json,
           last_seq, step_count, created_at, updated_at,
           max_attempts, next_attempt_at, approval_timeout_ms
         )
-        VALUES ($1, $2, $3, $4, $5, 1, 0, $6, $7, $8, COALESCE($9::timestamptz, clock_timestamp()), $10)
+        VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, 1, 0, $9, $10, $11, COALESCE($12::timestamptz, clock_timestamp()), $13)
         RETURNING *
         `,
         [
           record.runId,
+          tenantId,
+          priority,
+          record.principal ? JSON.stringify(record.principal) : null,
           record.status,
           record.userPrompt,
           record.systemPrompt ?? null,
@@ -303,8 +323,8 @@ export class PgRunStore implements RunStore {
 
       // 事务内 pg_notify：仅在 COMMIT 成功后对 LISTEN 端可见，ROLLBACK 自动丢弃
       await client.query(
-        `SELECT pg_notify('run_available', $1), pg_notify('run_events', $1)`,
-        [record.runId],
+        `SELECT pg_notify('run_available', $1), pg_notify('run_events', $2)`,
+        [enforceQuota ? tenantId : record.runId, record.runId],
       );
 
       return {
@@ -318,7 +338,7 @@ export class PgRunStore implements RunStore {
     return committed;
   }
 
-  async getRun(runId: string): Promise<RunRecord | undefined> {
+  async getRun(runId: string, tenantId?: string): Promise<RunRecord | undefined> {
     const res = await this.pool.query<RunRow>(
       `
       SELECT r.*,
@@ -329,9 +349,9 @@ export class PgRunStore implements RunStore {
         WHERE run_id = r.run_id AND status = 'pending'
         ORDER BY created_at ASC LIMIT 1
       ) AS p ON r.status = 'waiting_approval'
-      WHERE r.run_id = $1
+      WHERE r.run_id = $1 AND ($2::text IS NULL OR r.tenant_id = $2::text)
       `,
-      [runId],
+      [runId, tenantId ?? null],
     );
     const row = res.rows[0];
     return row ? rowToRunRecord(row) : undefined;
@@ -455,6 +475,10 @@ export class PgRunStore implements RunStore {
           );
         } else {
           await client.query(`SELECT pg_notify('run_events', $1)`, [params.runId]);
+        }
+
+        if (terminal) {
+          await notifyTenantQueueIfAvailable(client, current.tenant_id);
         }
 
         const runEvent = rowToRunEvent(insertedEvent.rows[0]!);
@@ -600,294 +624,20 @@ export class PgRunStore implements RunStore {
     });
   }
 
-  /**
-   * 模块 4：分布式无锁等待抢占下一个可执行任务（FOR UPDATE SKIP LOCKED + 单调 fencing_token）
-   */
-  async claimNextRun({ workerId, leaseMs }: ClaimNextRunParams): Promise<ClaimedRun | null> {
-    if (!(leaseMs > 0)) {
-      throw new Error(`leaseMs must be > 0, got ${leaseMs}`);
-    }
-
-    const committed = await this.withTransaction('claimNextRun', workerId, async client => {
-      const claimedRes = await client.query<ClaimedRunRow>(
-        `
-        WITH candidate AS (
-          SELECT run_id, status, started_at
-          FROM runs
-          WHERE (status = 'queued' AND next_attempt_at <= clock_timestamp())
-             OR (
-               status = 'running'
-               AND attempt_count < max_attempts
-               AND (
-                 (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
-                 OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
-               )
-             )
-          ORDER BY created_at ASC
-          FOR UPDATE SKIP LOCKED
-          LIMIT 1
-        )
-        UPDATE runs AS r
-        SET status           = 'running',
-            lease_owner      = $1,
-            lease_expires_at = clock_timestamp() + ($2::double precision * interval '1 millisecond'),
-            fencing_token    = r.fencing_token + 1,
-            attempt_count    = r.attempt_count + 1,
-            started_at       = COALESCE(r.started_at, clock_timestamp()),
-            updated_at       = clock_timestamp(),
-            last_seq         = r.last_seq + 1
-        FROM candidate AS c
-        WHERE r.run_id = c.run_id
-        RETURNING r.*, c.status AS previous_status, c.started_at AS previous_started_at
-        `,
-        [workerId, leaseMs],
-      );
-
-      const row = claimedRes.rows[0];
-      if (!row) {
-        return null;
-      }
-
-      const isRecovery = row.previous_status === 'running' || row.previous_started_at !== null;
-      const fencingToken = Number(row.fencing_token);
-      const eventType: RunEventType = isRecovery ? 'run.resumed' : 'run.started';
-      const eventPayload: Record<string, unknown> = {
-        status: 'running',
-        workerId,
-        fencingToken,
-        attemptCount: Number(row.attempt_count),
-        ...(isRecovery ? { recovered: true } : {}),
-      };
-
-      const insertedEvent = await client.query<RunEventRow>(
-        `
-        INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
-        VALUES ($1, $2, $3, $4, clock_timestamp())
-        RETURNING run_id, seq, type, payload_json, created_at
-        `,
-        [row.run_id, row.last_seq, eventType, JSON.stringify(eventPayload)],
-      );
-
-      await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
-
-      const run = rowToRunRecord(row);
-      return {
-        run,
-        fence: {
-          runId: row.run_id,
-          ownerId: workerId,
-          fencingToken,
-        },
-        isRecovery,
-        event: rowToRunEvent(insertedEvent.rows[0]!),
-      } satisfies ClaimedRun;
-    });
-
-    if (committed) {
-      this.bus.emit(this.channel(committed.run.runId), committed.event);
-    }
-    return committed;
+  claimNextRun(params: ClaimNextRunParams): Promise<ClaimedRun | null> {
+    return this.scheduler.claimNextRun(params);
   }
 
-  /**
-   * 模块 4：单条 SQL 批量心跳续约（unnest + 围栏令牌校验 + lease_expires_at IS NOT NULL）
-   */
-  async renewLeases({ workerId, leases, leaseMs }: RenewLeasesParams): Promise<string[]> {
-    if (leases.length === 0) {
-      return [];
-    }
-    if (!(leaseMs > 0)) {
-      throw new Error(`leaseMs must be > 0, got ${leaseMs}`);
-    }
-
-    const runIds = leases.map(l => l.runId);
-    const tokens = leases.map(l => l.fencingToken);
-
-    const res = await this.pool.query<{ run_id: string }>(
-      `
-      UPDATE runs
-      SET lease_expires_at = clock_timestamp() + ($4::double precision * interval '1 millisecond'),
-          updated_at       = clock_timestamp()
-      FROM unnest($2::text[], $3::bigint[]) AS v(run_id, fencing_token)
-      WHERE runs.run_id = v.run_id
-        AND runs.lease_owner = $1
-        AND runs.fencing_token = v.fencing_token
-        AND runs.status IN ('running', 'cancelling')
-        AND runs.lease_expires_at IS NOT NULL
-      RETURNING runs.run_id
-      `,
-      [workerId, runIds, tokens, leaseMs],
-    );
-
-    return res.rows.map(r => r.run_id);
+  renewLeases(params: RenewLeasesParams): Promise<string[]> {
+    return this.scheduler.renewLeases(params);
   }
 
-  /**
-   * 模块 4：优雅停机/退出时主动释放租约（仅清空 lease_expires_at，绝不删行或重置 fencing_token）；
-   * 若任务仍处于 running，事务内发送 pg_notify('run_available') 唤醒其他空闲 Worker 立即接管。
-   */
-  async releaseLease(fence: RunFence): Promise<boolean> {
-    return this.withTransaction('releaseLease', fence.runId, async client => {
-      const res = await client.query<{ run_id: string; status: RunStatus }>(
-        `
-        UPDATE runs
-        SET lease_expires_at = NULL,
-            updated_at       = clock_timestamp()
-        WHERE run_id = $1
-          AND lease_owner = $2
-          AND fencing_token = $3::bigint
-          AND lease_expires_at IS NOT NULL
-        RETURNING run_id, status
-        `,
-        [fence.runId, fence.ownerId, fence.fencingToken],
-      );
-      const row = res.rows[0];
-      if (!row) {
-        return false;
-      }
-      if (row.status === 'running') {
-        await client.query(`SELECT pg_notify('run_available', $1)`, [row.run_id]);
-      }
-      return true;
-    });
+  releaseLease(fence: RunFence): Promise<boolean> {
+    return this.scheduler.releaseLease(fence);
   }
 
-  /**
-   * 模块 4：后台收割器（单事务 FOR UPDATE SKIP LOCKED + clock_timestamp()）
-   * 1. 毒丸任务（running + 租约过期 + attempt_count >= max_attempts）-> failed + run.failed
-   * 2. 孤儿取消任务（cancelling + 租约过期）-> cancelled + run.cancelled
-   */
-  async reapExpiredRuns(params?: { limit?: number }): Promise<ReapResult> {
-    const limit = Math.max(1, Math.floor(params?.limit ?? 50));
-
-    const committed = await this.withTransaction('reapExpiredRuns', 'reaper', async client => {
-      const emittedEvents: Array<{ runId: string; event: RunEvent }> = [];
-      const failedRunIds: string[] = [];
-      const cancelledRunIds: string[] = [];
-
-      // 1. 收割超限毒丸任务
-      const poisonRes = await client.query<ReapedPoisonRow>(
-        `
-        WITH expired_poison AS (
-          SELECT run_id
-          FROM runs
-          WHERE status = 'running'
-            AND attempt_count >= max_attempts
-            AND (
-              (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
-              OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
-            )
-          ORDER BY lease_expires_at ASC NULLS FIRST
-          FOR UPDATE SKIP LOCKED
-          LIMIT $1
-        )
-        UPDATE runs AS r
-        SET status           = 'failed',
-            stop_reason      = 'error',
-            error_message    = 'Exceeded max_attempts after worker lease expiry',
-            lease_expires_at = NULL,
-            finished_at      = clock_timestamp(),
-            updated_at       = clock_timestamp(),
-            last_seq         = r.last_seq + 1
-        FROM expired_poison AS e
-        WHERE r.run_id = e.run_id
-        RETURNING r.run_id, r.last_seq, r.attempt_count, r.max_attempts
-        `,
-        [limit],
-      );
-
-      for (const row of poisonRes.rows) {
-        const insertedEvent = await client.query<RunEventRow>(
-          `
-          INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
-          VALUES ($1, $2, 'run.failed', $3, clock_timestamp())
-          RETURNING run_id, seq, type, payload_json, created_at
-          `,
-          [
-            row.run_id,
-            row.last_seq,
-            JSON.stringify({
-              status: 'failed',
-              stopReason: 'error',
-              errorMessage: 'Exceeded max_attempts after worker lease expiry',
-              attemptCount: Number(row.attempt_count),
-              maxAttempts: Number(row.max_attempts),
-            }),
-          ],
-        );
-        await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
-        failedRunIds.push(row.run_id);
-        emittedEvents.push({
-          runId: row.run_id,
-          event: rowToRunEvent(insertedEvent.rows[0]!),
-        });
-      }
-
-      // 2. 收割孤儿取消任务
-      const cancellingRes = await client.query<ReapedCancellingRow>(
-        `
-        WITH expired_cancelling AS (
-          SELECT run_id
-          FROM runs
-          WHERE status = 'cancelling'
-            AND (
-              (lease_expires_at IS NOT NULL AND lease_expires_at < clock_timestamp())
-              OR (lease_expires_at IS NULL AND lease_owner IS NOT NULL)
-            )
-          ORDER BY lease_expires_at ASC NULLS FIRST
-          FOR UPDATE SKIP LOCKED
-          LIMIT $1
-        )
-        UPDATE runs AS r
-        SET status           = 'cancelled',
-            stop_reason      = 'cancelled',
-            lease_expires_at = NULL,
-            finished_at      = clock_timestamp(),
-            updated_at       = clock_timestamp(),
-            last_seq         = r.last_seq + 1
-        FROM expired_cancelling AS e
-        WHERE r.run_id = e.run_id
-        RETURNING r.run_id, r.last_seq
-        `,
-        [limit],
-      );
-
-      for (const row of cancellingRes.rows) {
-        const insertedEvent = await client.query<RunEventRow>(
-          `
-          INSERT INTO run_events (run_id, seq, type, payload_json, created_at)
-          VALUES ($1, $2, 'run.cancelled', $3, clock_timestamp())
-          RETURNING run_id, seq, type, payload_json, created_at
-          `,
-          [
-            row.run_id,
-            row.last_seq,
-            JSON.stringify({
-              status: 'cancelled',
-              stopReason: 'cancelled',
-              reason: 'Finalized orphaned cancelling run after worker lease expiry',
-            }),
-          ],
-        );
-        await client.query(`SELECT pg_notify('run_events', $1)`, [row.run_id]);
-        cancelledRunIds.push(row.run_id);
-        emittedEvents.push({
-          runId: row.run_id,
-          event: rowToRunEvent(insertedEvent.rows[0]!),
-        });
-      }
-
-      return { failedRunIds, cancelledRunIds, emittedEvents };
-    });
-
-    for (const item of committed.emittedEvents) {
-      this.bus.emit(this.channel(item.runId), item.event);
-    }
-
-    return {
-      failedRunIds: committed.failedRunIds,
-      cancelledRunIds: committed.cancelledRunIds,
-    };
+  reapExpiredRuns(params?: { limit?: number }): Promise<ReapResult> {
+    return this.scheduler.reapExpiredRuns(params);
   }
 
   async loadRecoveryState(runId: string): Promise<LoopInitialState | undefined> {
@@ -946,12 +696,12 @@ export class PgRunStore implements RunStore {
     return decideApprovalTx(this.approvalCtx, params);
   }
 
-  getApproval(approvalId: string): Promise<ApprovalRecord | undefined> {
-    return getApprovalQuery(this.pool, approvalId);
+  getApproval(approvalId: string, tenantId?: string): Promise<ApprovalRecord | undefined> {
+    return getApprovalQuery(this.pool, approvalId, tenantId);
   }
 
-  listApprovalsByRun(runId: string): Promise<ApprovalRecord[]> {
-    return listApprovalsByRunQuery(this.pool, runId);
+  listApprovalsByRun(runId: string, tenantId?: string): Promise<ApprovalRecord[]> {
+    return listApprovalsByRunQuery(this.pool, runId, tenantId);
   }
 
   reapExpiredApprovals(now?: Date): Promise<ReapExpiredApprovalsResult> {
