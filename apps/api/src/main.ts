@@ -5,26 +5,34 @@ import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { z } from 'zod';
 import {
+  DefaultToolPolicyEngine,
   DeterministicHashEmbeddingProvider,
   defineSandboxedTool,
   ProcessSandboxBackend,
   type LanguageModel,
   type ToolDefinition,
+  type ToolPolicyEngine,
 } from '@agent-infra/core';
+import { CompositeAuthenticator, type Authenticator, type AuthMode } from './auth.js';
+import { InMemoryAuthzAuditStore, type AuthzAuditStore } from './authz-audit.js';
 import { ensureSchema } from './db/schema.js';
+import { PgAuthzAuditStore } from './db/pg-authz-audit-store.js';
 import { PgMemoryStore } from './db/pg-memory-store.js';
 import { PgRunStore } from './db/pg-run-store.js';
 import { PgSandboxAuditStore } from './db/pg-sandbox-audit-store.js';
 import { PgActionDraftStore, PgSideEffectStore } from './db/pg-side-effects.js';
+import { PgTenantStore } from './db/pg-tenant-store.js';
 import { PgThreadStore } from './db/pg-thread-store.js';
 import { DistributedRunManager } from './distributed/distributed-run-manager.js';
 import { PgListenEventBus } from './distributed/event-bus.js';
 import { WorkerRuntime } from './distributed/worker-runtime.js';
+import type { FairSchedulingPolicy } from './fair-scheduling.js';
 import { InMemoryMemoryStore, type MemoryStore } from './memory-store.js';
 import { InMemoryRunStore, type RunStore } from './run-store.js';
 import { RunManager } from './run-manager.js';
 import { InMemorySandboxAuditStore, type SandboxAuditStore } from './sandbox-audit.js';
 import { createRunServer } from './server.js';
+import { InMemoryTenantStore, type TenantStore } from './tenant-store.js';
 import { InMemoryThreadStore, type ThreadStore } from './thread-store.js';
 import { createActionDraftTool, createExternalTicketTool } from './tools/durable-tools.js';
 
@@ -33,6 +41,10 @@ export type RuntimeMode = 'single' | 'api' | 'worker';
 export interface RuntimeModeConfig {
   mode: RuntimeMode;
   databaseUrl?: string;
+  authMode: AuthMode;
+  authJwtSecret?: string;
+  fairSchedulingPolicy?: Partial<FairSchedulingPolicy>;
+  singleMaxConcurrency?: number;
 }
 
 export interface StartedRuntime {
@@ -60,7 +72,40 @@ export function validateRuntimeModeConfig(env: NodeJS.ProcessEnv = process.env):
     );
   }
 
-  return { mode: rawMode, databaseUrl };
+  const rawAuthMode = (env.AUTH_MODE ?? 'disabled').trim();
+  if (rawAuthMode !== 'disabled' && rawAuthMode !== 'required') {
+    throw new Error(`Invalid AUTH_MODE="${rawAuthMode}". Expected one of: disabled, required`);
+  }
+
+  const rawJwtSecret = env.AUTH_JWT_SECRET?.trim();
+  const authJwtSecret = rawJwtSecret && rawJwtSecret.length > 0 ? rawJwtSecret : undefined;
+  if (
+    rawAuthMode === 'required' &&
+    (rawMode === 'single' || rawMode === 'api') &&
+    (!authJwtSecret || authJwtSecret.length < 16)
+  ) {
+    throw new Error('AUTH_MODE=required requires AUTH_JWT_SECRET with at least 16 characters');
+  }
+
+  const agingIntervalMs = parseOptionalPositiveInt(env.FAIR_SCHEDULING_AGING_INTERVAL_MS);
+  const maxAgingBoost = parseOptionalPositiveInt(env.FAIR_SCHEDULING_MAX_AGING_BOOST);
+  const fairSharePenalty = parseOptionalNonNegativeInt(env.FAIR_SCHEDULING_PENALTY);
+  const fairSchedulingPolicy: Partial<FairSchedulingPolicy> = {
+    ...(agingIntervalMs !== undefined ? { agingIntervalMs } : {}),
+    ...(maxAgingBoost !== undefined ? { maxAgingBoost } : {}),
+    ...(fairSharePenalty !== undefined ? { fairSharePenalty } : {}),
+  };
+  const hasFairPolicy = Object.keys(fairSchedulingPolicy).length > 0;
+  const singleMaxConcurrency = parseOptionalPositiveInt(env.SINGLE_MAX_CONCURRENCY);
+
+  return {
+    mode: rawMode,
+    databaseUrl,
+    authMode: rawAuthMode,
+    ...(authJwtSecret !== undefined ? { authJwtSecret } : {}),
+    ...(hasFairPolicy ? { fairSchedulingPolicy } : {}),
+    ...(singleMaxConcurrency !== undefined ? { singleMaxConcurrency } : {}),
+  };
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number): number {
@@ -77,8 +122,24 @@ function parsePort(raw: string | undefined, fallback: number): number {
 
 function parseOptionalPositiveInt(raw: string | undefined): number | undefined {
   if (!raw) return undefined;
-  const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function parseOptionalNonNegativeInt(raw: string | undefined): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : undefined;
+}
+
+function createDynamicToolPolicyEngine(tenantStore: TenantStore): ToolPolicyEngine {
+  return new DefaultToolPolicyEngine(tenantId =>
+    tenantStore.listToolPolicies(tenantId, { enabledOnly: true }),
+  );
 }
 
 function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -279,6 +340,16 @@ function logRoutes(host: string, actualPort: number): void {
   console.log(`  POST http://${host}:${actualPort}/memories/search`);
   console.log(`  GET  http://${host}:${actualPort}/memories`);
   console.log(`  DELETE http://${host}:${actualPort}/memories/:memoryId`);
+  console.log(`  POST http://${host}:${actualPort}/tenants`);
+  console.log(`  GET  http://${host}:${actualPort}/tenants/:tenantId`);
+  console.log(`  PUT  http://${host}:${actualPort}/tenants/:tenantId/quota`);
+  console.log(`  POST http://${host}:${actualPort}/tenants/:tenantId/api-keys`);
+  console.log(`  GET  http://${host}:${actualPort}/tenants/:tenantId/api-keys`);
+  console.log(`  POST http://${host}:${actualPort}/tenants/:tenantId/api-keys/:keyId/revoke`);
+  console.log(`  POST http://${host}:${actualPort}/tenants/:tenantId/policies`);
+  console.log(`  GET  http://${host}:${actualPort}/tenants/:tenantId/policies`);
+  console.log(`  DELETE http://${host}:${actualPort}/tenants/:tenantId/policies/:policyId`);
+  console.log(`  GET  http://${host}:${actualPort}/runs/:id/authz-audits`);
 }
 
 function listenServer(
@@ -321,7 +392,15 @@ function makeIdempotentClose(performClose: () => Promise<void>): () => Promise<v
 }
 
 export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promise<StartedRuntime> {
-  const { mode, databaseUrl } = validateRuntimeModeConfig(env);
+  const {
+    mode,
+    databaseUrl,
+    authMode,
+    authJwtSecret,
+    fairSchedulingPolicy,
+    singleMaxConcurrency,
+  } = validateRuntimeModeConfig(env);
+  const enforceTenantQuota = authMode === 'required';
   const port = parsePort(env.PORT, 3000);
   const host = env.HOST ?? '127.0.0.1';
   const stepDelayMs = parsePositiveInt(env.DEMO_STEP_DELAY_MS, 1200);
@@ -330,9 +409,13 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
 
   if (mode === 'single') {
     let store: RunStore;
+    let tenantStore: TenantStore;
+    let authzAuditStore: AuthzAuditStore;
     let sandboxAuditStore: SandboxAuditStore;
     let threadStore: ThreadStore;
     let memoryStore: MemoryStore;
+    let authenticator: Authenticator | undefined;
+    let toolPolicyEngine: ToolPolicyEngine | undefined;
     let manager: RunManager | undefined;
     let pool: Pool | undefined;
     const embeddingProvider = new DeterministicHashEmbeddingProvider();
@@ -343,17 +426,26 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       if (databaseUrl) {
         pool = new Pool({ connectionString: databaseUrl });
         await ensureSchema(pool);
-        store = new PgRunStore({ pool });
+        tenantStore = new PgTenantStore({ pool });
+        authzAuditStore = new PgAuthzAuditStore({ pool });
+        store = new PgRunStore({ pool, fairSchedulingPolicy, enforceTenantQuota });
         sandboxAuditStore = new PgSandboxAuditStore({ pool });
         threadStore = new PgThreadStore({ pool });
         memoryStore = new PgMemoryStore({ pool, embeddingProvider });
-        console.log('[agent-infra-api] mode=single, storage=PostgreSQL (6-table durable mode)');
+        console.log('[agent-infra-api] mode=single, storage=PostgreSQL (16-table durable mode)');
       } else {
-        store = new InMemoryRunStore();
+        tenantStore = new InMemoryTenantStore();
+        authzAuditStore = new InMemoryAuthzAuditStore();
+        store = new InMemoryRunStore({ tenantStore });
         sandboxAuditStore = new InMemorySandboxAuditStore();
         threadStore = new InMemoryThreadStore({ runStore: store });
         memoryStore = new InMemoryMemoryStore({ embeddingProvider });
         console.log('[agent-infra-api] mode=single, storage=InMemory (set DATABASE_URL for PostgreSQL durable mode)');
+      }
+
+      if (authMode === 'required') {
+        authenticator = new CompositeAuthenticator({ tenantStore, jwtSecret: authJwtSecret });
+        toolPolicyEngine = createDynamicToolPolicyEngine(tenantStore);
       }
 
       manager = new RunManager({
@@ -367,6 +459,12 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
         threadStore,
         memoryStore,
         compactionModel,
+        tenantStore,
+        authzAuditStore,
+        toolPolicyEngine,
+        fairSchedulingPolicy,
+        maxConcurrency: singleMaxConcurrency,
+        enforceTenantQuota,
       });
 
       if (databaseUrl) {
@@ -379,6 +477,9 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       const server = createRunServer({
         store,
         manager,
+        authenticator,
+        tenantStore,
+        authzAuditStore,
         sandboxAuditStore,
         threadStore,
         memoryStore,
@@ -420,10 +521,16 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
     try {
       await ensureSchema(pool);
       const embeddingProvider = new DeterministicHashEmbeddingProvider();
-      const store = new PgRunStore({ pool });
+      const tenantStore = new PgTenantStore({ pool });
+      const authzAuditStore = new PgAuthzAuditStore({ pool });
+      const store = new PgRunStore({ pool, fairSchedulingPolicy, enforceTenantQuota });
       const sandboxAuditStore = new PgSandboxAuditStore({ pool });
       const threadStore = new PgThreadStore({ pool });
       const memoryStore = new PgMemoryStore({ pool, embeddingProvider });
+      const authenticator =
+        authMode === 'required'
+          ? new CompositeAuthenticator({ tenantStore, jwtSecret: authJwtSecret })
+          : undefined;
       eventBus = new PgListenEventBus({
         connectionString: databaseUrl!,
         channels: ['run_events'],
@@ -431,10 +538,18 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       });
       await eventBus.start();
 
-      const manager = new DistributedRunManager({ store, defaultApprovalTimeoutMs });
+      const manager = new DistributedRunManager({
+        store,
+        defaultApprovalTimeoutMs,
+        tenantStore: enforceTenantQuota ? tenantStore : undefined,
+        enforceTenantQuota,
+      });
       const server = createRunServer({
         store,
         manager,
+        authenticator,
+        tenantStore,
+        authzAuditStore,
         sandboxAuditStore,
         threadStore,
         memoryStore,
@@ -474,7 +589,11 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
     await ensureSchema(pool);
     const embeddingProvider = new DeterministicHashEmbeddingProvider();
     const compactionModel = createDemoCompactionModel();
-    const store = new PgRunStore({ pool });
+    const tenantStore = new PgTenantStore({ pool });
+    const authzAuditStore = new PgAuthzAuditStore({ pool });
+    const store = new PgRunStore({ pool, fairSchedulingPolicy });
+    const toolPolicyEngine =
+      authMode === 'required' ? createDynamicToolPolicyEngine(tenantStore) : undefined;
     const sandboxAuditStore = new PgSandboxAuditStore({ pool });
     const threadStore = new PgThreadStore({ pool });
     const memoryStore = new PgMemoryStore({ pool, embeddingProvider });
@@ -495,6 +614,8 @@ export async function startRuntime(env: NodeJS.ProcessEnv = process.env): Promis
       eventBus,
       sandboxBackend,
       sandboxAuditStore,
+      toolPolicyEngine,
+      authzAuditStore,
       threadStore,
       memoryStore,
       compactionModel,
